@@ -6808,6 +6808,65 @@ Item Level: 80
         self.assertEqual(dup_methods, [], f"Métodos duplicados en clase: {dup_methods}")
         self.assertEqual(unassigned_priv, [], f"Atributos privados self._attr sin asignar: {unassigned_priv}")
 
+    def test_v230_market_item_autocomplete_and_watchlist_currencies(self) -> None:
+        from types import SimpleNamespace
+        from poe2_companion.ui_market_tab import (
+            MarketTabMixin,
+            _norm_item_lookup_key,
+            evaluate_watchlist_budget_hit,
+            format_watchlist_budget_short,
+            parse_watchlist_budget,
+        )
+
+        # 1) Retrocompatibilidad y formato de presupuesto Watchlist
+        self.assertEqual(parse_watchlist_budget(50), (50.0, "exalted"))
+        self.assertEqual(parse_watchlist_budget(0), (0.0, "exalted"))
+        self.assertEqual(parse_watchlist_budget(None), (0.0, "exalted"))
+        self.assertEqual(parse_watchlist_budget({"amount": 20, "currency": "chaos"}), (20.0, "chaos"))
+        self.assertEqual(parse_watchlist_budget({"amount": 2.5, "currency": "div"}), (2.5, "divine"))
+        self.assertEqual(format_watchlist_budget_short(20, "chaos"), "20Ch")
+        self.assertEqual(format_watchlist_budget_short(50, "exalted"), "50Ex")
+        self.assertEqual(format_watchlist_budget_short(2, "divine"), "2Div")
+        self.assertEqual(format_watchlist_budget_short(1.5, "divine"), "1.5Div")
+
+        # 2) Comparación de tope en misma moneda y cruzada con tasas en vivo
+        rates = {"divine": 120.0, "chaos": 2.0, "exalted": 1.0}
+        self.assertTrue(evaluate_watchlist_budget_hit("18 Chaos", 20, "chaos", rates=rates))
+        self.assertFalse(evaluate_watchlist_budget_hit("25 Chaos", 20, "chaos", rates=rates))
+        self.assertTrue(evaluate_watchlist_budget_hit("~1 Divine", 150, "exalted", rates=rates))
+        self.assertFalse(evaluate_watchlist_budget_hit("2 Divine", 150, "exalted", rates=rates))
+        self.assertFalse(evaluate_watchlist_budget_hit("10 Chaos", 15, "exalted", rates=rates))
+        self.assertTrue(evaluate_watchlist_budget_hit("10 Chaos", 20, "exalted", rates=rates))
+        self.assertFalse(evaluate_watchlist_budget_hit("0 ofertas", 100, "divine", rates=rates))
+        self.assertFalse(evaluate_watchlist_budget_hit("Error", 100, "divine", rates=rates))
+
+        # 3) Normalización y resolución de nombres de únicos (con/sin apóstrofe, prefijo unique:, base)
+        dummy = SimpleNamespace(
+            _unique_display_to_name={
+                "Belmund's Bane — Winged Dagger": "Belmund's Bane",
+                "belmund's bane — winged dagger": "Belmund's Bane",
+            },
+            _unique_norm_to_name={
+                _norm_item_lookup_key("Belmund's Bane"): "Belmund's Bane",
+            },
+        )
+        self.assertEqual(MarketTabMixin._resolve_known_unique_name(dummy, "Belmund's Bane — Winged Dagger"), "Belmund's Bane")
+        self.assertEqual(MarketTabMixin._resolve_known_unique_name(dummy, "unique:belmunds bane"), "Belmund's Bane")
+        self.assertEqual(MarketTabMixin._resolve_known_unique_name(dummy, "Belmunds Bane"), "Belmund's Bane")
+        self.assertTrue(MarketTabMixin._resolve_known_unique_name(dummy, "mageblood").lower().startswith("mageblood"))
+
+        # 4) Verificación de UI wiring en ui_market_tab.py
+        src = (ROOT / "poe2_companion" / "ui_market_tab.py").read_text(encoding="utf-8")
+        for token in (
+            "self.txt_item_name_search",
+            "self.item_name_completer",
+            "self.cmb_wl_currency",
+            "self.btn_wl_from_build",
+            '"2 min", 2',
+            '"15 min", 15',
+        ):
+            self.assertIn(token, src)
+
 
 if __name__ == "__main__":
     unittest.main()

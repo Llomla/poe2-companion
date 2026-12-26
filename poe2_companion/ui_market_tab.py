@@ -9,10 +9,11 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import webbrowser
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from PySide6.QtCore import QObject, QPoint, QProcess, QRect, QSize, QStringListModel, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QCursor, QGuiApplication, QIcon, QKeySequence, QMouseEvent, QShortcut
 from PySide6.QtWidgets import (
@@ -136,6 +137,7 @@ from .runtime_checks import (
     run_runtime_checks,
 )
 from .trade_api import (
+    DEFAULT_EXALTED_RATES,
     Poe2TradeClient,
     SpecialMarketItem,
     TradeSearchResult,
@@ -191,6 +193,112 @@ TAB_BUILDS = 5
 TAB_SETTINGS = 6
 
 
+def _norm_item_lookup_key(text: str) -> str:
+    """Normaliza un nombre de ítem (sin acentos, apóstrofes ni dobles espacios) para matching tolerante."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    raw = unicodedata.normalize("NFKD", raw)
+    raw = "".join(ch for ch in raw if not unicodedata.combining(ch))
+    raw = raw.lower().replace("’", "'").replace("'", "").replace("—", " ").replace("–", " ")
+    raw = re.sub(r"[^a-z0-9\s]", " ", raw)
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def _normalize_wl_currency(currency: str) -> str:
+    cur = str(currency or "").strip().lower()
+    if cur.startswith("div"):
+        return "divine"
+    if cur.startswith("ch"):
+        return "chaos"
+    return "exalted"
+
+
+def parse_watchlist_budget(raw: Any) -> tuple[float, str]:
+    """Lee un tope de Watchlist retrocompatible (int legacy = Exalted o dict {amount, currency})."""
+    if isinstance(raw, dict):
+        try:
+            amt = float(raw.get("amount", 0) or 0)
+        except (TypeError, ValueError):
+            amt = 0.0
+        if amt <= 0:
+            return (0.0, "exalted")
+        return (amt, _normalize_wl_currency(str(raw.get("currency") or "exalted")))
+    try:
+        amt = float(raw or 0)
+    except (TypeError, ValueError):
+        return (0.0, "exalted")
+    if amt <= 0:
+        return (0.0, "exalted")
+    return (amt, "exalted")
+
+
+def format_watchlist_budget_short(amount: float, currency: str) -> str:
+    """Formatea un tope corto para píldoras (ej. '20Ch', '50Ex', '2Div')."""
+    if amount <= 0:
+        return ""
+    val_txt = str(int(amount)) if float(amount).is_integer() else f"{amount:.1f}"
+    cur = _normalize_wl_currency(currency)
+    suffix = "Div" if cur == "divine" else ("Ch" if cur == "chaos" else "Ex")
+    return f"{val_txt}{suffix}"
+
+
+def _format_wl_currency_label(currency: str) -> str:
+    cur = _normalize_wl_currency(currency)
+    if cur == "divine":
+        return "Divine"
+    if cur == "chaos":
+        return "Chaos"
+    return "Exalted"
+
+
+def evaluate_watchlist_budget_hit(
+    price_label: str,
+    budget_amount: float,
+    budget_currency: str,
+    rates: Optional[dict[str, float]] = None,
+) -> bool:
+    """Devuelve True si el precio listado es <= al tope configurado (exacto en misma moneda o vía tasas)."""
+    if budget_amount <= 0:
+        return False
+    s = str(price_label or "").strip().lower()
+    if not s or s in ("0 ofertas", "429", "error"):
+        return False
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*([a-z]+)", s)
+    if not m:
+        return False
+    try:
+        listing_val = float(m.group(1).replace(",", "."))
+    except ValueError:
+        return False
+    if listing_val <= 0:
+        return False
+    listing_cur_raw = m.group(2)
+    if listing_cur_raw.startswith("div"):
+        listing_cur = "divine"
+    elif listing_cur_raw.startswith("ch"):
+        listing_cur = "chaos"
+    elif listing_cur_raw.startswith("ex"):
+        listing_cur = "exalted"
+    else:
+        return False
+    target_cur = _normalize_wl_currency(budget_currency)
+    if listing_cur == target_cur:
+        return listing_val <= float(budget_amount)
+    eff_rates: dict[str, float] = dict(DEFAULT_EXALTED_RATES)
+    if isinstance(rates, dict):
+        for rk, rv in rates.items():
+            try:
+                fval = float(rv)
+                if fval > 0:
+                    eff_rates[str(rk).lower()] = fval
+            except (TypeError, ValueError):
+                continue
+    listing_ex = listing_val * max(0.01, float(eff_rates.get(listing_cur, 1.0) or 1.0))
+    budget_ex = float(budget_amount) * max(0.01, float(eff_rates.get(target_cur, 1.0) or 1.0))
+    return listing_ex <= budget_ex
+
+
 class MarketTabMixin:
     """Pestaña Tasador, Mercado, Watchlist e Inventario escaneado."""
 
@@ -220,6 +328,63 @@ class MarketTabMixin:
         s_lay = QVBoxLayout(search_card)
         s_lay.setContentsMargins(14, 10, 14, 10)
         s_lay.setSpacing(7)
+
+        # Fila 0: Buscador directo por Nombre / Único con autocompletado instantáneo
+        row0 = QHBoxLayout()
+        row0.setSpacing(8)
+        row0.addWidget(QLabel("<b style='color:#ff9b4e;font-size:13px;'>🟠 Objeto / Único:</b>"))
+
+        self.txt_item_name_search = QLineEdit()
+        self.txt_item_name_search.setMinimumHeight(34)
+        self.txt_item_name_search.setPlaceholderText(
+            "Empieza a escribir el nombre (ej. Belmund's Bane, Lavianga's Spirits, Mageblood)..."
+        )
+        self.txt_item_name_search.setToolTip(
+            "Busca un objeto único por su nombre con sugerencias automáticas (catálogo oficial + base local).\n"
+            "Elige una sugerencia o pulsa Enter; luego puedes pulsar '⭐ Guardar en Watchlist' para vigilar su precio."
+        )
+        self.txt_item_name_search.returnPressed.connect(self._run_item_name_market_search)
+        row0.addWidget(self.txt_item_name_search, 1)
+
+        self._unique_display_to_name: dict[str, str] = {}
+        self._unique_norm_to_name: dict[str, str] = {}
+        self.item_name_completer_model = QStringListModel([])
+        self.item_name_completer = QCompleter(self.item_name_completer_model, self)
+        self.item_name_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.item_name_completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        self.item_name_completer.setMaxVisibleItems(16)
+        try:
+            popup = self.item_name_completer.popup()
+            if popup is not None:
+                popup.setStyleSheet(
+                    "QListView { background-color: #1b1713; color: #f5efe4; border: 1px solid #8a6a3e; "
+                    "font-size: 12px; padding: 2px; }"
+                    "QListView::item { padding: 4px 8px; }"
+                    "QListView::item:selected { background-color: #4a3520; color: #fde68a; }"
+                )
+        except Exception:
+            pass
+        self.item_name_completer.activated.connect(self._on_item_name_suggestion_picked)
+        self.txt_item_name_search.setCompleter(self.item_name_completer)
+
+        self.btn_item_name_search = QPushButton("🔎 Buscar Objeto")
+        self.btn_item_name_search.setObjectName("PrimaryBtn")
+        self.btn_item_name_search.setMinimumHeight(34)
+        self.btn_item_name_search.setToolTip("Consulta el precio actual en Trade2 para el objeto elegido.")
+        self.btn_item_name_search.clicked.connect(self._run_item_name_market_search)
+        row0.addWidget(self.btn_item_name_search)
+
+        self.btn_wl_from_build = QPushButton("📌 De mi Build")
+        self.btn_wl_from_build.setObjectName("AttrChipBtn")
+        self.btn_wl_from_build.setMinimumHeight(34)
+        self.btn_wl_from_build.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_wl_from_build.setToolTip(
+            "Elige rápidamente un Único de tu build activa para buscarlo o agregar todos los faltantes a la Watchlist."
+        )
+        self.btn_wl_from_build.clicked.connect(self._show_build_uniques_menu)
+        row0.addWidget(self.btn_wl_from_build)
+        s_lay.addLayout(row0)
+        self._refresh_item_name_completer([])
 
         row1 = QHBoxLayout()
         row1.setSpacing(8)
@@ -346,12 +511,20 @@ class MarketTabMixin:
 
         row3.addWidget(QLabel("<span style='color:#9c9488;font-size:10.5px;'>Tope:</span>"))
         self.spn_wl_budget = QSpinBox()
-        self.spn_wl_budget.setRange(0, 5000)
+        self.spn_wl_budget.setRange(0, 99999)
         self.spn_wl_budget.setSpecialValueText("Sin tope")
-        self.spn_wl_budget.setSuffix(" Ex")
-        self.spn_wl_budget.setFixedWidth(84)
-        self.spn_wl_budget.setToolTip("Presupuesto máximo en Exalted al guardar una búsqueda en Watchlist (0 = sin alerta).")
+        self.spn_wl_budget.setSuffix("")
+        self.spn_wl_budget.setFixedWidth(78)
+        self.spn_wl_budget.setToolTip("Presupuesto máximo al guardar en Watchlist (0 = sin alerta).")
         row3.addWidget(self.spn_wl_budget)
+
+        self.cmb_wl_currency = QComboBox()
+        self.cmb_wl_currency.addItem("Ex", "exalted")
+        self.cmb_wl_currency.addItem("Chaos", "chaos")
+        self.cmb_wl_currency.addItem("Div", "divine")
+        self.cmb_wl_currency.setFixedWidth(64)
+        self.cmb_wl_currency.setToolTip("Moneda del tope de alerta (Chaos, Exalted o Divine).")
+        row3.addWidget(self.cmb_wl_currency)
 
         self.chk_wl_auto = QCheckBox("🔔 Auto")
         self.chk_wl_auto.setToolTip("Revisa la Watchlist en segundo plano y avisa si aparece una oferta por debajo del tope.")
@@ -360,8 +533,10 @@ class MarketTabMixin:
         row3.addWidget(self.chk_wl_auto)
 
         self.cmb_wl_interval = QComboBox()
+        self.cmb_wl_interval.addItem("2 min", 2)
         self.cmb_wl_interval.addItem("5 min", 5)
         self.cmb_wl_interval.addItem("10 min", 10)
+        self.cmb_wl_interval.addItem("15 min", 15)
         cur_wl_min = int(self.settings.get("watchlist_poll_minutes", 5) or 5)
         idx_wl_m = self.cmb_wl_interval.findData(cur_wl_min)
         if idx_wl_m >= 0:
@@ -630,6 +805,7 @@ class MarketTabMixin:
             "melee_gems>=2", "proj_gems>=2", "minion_gems>=2", "attack_speed>=10",
         ]
         self.completer_model.setStringList(attr_suggestions)
+        self._refresh_item_name_completer(uniques)
         self.lbl_catalog_status.setText(
             f"✅ {len(uniques)} únicos + {len(self.trade_client.stat_ids)} stats activos"
         )
@@ -639,26 +815,210 @@ class MarketTabMixin:
         self.lbl_catalog_status.setText(f"⚠️ Catálogo offline: {err[:70]}")
 
 
-    def _add_current_market_to_watchlist(self) -> None:
-        q = (self.txt_market_search.text() or "").strip()
-        if not q:
-            self.statusBar().showMessage("Escribe primero unos atributos para guardarlos en Watchlist.", 5000)
+    def _refresh_item_name_completer(self, uniques: list[UniqueCatalogItem]) -> None:
+        if not hasattr(self, "item_name_completer_model"):
             return
+        display_to_name: dict[str, str] = {}
+        norm_to_name: dict[str, str] = {}
+        seen_names: set[str] = set()
+
+        def _add_entry(name: str, base_type: str) -> None:
+            nm = str(name or "").strip()
+            bt = str(base_type or "").strip()
+            if not nm:
+                return
+            nk = _norm_item_lookup_key(nm)
+            if not nk or nk in seen_names:
+                return
+            seen_names.add(nk)
+            disp = f"{nm} — {bt}" if bt else nm
+            display_to_name[disp] = nm
+            display_to_name[disp.lower()] = nm
+            norm_to_name[nk] = nm
+
+        for u in uniques or []:
+            _add_entry(getattr(u, "name", ""), getattr(u, "base_type", ""))
+        try:
+            for info in get_unique_db().all_uniques():
+                _add_entry(info.name, info.base_type)
+        except Exception:
+            pass
+
+        self._unique_display_to_name = display_to_name
+        self._unique_norm_to_name = norm_to_name
+        labels = sorted(
+            {k for k in display_to_name.keys() if k != k.lower() or not any(ch.isalpha() for ch in k)},
+            key=str.lower,
+        )
+        self.item_name_completer_model.setStringList(labels)
+
+
+    def _resolve_known_unique_name(self, raw_text: str) -> str:
+        raw = str(raw_text or "").strip()
+        if not raw:
+            return ""
+        if raw.lower().startswith("unique:"):
+            raw = raw.split(":", 1)[1].strip()
+        disp_map = getattr(self, "_unique_display_to_name", {}) or {}
+        if raw in disp_map:
+            return disp_map[raw]
+        if raw.lower() in disp_map:
+            return disp_map[raw.lower()]
+        cleaned = raw.split(" — ", 1)[0].split(" - ", 1)[0].strip()
+        if cleaned in disp_map:
+            return disp_map[cleaned]
+        norm_key = _norm_item_lookup_key(cleaned)
+        norm_map = getattr(self, "_unique_norm_to_name", {}) or {}
+        if norm_key and norm_key in norm_map:
+            return norm_map[norm_key]
+        try:
+            hit = get_unique_db().lookup(cleaned)
+            if hit is not None and hit.name:
+                return hit.name
+        except Exception:
+            pass
+        return ""
+
+
+    def _on_item_name_suggestion_picked(self, selected_text: str) -> None:
+        resolved = self._resolve_known_unique_name(selected_text) or str(selected_text or "").split(" — ", 1)[0].strip()
+        if not resolved:
+            return
+
+        def _apply() -> None:
+            if hasattr(self, "txt_item_name_search"):
+                self.txt_item_name_search.setText(resolved)
+                self._execute_market_search(item_name=resolved, from_hotkey=False, append_eval=False)
+
+        QTimer.singleShot(0, _apply)
+
+
+    def _run_item_name_market_search(self) -> None:
+        if not hasattr(self, "txt_item_name_search"):
+            return
+        raw = self.txt_item_name_search.text().strip()
+        if not raw:
+            self.statusBar().showMessage("Escribe el nombre de un objeto único (ej. Belmund's Bane) para buscarlo.", 5000)
+            return
+        resolved = self._resolve_known_unique_name(raw) or raw.split(" — ", 1)[0].strip()
+        self.txt_item_name_search.setText(resolved)
+        self._execute_market_search(item_name=resolved, from_hotkey=False, append_eval=False)
+
+
+    def _collect_active_build_uniques(self) -> tuple[list[str], list[str]]:
+        """Devuelve (faltantes, ya_conseguidos) para la build y personaje activos."""
+        build = self._get_active_build() if hasattr(self, "_get_active_build") else None
+        if build is None:
+            return ([], [])
+        char = self._get_active_char() if hasattr(self, "_get_active_char") else None
+        owned_norms = {_norm_item_lookup_key(x) for x in (getattr(char, "owned_uniques", None) or []) if x}
+        all_names: list[str] = []
+        seen: set[str] = set()
+        for nm in build.all_unique_items():
+            nk = _norm_item_lookup_key(nm)
+            if nk and nk not in seen:
+                seen.add(nk)
+                all_names.append(nm.strip())
+        for st in build.stages:
+            for g in (getattr(st, "recommended_gear", None) or {}).values():
+                if isinstance(g, dict) and str(g.get("rarity", "")).lower().startswith("uniq"):
+                    nm = str(g.get("name") or "").strip()
+                    nk = _norm_item_lookup_key(nm)
+                    if nk and nk not in seen:
+                        seen.add(nk)
+                        all_names.append(nm)
+        missing = [nm for nm in all_names if _norm_item_lookup_key(nm) not in owned_norms]
+        owned = [nm for nm in all_names if _norm_item_lookup_key(nm) in owned_norms]
+        return (missing, owned)
+
+
+    def _show_build_uniques_menu(self) -> None:
+        missing, owned = self._collect_active_build_uniques()
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background-color: #1b1713; color: #f5efe4; border: 1px solid #8a6a3e; padding: 4px; }"
+            "QMenu::item { padding: 5px 14px; border-radius: 4px; }"
+            "QMenu::item:selected { background-color: #4a3520; color: #fde68a; }"
+        )
+        if not missing and not owned:
+            act_empty = menu.addAction("La build activa no tiene únicos registrados")
+            act_empty.setEnabled(False)
+        else:
+            def _pick(nm: str) -> None:
+                self.txt_item_name_search.setText(nm)
+                self._execute_market_search(item_name=nm, from_hotkey=False, append_eval=False)
+
+            for nm in missing:
+                act = menu.addAction(f"🟠 {nm} (falta)")
+                act.triggered.connect(lambda _=False, n=nm: _pick(n))
+            if missing and owned:
+                menu.addSeparator()
+            for nm in owned:
+                act = menu.addAction(f"✅ {nm} (ya lo tienes)")
+                act.triggered.connect(lambda _=False, n=nm: _pick(n))
+            if missing:
+                menu.addSeparator()
+                act_all = menu.addAction("⭐ Vigilar los que faltan (hasta 8)")
+
+                def _watch_all_missing() -> None:
+                    wl = list(self.settings.get("market_watchlist") or [])
+                    added = 0
+                    for nm in missing:
+                        entry = f"unique:{nm}"
+                        if entry not in wl and nm not in wl and len(wl) < 8:
+                            wl.append(entry)
+                            added += 1
+                    self.settings["market_watchlist"] = wl[:8]
+                    save_settings(self.settings)
+                    self._rebuild_watchlist_pills()
+                    self.statusBar().showMessage(
+                        f"⭐ Agregados {added} único(s) faltante(s) de tu build a la Watchlist.", 6000
+                    )
+
+                act_all.triggered.connect(_watch_all_missing)
+
+        btn = getattr(self, "btn_wl_from_build", None)
+        pos = btn.mapToGlobal(btn.rect().bottomLeft()) if btn is not None else QCursor.pos()
+        menu.exec(pos)
+
+
+    def _add_current_market_to_watchlist(self) -> None:
+        raw_name = self.txt_item_name_search.text().strip() if hasattr(self, "txt_item_name_search") else ""
+        if raw_name:
+            resolved = self._resolve_known_unique_name(raw_name) or raw_name.split(" — ", 1)[0].strip()
+            q = f"unique:{resolved}"
+            disp_lbl = resolved
+        else:
+            raw_attr = (self.txt_market_search.text() or "").strip()
+            if not raw_attr:
+                self.statusBar().showMessage(
+                    "Escribe primero un objeto arriba o unos atributos para guardarlos en Watchlist.", 5000
+                )
+                return
+            has_op = any(op in raw_attr for op in (">=", "<=", ">", "<"))
+            resolved_attr = "" if has_op else self._resolve_known_unique_name(raw_attr)
+            if resolved_attr:
+                q = f"unique:{resolved_attr}"
+                disp_lbl = resolved_attr
+            else:
+                q = raw_attr
+                disp_lbl = raw_attr.split(":", 1)[1].strip() if raw_attr.lower().startswith("unique:") else raw_attr
         wl = list(self.settings.get("market_watchlist") or [])
         budget = int(self.spn_wl_budget.value()) if hasattr(self, "spn_wl_budget") else 0
+        curr = str(self.cmb_wl_currency.currentData() or "exalted") if hasattr(self, "cmb_wl_currency") else "exalted"
         budgets = dict(self.settings.get("watchlist_budgets") or {})
         if budget > 0:
-            budgets[q] = budget
+            budgets[q] = {"amount": budget, "currency": curr}
         else:
             budgets.pop(q, None)
         self.settings["watchlist_budgets"] = budgets
         if q not in wl:
             wl.append(q)
-            self.settings["market_watchlist"] = wl[:6]
+            self.settings["market_watchlist"] = wl[:8]
         save_settings(self.settings)
         self._rebuild_watchlist_pills()
-        extra = f" (alerta ≤ {budget} Ex)" if budget > 0 else ""
-        self.statusBar().showMessage(f"⭐ Guardado en Watchlist: {q}{extra}", 5000)
+        extra = f" (alerta ≤ {budget} {_format_wl_currency_label(curr)})" if budget > 0 else ""
+        self.statusBar().showMessage(f"⭐ Vigilando en Watchlist: {disp_lbl}{extra}", 6000)
 
     def _on_watchlist_auto_poll_changed(self, checked: bool) -> None:
         self.settings["watchlist_auto_poll"] = bool(checked)
@@ -671,7 +1031,7 @@ class MarketTabMixin:
         if not hasattr(self, "_watchlist_poll_timer"):
             return
         enabled = bool(self.settings.get("watchlist_auto_poll", False))
-        mins = max(5, int(self.settings.get("watchlist_poll_minutes", 5) or 5))
+        mins = max(2, int(self.settings.get("watchlist_poll_minutes", 5) or 5))
         if enabled:
             self._watchlist_poll_timer.start(mins * 60 * 1000)
         else:
@@ -693,7 +1053,10 @@ class MarketTabMixin:
         raw = (query or "").strip()
         if raw.lower().startswith("unique:"):
             unm = raw.split(":", 1)[1].strip()
-            self.txt_market_search.setText(unm)
+            if hasattr(self, "txt_item_name_search"):
+                self.txt_item_name_search.setText(unm)
+            else:
+                self.txt_market_search.setText(unm)
             self._execute_market_search(item_name=unm, from_hotkey=False, append_eval=False)
             return
         self.txt_market_search.setText(raw)
@@ -703,7 +1066,7 @@ class MarketTabMixin:
     def _check_all_watchlist_queries(self, from_auto_poll: bool = False) -> None:
         if self._watchlist_checking:
             return
-        wl = list(self.settings.get("market_watchlist") or [])[:6]
+        wl = list(self.settings.get("market_watchlist") or [])[:8]
         if not wl:
             if not from_auto_poll:
                 self.statusBar().showMessage("Guarda primero alguna búsqueda en la Watchlist para revisarla.", 4000)
@@ -728,6 +1091,7 @@ class MarketTabMixin:
                                 return
                             time.sleep(0.1)
                     checked += 1
+                    res_obj: Optional[TradeSearchResult] = None
                     try:
                         if q.lower().startswith("unique:"):
                             unm = q.split(":", 1)[1].strip()
@@ -755,6 +1119,7 @@ class MarketTabMixin:
                                 rarity_option="any",
                                 max_fetch=5,
                             )
+                        res_obj = res
                         if res.listings:
                             badge = res.listings[0].price_label
                             med = res.median_price_label or "-"
@@ -768,7 +1133,7 @@ class MarketTabMixin:
                         badge = "429" if "429" in err_txt else "Error"
                         detail = f"No se pudo revisar: {err_txt[:140]}"
                     if not self._shutting_down:
-                        self._watchlist_bridge.item_checked.emit(q, badge, detail)
+                        self._watchlist_bridge.item_checked.emit(q, badge, detail, res_obj)
             finally:
                 if not self._shutting_down:
                     self._watchlist_bridge.finished.emit(
@@ -778,26 +1143,44 @@ class MarketTabMixin:
         threading.Thread(target=_worker, daemon=True, name="poe2_watchlist_batch").start()
 
 
-    def _on_watchlist_item_checked(self, query: str, badge: str, detail: str) -> None:
+    def _on_watchlist_item_checked(
+        self, query: str, badge: str, detail: str, result_obj: Any = None
+    ) -> None:
         self._watchlist_prices[query] = (badge, detail)
         self._rebuild_watchlist_pills()
         budgets = dict(self.settings.get("watchlist_budgets") or {})
-        budget_ex = int(budgets.get(query, 0) or 0)
-        if budget_ex > 0 and badge not in ("0 ofertas", "429", "Error"):
-            from .ui_overlay import _parse_price_to_ex_hint
-            min_ex = _parse_price_to_ex_hint(badge)
+        b_amt, b_cur = parse_watchlist_budget(budgets.get(query))
+        league = self.settings.get("selected_league", "Conquerors of Wraeclast")
+        rates = self.trade_client.get_cached_rates(league)
+        if b_amt > 0 and evaluate_watchlist_budget_hit(badge, b_amt, b_cur, rates=rates):
             deal_key = (query, badge)
             if not hasattr(self, "_watchlist_notified_deals"):
                 self._watchlist_notified_deals = set()
-            if 0 < min_ex <= float(budget_ex) and deal_key not in self._watchlist_notified_deals:
+            if deal_key not in self._watchlist_notified_deals:
                 self._watchlist_notified_deals.add(deal_key)
-                alert_msg = f"⭐ ¡Oferta Watchlist! {query[:36]} a {badge} (≤ {budget_ex} Ex)"
+                disp_q = query.split(":", 1)[1].strip() if query.lower().startswith("unique:") else query
+                b_short = format_watchlist_budget_short(b_amt, b_cur)
+                alert_msg = f"⭐ ¡Oferta Watchlist! {disp_q[:36]} a {badge} (≤ {b_short})"
                 self.statusBar().showMessage(alert_msg, 12000)
                 if hasattr(self, "snackbar") and self.snackbar is not None:
                     self.snackbar.show_message(alert_msg, "success")
                 if hasattr(self, "phase_toast") and self.phase_toast is not None:
                     try:
                         self.phase_toast.show_toast("⭐ Oferta Watchlist", alert_msg, duration_ms=9000)
+                    except Exception:
+                        pass
+                if (
+                    isinstance(result_obj, TradeSearchResult)
+                    and result_obj.listings
+                    and getattr(self, "price_toast_popup", None) is not None
+                    and (time.monotonic() - float(getattr(self, "_last_f9_ts", 0.0) or 0.0)) > 8.0
+                ):
+                    try:
+                        self.price_toast_popup.show_trade_result(
+                            result_obj,
+                            append_to_eval=False,
+                            avoid_widget=getattr(self, "upgrade_popup", None),
+                        )
                     except Exception:
                         pass
                 if hasattr(self, "_play_app_sound"):
@@ -824,20 +1207,25 @@ class MarketTabMixin:
         if not wl:
             lbl = QLabel("<span style='color:#6b7280;font-size:10.5px;'>Sin búsquedas guardadas</span>")
             self.watchlist_pills_lay.addWidget(lbl)
-        for q in wl[:6]:
-            disp_q = q.split(":", 1)[1].strip() if q.lower().startswith("unique:") else q
+        budgets = dict(self.settings.get("watchlist_budgets") or {})
+        for q in wl[:8]:
+            is_u = q.lower().startswith("unique:")
+            disp_q = q.split(":", 1)[1].strip() if is_u else q
             short = disp_q if len(disp_q) <= 22 else disp_q[:21] + "…"
-            budgets = dict(self.settings.get("watchlist_budgets") or {})
-            b_ex = int(budgets.get(q, 0) or 0)
-            b_tag = f" ≤{b_ex}Ex" if b_ex > 0 else ""
+            b_amt, b_cur = parse_watchlist_budget(budgets.get(q))
+            b_short = format_watchlist_budget_short(b_amt, b_cur)
+            b_tag = f" ≤{b_short}" if b_short else ""
+            ico = "🟠" if is_u else "🔎"
             price_info = self._watchlist_prices.get(q)
             if price_info:
                 badge, detail = price_info
-                btn_txt = f"🔎 {short}{b_tag} · {badge}"
+                btn_txt = f"{ico} {short}{b_tag} · {badge}"
                 tip = f"Buscar: {disp_q}\n{detail}"
             else:
-                btn_txt = f"🔎 {short}{b_tag}"
-                tip = f"Buscar: {disp_q}" + (f"\nAlerta si baja de {b_ex} Ex" if b_ex > 0 else "")
+                btn_txt = f"{ico} {short}{b_tag}"
+                tip = f"Buscar: {disp_q}" + (
+                    f"\nAlerta si baja de {b_short}" if b_short else ""
+                )
             btn = QPushButton(btn_txt)
             btn.setObjectName("AttrChipBtn")
             btn.setToolTip(tip)
@@ -881,8 +1269,16 @@ class MarketTabMixin:
 
     def _run_manual_market_search(self) -> None:
         q = self.txt_market_search.text().strip()
-        if q:
-            self._execute_market_search(attribute_query=q, from_hotkey=False)
+        if not q:
+            return
+        has_op = any(op in q for op in (">=", "<=", ">", "<"))
+        resolved = "" if has_op else self._resolve_known_unique_name(q)
+        if resolved:
+            if hasattr(self, "txt_item_name_search"):
+                self.txt_item_name_search.setText(resolved)
+            self._execute_market_search(item_name=resolved, from_hotkey=False, append_eval=False)
+            return
+        self._execute_market_search(attribute_query=q, from_hotkey=False)
 
 
     def _sync_inventory_scan_overlay_state(self) -> None:
@@ -1276,6 +1672,8 @@ class MarketTabMixin:
 
         self.btn_market_search.setEnabled(False)
         self.btn_market_search.setText("⏳ Buscando...")
+        if hasattr(self, "btn_item_name_search"):
+            self.btn_item_name_search.setEnabled(False)
         target_lbl = (
             special_item.display_label
             if special_item is not None
@@ -1378,6 +1776,8 @@ class MarketTabMixin:
     ) -> None:
         self.btn_market_search.setEnabled(True)
         self.btn_market_search.setText("🔍 Buscar por Atributos")
+        if hasattr(self, "btn_item_name_search"):
+            self.btn_item_name_search.setEnabled(True)
         self.last_trade_result = res
         self.btn_open_trade_web.setEnabled(bool(res.trade_url))
         self._update_currency_converter()
@@ -1488,6 +1888,8 @@ class MarketTabMixin:
     def _on_market_search_failed(self, err: str, from_hotkey: bool) -> None:
         self.btn_market_search.setEnabled(True)
         self.btn_market_search.setText("🔍 Buscar por Atributos")
+        if hasattr(self, "btn_item_name_search"):
+            self.btn_item_name_search.setEnabled(True)
         self.statusBar().showMessage(f"❌ Error en búsqueda de mercado: {err}")
         if from_hotkey:
             self._notify_price_message(err, force_floating=True)

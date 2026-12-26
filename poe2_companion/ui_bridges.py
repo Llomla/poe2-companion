@@ -15,7 +15,7 @@ class MarketSearchBridge(QObject):
 
 
 class WatchlistBatchBridge(QObject):
-    item_checked = Signal(str, str, str)  # (query, price_badge, tooltip_detail)
+    item_checked = Signal(str, str, str, object)  # (query, price_badge, tooltip_detail, trade_result_or_none)
     finished = Signal(str)
 
 

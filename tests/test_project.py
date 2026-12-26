@@ -1,0 +1,5609 @@
+from __future__ import annotations
+
+import ast
+import json
+import re
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+import poe2_companion
+from poe2_companion import secret_storage, storage
+from poe2_companion.hotkeys import PRICE_CHECK_KEY_OPTIONS
+from poe2_companion.log_watcher import (
+    filter_unallocated_passives,
+    parse_log_line,
+    scan_log_for_passive_allocations,
+    scan_recent_history,
+)
+from poe2_companion.models import SkillGroup
+from poe2_companion.ui_text_utils import decode_skill_line, encode_skill_group
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _read_main_ui_sources() -> str:
+    pkg = ROOT / "poe2_companion"
+    parts = [
+        (pkg / name).read_text(encoding="utf-8")
+        for name in (
+            "ui_main.py",
+            "ui_dashboard_tab.py",
+            "ui_market_tab.py",
+            "ui_builds_tab.py",
+            "ui_settings_tab.py",
+        )
+    ]
+    return "\n".join(parts)
+
+
+class VersionAndDocsTests(unittest.TestCase):
+    def test_package_version_matches_windows_metadata(self) -> None:
+        version_info = (ROOT / "version_info.txt").read_text(encoding="utf-8")
+        match = re.search(r"filevers=\((\d+),\s*(\d+),\s*(\d+),", version_info)
+        self.assertIsNotNone(match)
+        expected = ".".join(match.groups())
+        self.assertEqual(poe2_companion.__version__, expected)
+
+    def test_requirements_include_runtime_dependencies(self) -> None:
+        requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
+        self.assertIn("pyside6", requirements)
+        self.assertIn("pywebview", requirements)
+        self.assertIn("psutil", requirements)
+        self.assertNotIn("networkx", requirements)
+
+    def test_readme_hotkeys_are_accurate(self) -> None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("`F10`", readme)
+        self.assertNotIn("`F6`, `F10` o `Ctrl+D`", readme)
+
+    def test_price_hotkey_options_do_not_include_f10(self) -> None:
+        options = set(PRICE_CHECK_KEY_OPTIONS)
+        self.assertTrue({"F9", "F6", "Ctrl+D"}.issubset(options))
+        self.assertNotIn("F10", options)
+
+
+class SecretStorageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self._data_dir = storage.DATA_DIR
+        self._settings_file = storage.SETTINGS_FILE
+        storage.DATA_DIR = self.tmp
+        storage.SETTINGS_FILE = self.tmp / "settings.json"
+
+    def tearDown(self) -> None:
+        storage.DATA_DIR = self._data_dir
+        storage.SETTINGS_FILE = self._settings_file
+        self._tmp.cleanup()
+
+    def _require_dpapi(self) -> None:
+        if not secret_storage.protect_secret("probe"):
+            self.skipTest("DPAPI de Windows no disponible en este entorno")
+
+    def test_protect_and_unprotect_round_trip(self) -> None:
+        self._require_dpapi()
+        token = "abc123-session-token"
+        blob = secret_storage.protect_secret(token)
+        self.assertTrue(secret_storage.is_protected_blob(blob))
+        self.assertNotIn(token, blob)
+        self.assertEqual(secret_storage.unprotect_secret(blob), token)
+
+    def test_legacy_plaintext_session_is_migrated(self) -> None:
+        self._require_dpapi()
+        token = "legacy-plaintext-token"
+        storage.SETTINGS_FILE.write_text(
+            json.dumps(
+                {
+                    "client_txt_path": "C:\\Logs\\Client.txt",
+                    "poesessid": token,
+                    "overlay_visible": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        loaded = storage.load_settings()
+        self.assertEqual(loaded["poesessid"], token)
+
+        raw = storage.SETTINGS_FILE.read_text(encoding="utf-8")
+        self.assertNotIn(token, raw)
+        self.assertNotIn('"poesessid"', raw)
+        self.assertIn("poesessid_protected", raw)
+
+        storage.save_settings(loaded)
+        self.assertNotIn(token, storage.SETTINGS_FILE.read_text(encoding="utf-8"))
+
+    def test_clearing_session_removes_protected_blob(self) -> None:
+        self._require_dpapi()
+        token = "token-to-remove"
+        settings = {"client_txt_path": "C:\\Logs\\Client.txt", "poesessid": token}
+        storage.save_settings(settings)
+        self.assertIn("poesessid_protected", storage.SETTINGS_FILE.read_text(encoding="utf-8"))
+
+        settings["poesessid"] = ""
+        storage.save_settings(settings)
+        raw = storage.SETTINGS_FILE.read_text(encoding="utf-8")
+        self.assertNotIn(token, raw)
+        self.assertNotIn("poesessid", raw)
+
+
+class RefactorSmokeTests(unittest.TestCase):
+    def test_extracted_metric_card_alias_is_imported(self) -> None:
+        source = _read_main_ui_sources()
+        tree = ast.parse(source)
+        imported_aliases = {
+            alias.asname or alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+            and node.module == "ui_common_widgets"
+            for alias in node.names
+        }
+        self.assertIn("_make_metric_card", imported_aliases)
+        self.assertIn("_make_metric_card(", source)
+
+
+class DataLossRegressionTests(unittest.TestCase):
+    def test_skill_notes_survive_editor_round_trip(self) -> None:
+        original = SkillGroup(
+            main_skill="Maul",
+            supports=["Brutality", "Martial Tempo"],
+            notes="Genera Rage en forma de oso",
+        )
+        line = encode_skill_group(original)
+        self.assertIn(" // NOTAS: Genera Rage en forma de oso", line)
+        self.assertEqual(decode_skill_line(line), original)
+
+    def test_editor_is_flushed_before_view_refresh(self) -> None:
+        source = _read_main_ui_sources()
+        self.assertIn("def _flush_build_editor_to_memory", source)
+        self.assertIn("_flush_build_editor_to_memory()", source.split("def _refresh_all_views")[1])
+        self.assertIn("_editor_loaded_build_id", source)
+
+    def test_campaign_counters_are_dynamic(self) -> None:
+        ui = _read_main_ui_sources()
+        dialog = (ROOT / "poe2_companion" / "ui_common_widgets.py").read_text(encoding="utf-8")
+        self.assertNotIn("0/17", ui)
+        self.assertNotIn("24 Puntos", ui)
+        self.assertNotIn("24 Puntos", dialog)
+        self.assertIn("len(CAMPAIGN_ZONE_TIPS)", ui)
+        self.assertIn("len(CAMPAIGN_ZONE_TIPS)", dialog)
+
+    def test_import_overwrite_requires_confirmation(self) -> None:
+        source = _read_main_ui_sources()
+        self.assertIn("Build existente detectada", source)
+        self.assertIn("Reemplazar etapas", source)
+        self.assertIn("Fusionar sin borrar", source)
+        self.assertIn("def _apply_imported_build", source)
+
+
+class CaptureDiagnosticsTests(unittest.TestCase):
+    def test_capture_payload_has_status_reason_and_log(self) -> None:
+        source = (ROOT / "poe2_companion" / "webview_capture.py").read_text(encoding="utf-8")
+        for token in (
+            '"status": self.status',
+            '"reason": self.reason',
+            '"page_state": self.page_state',
+            '"log_file": str(self.log_path)',
+            "def on_window_closing",
+            "window.events.closing += on_closing",
+            "def report_state",
+            "INJECT_WITH_RETRY_JS",
+        ):
+            self.assertIn(token, source)
+
+    def test_ui_reports_capture_failures_and_timeouts(self) -> None:
+        source = _read_main_ui_sources()
+        for token in (
+            "readyReadStandardError",
+            "def _on_capture_timeout",
+            "def _archive_failed_capture",
+            "def _describe_capture",
+            "Captura de Mobalytics no completada",
+        ):
+            self.assertIn(token, source)
+        self.assertNotIn("int(exit_status)", source)
+        self.assertIn('getattr(exit_status, "value", exit_status)', source)
+
+    def test_capture_api_writes_partial_draft_on_close(self) -> None:
+        from poe2_companion.webview_capture import _CaptureApi
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            output = tmp_path / "capture.json"
+            log = tmp_path / "capture.log"
+            api = _CaptureApi(output, str(log))
+            api.report_state("challenge")
+            api.add_stage({"title": "Build", "stage": {"name": "Acto 1"}})
+            api.on_window_closing()
+
+            payload = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(payload["status"], "partial")
+            self.assertIn("cerró sin pulsar", payload["reason"])
+            self.assertEqual(payload["page_state"], "challenge")
+            self.assertEqual(len(payload["captured_stages"]), 1)
+            self.assertIn("log_file", payload["diagnostics"])
+            self.assertTrue(log.is_file())
+
+    def test_capture_subprocess_receives_log_path(self) -> None:
+        main_source = (ROOT / "poe2_companion" / "main.py").read_text(encoding="utf-8")
+        ui_source = _read_main_ui_sources()
+        self.assertIn("sys.argv[4]", main_source)
+        self.assertIn("str(self._capture_log_path)", ui_source)
+
+
+class ExtractionQualityTests(unittest.TestCase):
+    def test_js_uses_real_mobalytics_selectors(self) -> None:
+        source = (ROOT / "poe2_companion" / "webview_capture.py").read_text(encoding='utf-8')
+        for token in (
+            "[data-socket-skill-slug]",
+            "[data-socket-gem-slug]",
+            'a[data-testid="static-data-widget"][href*="/poe-2/database/"]',
+            "tree_summary",
+            "evidence: entityEvidence.slice(0, 80),",
+            "quality: {",
+            "allTabLabels.has(s.toLowerCase())",
+            ".slice(0, 12);",
+        ):
+            self.assertIn(token, source)
+        self.assertNotIn('a[href*="/poe-2/"], [data-tooltip], svg text, img[alt]', source)
+
+    def test_quality_summary_separates_data_from_evidence(self) -> None:
+        from poe2_companion.mobalytics_importer import summarize_capture_quality
+
+        payload = {
+            "captured_stages": [
+                {
+                    "skills": [{"main_skill": "Viper Strike"}],
+                    "gear_notes": ["Daggers: Glass Shank @ level 1"],
+                    "passives": [],
+                    "evidence": [{"kind": "gem", "label": "Viper Strike"}],
+                    "quality": {"warnings": ["sin notas de equipo"]},
+                },
+                {
+                    "skills": [{"main_skill": "Ethereal Knives"}],
+                    "gear_notes": [],
+                    "evidence": [
+                        {"kind": "gem", "label": "Ethereal Knives"},
+                        {"kind": "item", "label": "Rawhide Belt"},
+                    ],
+                },
+            ]
+        }
+        q = summarize_capture_quality(payload)
+        self.assertEqual(q["stages"], 2)
+        self.assertEqual(q["skills"], 2)
+        self.assertEqual(q["gear"], 1)
+        self.assertEqual(q["evidence"], 3)
+        self.assertTrue(q["complete"])
+        self.assertIn("1 etapa(s) sin notas de equipo", q["warnings"])
+        self.assertNotIn("sin notas de equipo", q["warnings"])
+
+    def test_incomplete_capture_is_flagged(self) -> None:
+        from poe2_companion.mobalytics_importer import summarize_capture_quality
+
+        payload = {
+            "captured_stages": [
+                {
+                    "skills": [],
+                    "gear_notes": [],
+                    "raw_items": [f"etiqueta {i}" for i in range(372)],
+                    "passives": ["5. Passive Tree"],
+                }
+            ]
+        }
+        q = summarize_capture_quality(payload)
+        self.assertFalse(q["complete"])
+        self.assertEqual(q["evidence"], 372)
+        self.assertIn("sin grupos de gemas", q["warnings"])
+        self.assertIn("sin notas de equipo", q["warnings"])
+
+    def test_partial_stage_warnings_are_contextual(self) -> None:
+        from poe2_companion.mobalytics_importer import summarize_capture_quality
+
+        payload = {
+            "captured_stages": [
+                {
+                    "skills": [{"main_skill": f"Skill {i}"}],
+                    "gear_notes": [f"Daggers: item {i}"] if i in (1, 3, 7) else [],
+                    "evidence": [{"kind": "gem", "label": f"Skill {i}"}],
+                    "quality": {
+                        "warnings": [] if i in (1, 3, 7) else ["sin notas de equipo"]
+                    },
+                }
+                for i in range(1, 11)
+            ]
+        }
+        q = summarize_capture_quality(payload)
+        self.assertEqual(q["stages"], 10)
+        self.assertEqual(q["skills"], 10)
+        self.assertEqual(q["gear"], 3)
+        self.assertTrue(q["complete"])
+        self.assertIn("7 etapa(s) sin notas de equipo", q["warnings"])
+        self.assertNotIn("sin notas de equipo", q["warnings"])
+
+    def test_tree_summary_is_reported_as_info_not_passives(self) -> None:
+        from poe2_companion.mobalytics_importer import summarize_capture_quality
+
+        q = summarize_capture_quality(
+            {
+                "captured_stages": [
+                    {
+                        "skills": [{"main_skill": "Viper Strike"}],
+                        "gear_notes": ["Daggers: Glass Shank"],
+                        "passives": [],
+                        "tree_summary": ["[Passive Tree] main: 106 123"],
+                    }
+                ]
+            }
+        )
+        self.assertEqual(q["passives"], 0)
+        self.assertEqual(q["tree_summary"], 1)
+        self.assertIn("no se pudieron extraer nodos del árbol", q["info"])
+
+    def test_importer_keeps_tree_summary_and_evidence(self) -> None:
+        from poe2_companion.mobalytics_importer import build_from_webview_capture
+
+        guide = build_from_webview_capture(
+            {
+                "title": "Shadow Daggers",
+                "url": "https://mobalytics.gg/poe-2/builds/shadow-daggers",
+                "captured_stages": [
+                    {
+                        "variant_name": "Level 1-13 (Act 1)",
+                        "min_level": 1,
+                        "max_level": 13,
+                        "skills": [
+                            {
+                                "main_skill": "Viper Strike",
+                                "supports": ["Escalating Poison"],
+                            }
+                        ],
+                        "tree_summary": ["[Passive Tree] main: 106 123"],
+                        "evidence": [{"kind": "item", "label": "Glass Shank"}],
+                        "gameplay_notes": "[The Beach] Dual wielding.",
+                    }
+                ],
+            },
+            known_uniques=set(),
+        )
+        stage = guide.stages[0]
+        self.assertIn("Resumen del árbol", stage.gameplay_notes)
+        self.assertEqual(stage.skills[0].main_skill, "Viper Strike")
+        self.assertEqual(stage.skills[0].supports, ["Escalating Poison"])
+        self.assertEqual(stage.name, "Level 1-13 (Act 1)")
+
+    def test_ui_summary_uses_quality_not_raw_equipment_lines(self) -> None:
+        source = _read_main_ui_sources()
+        self.assertNotIn("líneas de equipo", source)
+        self.assertIn("notas de equipo", source)
+        self.assertIn("summarize_capture_quality", source)
+        self.assertIn("Captura incompleta de Mobalytics", source)
+        self.assertIn("resumen(es) de árbol", source)
+        self.assertIn('q["info"]', source)
+
+
+class TreeSyncRegressionTests(unittest.TestCase):
+    def test_replace_import_preserves_existing_passives(self) -> None:
+        from poe2_companion.models import BuildGuide, BuildStage
+        from poe2_companion.ui_main import MainWindow
+
+        existing = BuildGuide(
+            title="Build anterior",
+            stages=[
+                BuildStage(
+                    name="Level 1-13 (Act 1)",
+                    passives=["Resolute Technique", "Iron Reflexes"],
+                )
+            ],
+        )
+        captured = BuildGuide(
+            title="Mobalytics",
+            stages=[BuildStage(name="Level 1-13 (Act 1)", passives=[])],
+        )
+        MainWindow._apply_imported_build(existing, captured, replace=True)
+        self.assertEqual(existing.title, "Mobalytics")
+        self.assertEqual(
+            existing.stages[0].passives, ["Resolute Technique", "Iron Reflexes"]
+        )
+
+    def test_merge_allocated_passives_keeps_character_history(self) -> None:
+        from poe2_companion.ui_main import MainWindow
+
+        old = [{"id": "aaa", "name": "A"}, {"id": "bbb", "name": "B"}]
+        scanned = [{"id": "bbb", "name": "B"}, {"id": "ccc", "name": "C"}]
+        merged = MainWindow._merge_allocated_passives(old, scanned)
+        self.assertEqual([e["id"] for e in merged], ["aaa", "bbb", "ccc"])
+
+    def test_capture_summary_does_not_claim_tree_nodes(self) -> None:
+        from poe2_companion.ui_main import MainWindow
+
+        payload = {
+            "captured_stages": [
+                {
+                    "skills": [{"main_skill": "Viper Strike"}],
+                    "gear_notes": ["Daggers: Glass Shank"],
+                    "passives": [],
+                    "tree_summary": ["[Passive Tree] main: 106 123"],
+                }
+            ]
+        }
+        text = MainWindow._describe_capture(payload, True)
+        self.assertIn("sin nodos para el mapa 1:1", text)
+        self.assertNotIn("+1 resumen(es) de árbol", text)
+
+    def test_tree_and_overlay_warn_when_stage_has_no_passives(self) -> None:
+        tree_src = (ROOT / "poe2_companion" / "ui_tree_viewer.py").read_text(encoding="utf-8")
+        overlay_src = (ROOT / "poe2_companion" / "ui_overlay.py").read_text(encoding="utf-8")
+        main_src = _read_main_ui_sources()
+        self.assertIn("_last_passives_missing", tree_src)
+        self.assertIn("no trae nodos de pasiva reconocibles", tree_src)
+        self.assertIn("Sin nodos de pasiva en esta etapa", tree_src)
+        self.assertNotIn("Sin nodos de pasiva en esta etapa", overlay_src)
+        self.assertIn("no trae nodos de pasiva", main_src)
+        self.assertIn("_merge_allocated_passives", main_src)
+
+    def test_tree_viewer_has_immediate_next_step_card_and_shortcuts(self) -> None:
+        tree_src = (ROOT / "poe2_companion" / "ui_tree_viewer.py").read_text(encoding="utf-8")
+        for frag in (
+            "self.next_step_card",
+            "self.lbl_next_step_title",
+            "self.lbl_next_step_detail",
+            "self.tree_progress",
+            "Objetivos completados",
+            "👉 PASO 1 (SIGUIENTE):",
+            "QShortcut(QKeySequence(key), self)",
+            "self._shortcut_next_step",
+            "self._shortcut_toggle_full_build",
+            "Atajos: <b>N</b> siguiente · <b>B</b> build completa · <b>F</b> vista completa.",
+        ):
+            self.assertIn(frag, tree_src)
+
+
+class ItemEvaluatorRegressionTests(unittest.TestCase):
+    def _lightning_build(self):
+        from poe2_companion.models import BuildGuide, BuildStage, SkillGroup
+
+        return BuildGuide(
+            title="Lightning Arrow Deadeye",
+            class_name="Ranger",
+            ascendancy="Deadeye",
+            stages=[
+                BuildStage(
+                    name="Act 1-3",
+                    skills=[SkillGroup(main_skill="Lightning Arrow", supports=["Lightning Attunement", "Added Lightning Damage"])],
+                    gear_notes=["Prioriza daño de rayo y vida."],
+                    gameplay_notes="Escala lightning damage, no fire.",
+                )
+            ],
+            key_mechanics=["Daño de rayo / shock"],
+        )
+
+    def test_infer_build_damage_types_detects_lightning_not_fire(self) -> None:
+        from poe2_companion.item_evaluator import infer_build_damage_types
+
+        types = infer_build_damage_types(self._lightning_build())
+        self.assertGreaterEqual(types.get("lightning", 0.0), 0.5)
+        self.assertLess(types.get("fire", 0.0), 0.2)
+
+    def test_off_build_fire_damage_is_not_marked_as_upgrade(self) -> None:
+        from poe2_companion.item_evaluator import DetailedItem, compare_item_against_equipped, score_item_for_build
+        from poe2_companion.models import CharacterState
+
+        build = self._lightning_build()
+        char = CharacterState(name="Tester", class_or_ascendancy="Deadeye", level=20)
+        equipped = DetailedItem(
+            item_class="Rings", trade_category="accessory.ring", rarity="Rare",
+            name="Anillo viejo", base_type="Iron Ring",
+            stats_extracted={"life": 40.0, "lightning_res": 20.0},
+        )
+        old_score = score_item_for_build(equipped, build, char_level=20).score_float
+        from poe2_companion.item_evaluator import equip_item_in_character_slot
+        equip_item_in_character_slot(char, equipped, old_score)
+
+        candidate = DetailedItem(
+            item_class="Rings", trade_category="accessory.ring", rarity="Rare",
+            name="Anillo fuego", base_type="Ruby Ring",
+            stats_extracted={"life": 40.0, "lightning_res": 20.0, "flat_fire": 2.0},
+        )
+        new_score = score_item_for_build(candidate, build, char_level=20).score_float
+        comp = compare_item_against_equipped(candidate, new_score, char, damage_types=score_item_for_build(candidate, build, 20).damage_types)
+        self.assertIsNotNone(comp)
+        assert comp is not None
+        self.assertFalse(comp.is_upgrade)
+        reasons = " ".join(comp.reasons).lower()
+        self.assertTrue(
+            ("fuego" in reasons) or ("mínimo" in reasons) or ("afinidad" in reasons),
+            reasons,
+        )
+
+    def test_aligned_lightning_damage_can_be_upgrade_with_baseline(self) -> None:
+        from poe2_companion.item_evaluator import (
+            DetailedItem, compare_item_against_equipped, equip_item_in_character_slot, score_item_for_build,
+        )
+        from poe2_companion.models import CharacterState
+
+        build = self._lightning_build()
+        char = CharacterState(name="Tester", class_or_ascendancy="Deadeye", level=20)
+        equipped = DetailedItem(
+            item_class="Rings", trade_category="accessory.ring", rarity="Rare",
+            name="Anillo viejo", base_type="Iron Ring",
+            stats_extracted={"life": 30.0},
+        )
+        old_score = score_item_for_build(equipped, build, char_level=20).score_float
+        equip_item_in_character_slot(char, equipped, old_score)
+
+        candidate = DetailedItem(
+            item_class="Rings", trade_category="accessory.ring", rarity="Rare",
+            name="Anillo rayo", base_type="Topaz Ring",
+            stats_extracted={"life": 55.0, "lightning_res": 30.0, "flat_lightning": 12.0},
+        )
+        fit = score_item_for_build(candidate, build, char_level=20)
+        comp = compare_item_against_equipped(candidate, fit.score_float, char, damage_types=fit.damage_types)
+        self.assertIsNotNone(comp)
+        assert comp is not None
+        self.assertTrue(comp.is_upgrade)
+        self.assertGreater(comp.pct_improvement, 0)
+
+    def test_no_baseline_never_claims_upgrade(self) -> None:
+        from poe2_companion.item_evaluator import DetailedItem, compare_item_against_equipped, score_item_for_build
+        from poe2_companion.models import CharacterState
+
+        build = self._lightning_build()
+        char = CharacterState(name="Tester", class_or_ascendancy="Deadeye", level=20)
+        candidate = DetailedItem(
+            item_class="Rings", trade_category="accessory.ring", rarity="Rare",
+            name="Anillo rayo", base_type="Topaz Ring",
+            stats_extracted={"life": 90.0, "lightning_res": 40.0, "flat_lightning": 20.0},
+        )
+        fit = score_item_for_build(candidate, build, char_level=20)
+        comp = compare_item_against_equipped(candidate, fit.score_float, char, damage_types=fit.damage_types)
+        self.assertIsNotNone(comp)
+        assert comp is not None
+        self.assertFalse(comp.is_upgrade)
+        self.assertIn("F10", " ".join(comp.reasons))
+
+    def test_ui_mentions_damage_types_and_real_baseline(self) -> None:
+        overlay = (ROOT / "poe2_companion" / "ui_overlay.py").read_text(encoding="utf-8")
+        main = _read_main_ui_sources()
+        self.assertIn("Daño buscado", overlay)
+        self.assertIn("Por qué", overlay)
+        self.assertIn("format_build_damage_types", main)
+        self.assertIn("Daño buscado", main)
+
+    def test_ring_comparison_checks_both_equipped_rings(self) -> None:
+        from poe2_companion.item_evaluator import (
+            DetailedItem, compare_item_against_equipped, equip_item_in_character_slot, score_item_for_build,
+        )
+        from poe2_companion.models import CharacterState
+
+        build = self._lightning_build()
+        char = CharacterState(name="Tester", class_or_ascendancy="Deadeye", level=20)
+        r1 = DetailedItem(
+            item_class="Rings", trade_category="accessory.ring", rarity="Rare",
+            name="Anillo A", base_type="Iron Ring",
+            stats_extracted={"life": 60.0, "lightning_res": 20.0},
+        )
+        r2 = DetailedItem(
+            item_class="Rings", trade_category="accessory.ring", rarity="Rare",
+            name="Anillo B", base_type="Topaz Ring",
+            stats_extracted={"life": 90.0, "lightning_res": 40.0},
+        )
+        equip_item_in_character_slot(char, r1, score_item_for_build(r1, build, 20).score_float)
+        equip_item_in_character_slot(char, r2, score_item_for_build(r2, build, 20).score_float)
+        candidate = DetailedItem(
+            item_class="Rings", trade_category="accessory.ring", rarity="Rare",
+            name="Anillo nuevo", base_type="Topaz Ring",
+            stats_extracted={"life": 45.0},
+        )
+        fit = score_item_for_build(candidate, build, 20)
+        comp = compare_item_against_equipped(candidate, fit.score_float, char, damage_types=fit.damage_types)
+        self.assertIsNotNone(comp)
+        assert comp is not None
+        self.assertIn(comp.slot_key, ("ring1", "ring2"))
+        self.assertTrue(any("ambos anillos" in r.lower() for r in comp.reasons))
+
+    def test_off_build_damage_is_explained_without_baseline(self) -> None:
+        from poe2_companion.item_evaluator import DetailedItem, compare_item_against_equipped, score_item_for_build
+        from poe2_companion.models import CharacterState
+
+        build = self._lightning_build()
+        char = CharacterState(name="Tester", class_or_ascendancy="Deadeye", level=20)
+        candidate = DetailedItem(
+            item_class="Rings", trade_category="accessory.ring", rarity="Rare",
+            name="Anillo fuego", base_type="Ruby Ring",
+            stats_extracted={"flat_fire": 10.0},
+        )
+        fit = score_item_for_build(candidate, build, 20)
+        comp = compare_item_against_equipped(candidate, fit.score_float, char, damage_types=fit.damage_types)
+        self.assertIsNotNone(comp)
+        assert comp is not None
+        reasons = " ".join(comp.reasons).lower()
+        self.assertIn("f10", reasons)
+        self.assertIn("fuego", reasons)
+        self.assertFalse(comp.is_upgrade)
+
+    def test_runtime_checks_include_data_dir_and_report(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from poe2_companion.runtime_checks import check_data_dir, format_runtime_checks_report
+
+        with tempfile.TemporaryDirectory() as td:
+            res = check_data_dir(str(Path(td) / "data"))
+            self.assertTrue(res.ok)
+            report = format_runtime_checks_report([res])
+            self.assertIn("[OK]", report)
+            self.assertIn("data_dir", report)
+
+    def test_ui_has_diagnostics_copy_reregister_and_damage_override(self) -> None:
+        main = _read_main_ui_sources()
+        runtime = (ROOT / "poe2_companion" / "runtime_checks.py").read_text(encoding="utf-8")
+        for fragment in (
+            "Copiar reporte",
+            "Re-registrar atajos",
+            "build_damage_override",
+            "Por qué",
+        ):
+            self.assertIn(fragment, main)
+        self.assertIn("format_runtime_checks_report", runtime)
+
+    def test_inventory_batch_scan_compares_and_persists(self) -> None:
+        from poe2_companion.item_evaluator import (
+            DetailedItem, compare_item_against_inventory, equip_item_in_character_slot, score_item_for_build,
+        )
+        from poe2_companion.models import CharacterState
+        from poe2_companion.storage import load_characters, save_characters
+
+        build = self._lightning_build()
+        char = CharacterState(name="Tester", class_or_ascendancy="Deadeye", level=20)
+        # Dos anillos en inventario escaneado (lote)
+        weak = DetailedItem(item_class="Rings", trade_category="accessory.ring", rarity="Rare", name="A", base_type="Iron Ring", stats_extracted={"life": 20.0})
+        strong = DetailedItem(item_class="Rings", trade_category="accessory.ring", rarity="Rare", name="B", base_type="Topaz Ring", stats_extracted={"life": 80.0, "lightning_res": 30.0, "flat_lightning": 10.0})
+        from poe2_companion.item_evaluator import serialize_equipped_item, infer_equipment_slot_family
+        for it in (weak, strong):
+            e = serialize_equipped_item(it, score_item_for_build(it, build, 20).score_float)
+            e["slot_family"] = infer_equipment_slot_family(it)
+            char.inventory_items.append(e)
+
+        candidate = DetailedItem(item_class="Rings", trade_category="accessory.ring", rarity="Rare", name="C", base_type="Topaz Ring", stats_extracted={"life": 60.0, "lightning_res": 20.0})
+        fit = score_item_for_build(candidate, build, 20)
+        comp = compare_item_against_inventory(candidate, fit.score_float, char, damage_types=fit.damage_types)
+        self.assertIsNotNone(comp)
+        assert comp is not None
+        self.assertIn("inventario escaneado", " ".join(comp.reasons).lower())
+
+        # Persistencia
+        import tempfile, os
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            from poe2_companion import storage
+            old_file = storage.CHARACTERS_FILE
+            try:
+                storage.CHARACTERS_FILE = Path(td) / "characters.json"
+                save_characters({"Tester": char})
+                loaded = load_characters()["Tester"]
+                self.assertEqual(len(loaded.inventory_items), 2)
+            finally:
+                storage.CHARACTERS_FILE = old_file
+
+    def test_ui_has_inventory_batch_mode_controls(self) -> None:
+        main = _read_main_ui_sources()
+        overlay = (ROOT / "poe2_companion" / "ui_overlay.py").read_text(encoding="utf-8")
+        for frag in (
+            "inventory_scan_mode",
+            "Modo lote inventario",
+            "Limpiar inventario escaneado",
+            "_add_item_to_scanned_inventory",
+            "tbl_inventory_scan",
+            "_set_selected_inventory_as_equipped",
+            "_delete_selected_inventory_item",
+            "set_inventory_scan_mode",
+        ):
+            self.assertIn(frag, main + overlay)
+        self.assertIn("MODO LOTE INVENTARIO ACTIVO", overlay)
+
+
+class BuildPresentationTests(unittest.TestCase):
+    def test_dashboard_has_quick_summary_and_section_tabs(self) -> None:
+        main = _read_main_ui_sources()
+        for frag in (
+            "TU BUILD EN 30 SEGUNDOS",
+            "self.lbl_quick_now",
+            "self.lbl_quick_combo",
+            "self.guide_tabs",
+            "🧭 Árbol",
+            "💎 Gemas",
+            "🛡️ Equipo",
+            "🔥 Cómo jugar",
+            "🏆 Decisiones",
+            "🧠 Mecánicas",
+            "self.lbl_quick_now.setText",
+        ):
+            self.assertIn(frag, main)
+        self.assertNotIn("guide_sub_stack", main)
+        self.assertNotIn("btn_view_combo_quests", main)
+
+    def test_overlay_prioritizes_attributes_gear_then_skills(self) -> None:
+        overlay = (ROOT / "poe2_companion" / "ui_overlay.py").read_text(encoding="utf-8")
+        for frag in (
+            "👉 AHORA: 1️⃣",
+            "self.btn_tab_now",
+            "🎯 Prioridades",
+            "🧬 Atributos",
+            "self.btn_tab_attributes",
+            "self.attributes_lay",
+            "ATRIBUTOS QUE BUSCA TU BUILD",
+            "build_attributes",
+            "damage_summary",
+            "3️⃣ HABILIDADES SIGUIENTES",
+            "target_tab = 1",
+        ):
+            self.assertIn(frag, overlay)
+        self.assertNotIn("btn_tab_tree", overlay)
+        self.assertNotIn("tree_steps_lay", overlay)
+        self.assertNotIn("next_tree_steps", overlay)
+
+    def test_main_feeds_build_attributes_to_overlay_without_tree_steps(self) -> None:
+        main = _read_main_ui_sources()
+        self.assertIn("build_attributes = self._market_preferred_attributes()", main)
+        self.assertIn("build_attributes=build_attributes", main)
+        self.assertIn("damage_summary=damage_summary", main)
+        self.assertNotIn("next_tree_steps=next_tree_steps", main)
+
+
+class MarketAttributeSearchTests(unittest.TestCase):
+    def test_attribute_query_parser_maps_aliases(self) -> None:
+        from poe2_companion.trade_api import Poe2TradeClient
+
+        client = Poe2TradeClient()
+        parsed, unknown = client.parse_attribute_query("spirit>=20 spell_gems>=2 all_attr>=10 int>=30")
+        self.assertEqual(unknown, [])
+        self.assertEqual(parsed, [("spell_gems", 2), ("spirit", 20), ("all_attr", 10), ("intelligence", 30)])
+
+    def test_search_by_attributes_never_filters_by_name_or_base(self) -> None:
+        from unittest.mock import patch
+        from poe2_companion.trade_api import Poe2TradeClient, TradeSearchResult
+
+        client = Poe2TradeClient()
+        client.stat_ids = {
+            "spirit": "explicit.spirit",
+            "spell_gems": "explicit.spell_gems",
+            "all_attr": "explicit.all_attr",
+        }
+        captured: dict[str, object] = {}
+
+        def fake_fetch(**kwargs):
+            captured.update(kwargs)
+            return TradeSearchResult(
+                item_query="x", league="x", query_id="id", total_found=3,
+                trade_url="url", min_price_label="", median_price_label="",
+            )
+
+        with patch.object(client, "_run_search_and_fetch", side_effect=fake_fetch):
+            client.search_by_attributes("spirit>=20 spell_gems>=2", league="Standard")
+        payload = captured["payload"]
+        query = payload["query"]  # type: ignore[index]
+        self.assertNotIn("name", query)
+        self.assertNotIn("term", query)
+        self.assertNotIn("type", query)
+        self.assertNotIn("type_filters", query.get("filters", {}))
+        self.assertEqual(len(query["stats"][0]["filters"]), 2)
+        self.assertIn("Atributos buscados", captured["filters_summary"])
+
+    def test_attribute_search_can_be_restricted_to_slot_family(self) -> None:
+        from unittest.mock import patch
+        from poe2_companion.trade_api import Poe2TradeClient, TradeSearchResult
+
+        client = Poe2TradeClient()
+        client.stat_ids = {"spirit": "explicit.spirit", "spell_gems": "explicit.spell_gems"}
+        captured: dict[str, object] = {}
+
+        def fake_fetch(**kwargs):
+            captured.update(kwargs)
+            return TradeSearchResult(
+                item_query="x", league="x", query_id="id", total_found=2,
+                trade_url="url", min_price_label="", median_price_label="",
+            )
+
+        with patch.object(client, "_run_search_and_fetch", side_effect=fake_fetch):
+            client.search_by_attributes("spirit>=20 spell_gems>=2", slot_family="amulet")
+        query = captured["payload"]["query"]  # type: ignore[index]
+        self.assertEqual(
+            query["filters"]["type_filters"]["filters"]["category"]["option"], "accessory.amulet"
+        )
+        self.assertNotIn("name", query)
+
+    def test_rare_search_payload_has_no_item_name_or_type(self) -> None:
+        from unittest.mock import patch
+        from poe2_companion.item_evaluator import DetailedItem
+        from poe2_companion.trade_api import Poe2TradeClient, TradeSearchResult
+
+        client = Poe2TradeClient()
+        client.stat_ids = {
+            "spell_gems": "explicit.spell_gems",
+            "spirit": "explicit.spirit",
+            "mana": "explicit.mana",
+            "intelligence": "explicit.int",
+            "total_life": "pseudo.life",
+            "total_ele_res": "pseudo.res",
+        }
+        captured: dict[str, object] = {}
+
+        def fake_fetch(**kwargs):
+            captured.update(kwargs)
+            return TradeSearchResult(
+                item_query="x", league="x", query_id="id", total_found=5,
+                trade_url="url", min_price_label="", median_price_label="",
+            )
+
+        item = DetailedItem(
+            item_class="Amulets", trade_category="accessory.amulet", rarity="Rare",
+            name="Collar", base_type="Solar Amulet",
+            stats_extracted={"spell_gem_levels": 2.0, "spirit": 30.0, "mana": 60.0,
+                             "intelligence": 25.0, "life": 70.0, "total_ele_res": 45.0},
+        )
+        with patch.object(client, "_run_search_and_fetch", side_effect=fake_fetch):
+            client.search_rare_item_market(item, league="Standard", slot_family="ring")
+        query = captured["payload"]["query"]  # type: ignore[index]
+        self.assertNotIn("name", query)
+        self.assertNotIn("term", query)
+        self.assertNotIn("type", query)
+        self.assertEqual(
+            query["filters"]["type_filters"]["filters"]["category"]["option"], "accessory.ring"
+        )
+        self.assertIn("Ranura: ring", captured["filters_summary"])
+        stat_ids = [f["id"] for f in query["stats"][0]["filters"]]
+        self.assertIn("explicit.spell_gems", stat_ids)
+        self.assertIn("explicit.spirit", stat_ids)
+        self.assertEqual(stat_ids.index("explicit.spell_gems"), 0)
+        self.assertLess(stat_ids.index("explicit.spirit"), stat_ids.index("pseudo.life"))
+
+    def test_serialized_items_store_slot_family(self) -> None:
+        from poe2_companion.item_evaluator import DetailedItem, serialize_equipped_item
+
+        ring = DetailedItem(
+            item_class="Rings", trade_category="accessory.ring", rarity="Rare",
+            name="A", base_type="Iron Ring", stats_extracted={"life": 20.0},
+        )
+        self.assertEqual(serialize_equipped_item(ring, 50.0)["slot_family"], "ring")
+
+    def test_ui_market_is_attribute_based(self) -> None:
+        main = _read_main_ui_sources()
+        self.assertIn("Buscar por Atributos", main)
+        self.assertIn("Atributos priorizados por la build", main)
+        self.assertNotIn("Escribe un único en inglés", main)
+        self.assertNotIn("search_unique_market(", main)
+
+    def test_visible_strings_have_no_mojibake(self) -> None:
+        # Un '?' entre letras es el patrón típico de mojibake (PESTA?A, expl?citos...).
+        pattern = re.compile(r"[A-Za-zÁÉÍÓÚáéíóúñÑ]\?[A-Za-zÁÉÍÓÚáéíóúñÑ]")
+        for path in sorted((ROOT / "poe2_companion").glob("*.py")):
+            src = path.read_text(encoding="utf-8")
+            for i, line in enumerate(src.splitlines(), 1):
+                self.assertIsNone(
+                    pattern.search(line),
+                    f"Mojibake en {path.name}:{i}: {line.strip()[:100]}",
+                )
+        main = _read_main_ui_sources()
+        for bad in ("?? Datos locales", "bytes ? modificado", "? Build activa", "{'s?'"):
+            self.assertNotIn(bad, main)
+        self.assertIn("📁 Datos locales (ruta)", main)
+        self.assertIn("🧩 Build activa", main)
+        self.assertIn("Árbol", main)
+
+    def test_market_inventory_panel_starts_collapsed(self) -> None:
+        main = _read_main_ui_sources()
+        self.assertIn("self.inv_panel.setVisible(False)", main)
+        self.assertIn("evalúa el objeto bajo el cursor, sin Ctrl+C manual", main)
+
+
+class MobalyticsPassiveTreeImportTests(unittest.TestCase):
+    """Regresiones para el árbol real que Mobalytics expone en __PRELOADED_STATE__."""
+
+    def test_collect_passive_tree_extracts_real_node_ids_and_names(self) -> None:
+        from poe2_companion.mobalytics_importer import _collect_passive_tree
+
+        pt = {
+            "mainTree": {
+                "selectedSlugs": ["node-50084", "node-28446", "node-50084"],
+                "priorityList": [
+                    {"slug": "node-18505", "name": "Crushing Verdict", "description": "passive-slow-attacks10"}
+                ],
+            },
+            "ascendancyTree": {"selectedSlugs": ["node-12345"]},
+            "set1Tree": {"selectedSlugs": ["node-23456"]},
+        }
+        out: list[str] = []
+        _collect_passive_tree(pt, out)
+        self.assertEqual(len(out), 2)
+        self.assertIn("50084", out[0])
+        self.assertIn("28446", out[0])
+        self.assertIn("12345", out[0])
+        self.assertIn("23456", out[0])
+        self.assertEqual(out[0].count("50084"), 1)
+        self.assertIn("Crushing Verdict", out[1])
+
+    def test_extract_preloaded_state_passives_from_html(self) -> None:
+        from poe2_companion.mobalytics_importer import _extract_preloaded_state_passives
+
+        state = {
+            "buildVariants": {
+                "values": [
+                    {
+                        "passiveTree": {
+                            "mainTree": {
+                                "selectedSlugs": ["node-50084", "node-28446"],
+                                "priorityList": [{"name": "Battle Trance"}],
+                            }
+                        }
+                    }
+                ]
+            }
+        }
+        html = (
+            "<html><script>window.__PRELOADED_STATE__="
+            + json.dumps(state)
+            + ";</script></html>"
+        )
+        out = _extract_preloaded_state_passives(html)
+        self.assertEqual(len(out), 2)
+        self.assertIn("50084", out[0])
+        self.assertIn("Battle Trance", out[1])
+
+    def test_capture_quality_and_build_keep_tree_ids(self) -> None:
+        from poe2_companion.mobalytics_importer import (
+            build_from_webview_capture,
+            summarize_capture_quality,
+        )
+
+        payload = {
+            "title": "Bear Druid",
+            "captured_stages": [
+                {
+                    "variant_name": "Act 1",
+                    "skills": [{"main_skill": "Furious Slam", "supports": ["Rapid Attacks"]}],
+                    "passives": ["Nodos Árbol IDs: 50084, 28446"],
+                    "tree_summary": ["[Passive Tree] main: 108 116"],
+                }
+            ],
+        }
+        quality = summarize_capture_quality(payload)
+        self.assertEqual(quality["passives"], 1)
+        self.assertEqual(quality["info"], "")
+        guide = build_from_webview_capture(payload)
+        self.assertTrue(
+            any("Nodos Árbol IDs" in line for line in guide.stages[0].passives)
+        )
+
+    def test_tree_data_resolves_mobalytics_ids(self) -> None:
+        from poe2_companion.tree_data import PassiveTreeGraph
+
+        graph = PassiveTreeGraph()
+        graph.ensure_loaded()
+        main_targets, _asc_targets = graph.extract_target_nodes_from_stage(
+            ["Nodos Árbol IDs: 50084, 28446"], set(), "Druid"
+        )
+        self.assertIn(50084, main_targets)
+        self.assertIn(28446, main_targets)
+
+    def test_canonical_ascendancy_names_accept_spanish_and_case(self) -> None:
+        from poe2_companion.mobalytics_importer import canonical_ascendancy_name
+
+        self.assertEqual(canonical_ascendancy_name("Infiltrador"), "Infiltrator")
+        self.assertEqual(canonical_ascendancy_name("infiltrator"), "Infiltrator")
+        self.assertEqual(canonical_ascendancy_name(" Asesino "), "Assassin")
+        self.assertEqual(canonical_ascendancy_name("Shaman"), "Shaman")
+
+    def test_capture_uses_tree_nodes_to_detect_changed_ascendancy(self) -> None:
+        from poe2_companion.mobalytics_importer import build_from_webview_capture
+
+        # Título antiguo Assassin, pero los nodos reales pertenecen a Infiltrator.
+        payload = {
+            "title": "SiahZ Perma Eclipse Shadow Assassin",
+            "captured_stages": [
+                {
+                    "variant_name": "Endgame",
+                    "skills": [{"main_skill": "Ethereal Knives"}],
+                    "passives": ["Nodos Árbol IDs: 1226, 45406, 50084"],
+                }
+            ],
+        }
+        guide = build_from_webview_capture(payload)
+        self.assertEqual(guide.ascendancy, "Infiltrator")
+        self.assertEqual(guide.class_name, "Shadow")
+
+        payload["ascendancy"] = "Infiltrador"
+        self.assertEqual(build_from_webview_capture(payload).ascendancy, "Infiltrator")
+
+    def test_resync_replaces_stages_and_updates_ascendancy(self) -> None:
+        from poe2_companion.models import BuildGuide, BuildStage
+        from poe2_companion.ui_main import MainWindow
+
+        old = BuildGuide(
+            title="Shadow antiguo",
+            ascendancy="Assassin",
+            stages=[BuildStage(name="Endgame", passives=["Nodos antiguos"])],
+        )
+        new = BuildGuide(
+            title="Shadow nuevo",
+            ascendancy="Infiltrador",
+            stages=[BuildStage(name="Endgame", passives=["Nodos Árbol IDs: 1226, 45406"])],
+        )
+        MainWindow._apply_imported_build(old, new, replace=True)
+        self.assertEqual(old.ascendancy, "Infiltrator")
+        self.assertEqual(old.stages[0].passives, ["Nodos Árbol IDs: 1226, 45406"])
+
+    def test_pob2_roundtrip_preserves_tree_ids_gems_and_notes(self) -> None:
+        from poe2_companion.mobalytics_importer import export_pob2_code, looks_like_pob_code, parse_pob2_code
+        from poe2_companion.models import BuildGuide, BuildStage, SkillGroup
+
+        guide = BuildGuide(
+            title="Mi Build",
+            class_name="Shadow",
+            ascendancy="Infiltrator",
+            source_url="https://example.test/build",
+            stages=[
+                BuildStage(
+                    name="Endgame",
+                    min_level=60,
+                    max_level=100,
+                    passives=["Nodos Árbol IDs: 50084, 28446, 1226", "Resumen extra"],
+                    skills=[SkillGroup(main_skill="Ethereal Knives", supports=["Biting Frost", "Fork"])],
+                    unique_items=["Headhunter"],
+                    gameplay_notes="Nota importante",
+                )
+            ],
+        )
+        code = export_pob2_code(guide)
+        self.assertTrue(looks_like_pob_code(code))
+        out = parse_pob2_code(code)
+        self.assertEqual(out.class_name, "Shadow")
+        self.assertEqual(out.ascendancy, "Infiltrator")
+        self.assertEqual(out.import_source, "pob")
+        self.assertTrue(any("50084" in ln and "28446" in ln for ln in out.stages[0].passives))
+        self.assertEqual(out.stages[0].skills[0].main_skill, "Ethereal Knives")
+        self.assertIn("Biting Frost", out.stages[0].skills[0].supports)
+        self.assertTrue(any("Nota importante" in (st.gameplay_notes or "") for st in out.stages))
+
+    def test_progression_advisor_surfaces_level_alerts(self) -> None:
+        from poe2_companion.models import BuildGuide, BuildStage, CharacterState, SkillGroup
+        from poe2_companion.progression_advisor import get_next_level_alerts
+
+        build = BuildGuide(
+            stages=[
+                BuildStage(
+                    name="Campana",
+                    min_level=1,
+                    max_level=30,
+                    skills=[SkillGroup(main_skill="Ethereal Knives", supports=["Biting Frost"])],
+                )
+            ]
+        )
+        alerts = get_next_level_alerts(CharacterState(name="X", level=25), build)
+        self.assertTrue(any("Ethereal Knives" in a for a in alerts))
+
+    def test_tree_status_counts_real_ids_and_manual_overrides(self) -> None:
+        from poe2_companion.models import BuildGuide, BuildStage, CharacterState
+        from poe2_companion.tree_data import PassiveTreeGraph
+
+        graph = PassiveTreeGraph()
+        graph.ensure_loaded()
+        build = BuildGuide(
+            stages=[BuildStage(passives=["Nodos Árbol IDs: 1226, 45406, 999999"])]
+        )
+        raw = " ".join(build.stages[0].passives)
+        import re
+
+        ids = [int(x) for x in re.findall(r"\b\d{3,6}\b", raw)]
+        real = [n for n in ids if n in graph.nodes]
+        self.assertEqual(real, [1226, 45406])
+
+        char = CharacterState(
+            name="X",
+            allocated_passives=[{"name": "Perfect Crime", "id": "1226", "source": "log"}],
+            manual_allocated_passive_ids=[45406],
+            manual_unallocated_passive_ids=[1226],
+        )
+        allocated = graph.resolve_allocated_from_client_log(
+            char.allocated_passives, class_name="Shadow", ascendancy="Infiltrator"
+        )
+        allocated = (allocated | set(char.manual_allocated_passive_ids)) - set(char.manual_unallocated_passive_ids)
+        self.assertIn(45406, allocated)
+        self.assertNotIn(1226, allocated)
+
+    def test_model_new_fields_roundtrip(self) -> None:
+        from poe2_companion.models import BuildGuide, CharacterState
+
+        b = BuildGuide(import_source="pob", last_synced_at="2026-01-01", source_fingerprint="abc")
+        b2 = BuildGuide.from_dict(b.to_dict())
+        self.assertEqual(b2.import_source, "pob")
+        self.assertEqual(b2.last_synced_at, "2026-01-01")
+        c = CharacterState(name="X", manual_allocated_passive_ids=[1, 2], manual_unallocated_passive_ids=[3], campaign_completed_keys=["act1:clearfell"])
+        c2 = CharacterState.from_dict(c.to_dict())
+        self.assertEqual(c2.manual_allocated_passive_ids, [1, 2])
+        self.assertEqual(c2.manual_unallocated_passive_ids, [3])
+        self.assertEqual(c2.campaign_completed_keys, ["act1:clearfell"])
+
+    def test_tree_data_accepts_canonical_and_spanish_ascendancy(self) -> None:
+        from poe2_companion.tree_data import PassiveTreeGraph
+
+        graph = PassiveTreeGraph()
+        graph.ensure_loaded()
+        meta = graph.get_ascendancy_meta("Infiltrador")
+        self.assertIsNotNone(meta)
+        self.assertEqual(str(meta.get("name", "")), "Infiltrator")
+        self.assertIsNotNone(graph.get_ascendancy_start_id("Infiltrador"))
+
+        _main, asc_targets = graph.extract_target_nodes_from_stage(
+            ["Nodos Árbol IDs: 1226, 45406"], set(), "Infiltrador"
+        )
+        self.assertIn(1226, asc_targets)
+        self.assertIn(45406, asc_targets)
+
+    def test_webview_js_harvests_preloaded_state_per_variant(self) -> None:
+        from poe2_companion.webview_capture import INJECT_TOOLBAR_JS
+
+        self.assertIn("window.__PRELOADED_STATE__", INJECT_TOOLBAR_JS)
+        self.assertIn("selectedSlugs", INJECT_TOOLBAR_JS)
+        self.assertIn("harvestNextJsEmbeddedData(variantIndex, activeVariantId)", INJECT_TOOLBAR_JS)
+        self.assertIn("data-key", INJECT_TOOLBAR_JS)
+        self.assertIn(
+            "extractCurrentPageStage(tabs[i].label, lo, hi, true, i, vKey)", INJECT_TOOLBAR_JS
+        )
+
+    def test_ui_exposes_packages_a_to_e_entrypoints(self) -> None:
+        main = _read_main_ui_sources()
+        self.assertIn("Exportar PoB2", main)
+        self.assertIn("Importar PoB2 archivo", main)
+        self.assertIn("Copiar búsqueda", main)
+        self.assertIn("Qué Recoger", main)
+        self.assertIn("get_next_level_alerts", main)
+        self.assertIn("Cambios detectados", main)
+
+        advisor = (ROOT / "poe2_companion" / "progression_advisor.py").read_text(encoding="utf-8")
+        self.assertIn("CAMPAIGN_MILESTONES", advisor)
+
+
+class PassiveLogTests(unittest.TestCase):
+    def test_unallocated_line_is_not_parsed_as_allocation(self) -> None:
+        ev = parse_log_line(
+            "2026/12/17 23:18:28 54993812 f4ab5976 [INFO Client 2916] "
+            "Successfully unallocated passive skill id: dagger18, name: Sharpened Storm"
+        )
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev.kind, "passive_unallocated")
+        self.assertEqual(ev.data["id"], "dagger18")
+
+    def test_allocated_and_reward_lines_still_parse(self) -> None:
+        alloc = parse_log_line(
+            "2026/12/19 22:38:48 11670906 f4ab5b1d [INFO Client 14548] "
+            "Successfully allocated passive skill id: dexterity41, name: Attribute"
+        )
+        self.assertIsNotNone(alloc)
+        self.assertEqual(alloc.kind, "passive_allocated")
+        self.assertEqual(alloc.data["id"], "dexterity41")
+
+        reward = parse_log_line(
+            "2026/12/19 20:21:34 3437250 3ef23181 [INFO Client 14548] "
+            ": You have received 2 Weapon Set Passive Skill Points."
+        )
+        self.assertIsNotNone(reward)
+        self.assertEqual(reward.kind, "passive_reward")
+        self.assertTrue(reward.data["weapon_set"])
+
+    def test_full_scan_applies_unallocations_and_ignores_other_characters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "Client.txt"
+            log.write_text(
+                "\n".join(
+                    [
+                        "2026/12/19 22:00:00 [INFO Client 1] Successfully allocated passive skill id: a1, name: Alpha",
+                        "2026/12/19 22:00:01 [INFO Client 1] Successfully allocated passive skill id: b2, name: Beta",
+                        "2026/12/19 22:00:02 [INFO Client 1] Successfully unallocated passive skill id: a1, name: Alpha",
+                        "2026/12/19 22:00:03 [INFO Client 1] Successfully unallocated passive skill id: old9, name: Old",
+                        "2026/12/19 22:00:04 [INFO Client 1] : You have received 2 Passive Skill Points.",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            entries = scan_log_for_passive_allocations(str(log))
+            self.assertEqual([e["id"] for e in entries], ["b2"])
+
+    def test_recent_scan_keeps_final_state_after_unallocate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "Client.txt"
+            log.write_text(
+                "\n".join(
+                    [
+                        "2026/12/19 22:00:00 [INFO Client 1] : Exilia (Infiltrador) is now level 10",
+                        "2026/12/19 22:00:01 [INFO Client 1] Successfully allocated passive skill id: a1, name: Alpha",
+                        "2026/12/19 22:00:02 [INFO Client 1] Successfully unallocated passive skill id: a1, name: Alpha",
+                        "2026/12/19 22:00:03 [INFO Client 1] Successfully allocated passive skill id: b2, name: Beta",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            chars, last, unallocated = scan_recent_history(str(log))
+            self.assertEqual(last, "Exilia")
+            self.assertEqual([e["id"] for e in chars["Exilia"].allocated_passives], ["b2"])
+            self.assertEqual(unallocated, {"a1"})
+
+    def test_unallocate_with_app_closed_does_not_resurrect_passive(self) -> None:
+        # La app cerrada guardó a1 en el historial; el log posterior dice que se quitó.
+        saved = [
+            {"id": "a1", "name": "Alpha", "time": "2026/12/18 10:00:00"},
+            {"id": "b2", "name": "Beta", "time": "2026/12/18 10:01:00"},
+        ]
+        remaining = filter_unallocated_passives(saved, {"a1"})
+        self.assertEqual([e["id"] for e in remaining], ["b2"])
+        # Sin bajas explícitas el historial queda intacto.
+        self.assertEqual(filter_unallocated_passives(saved, set()), saved)
+
+    def test_startup_merge_applies_log_unallocations(self) -> None:
+        main = _read_main_ui_sources()
+        self.assertIn("scanned, last_active, unallocated_keys = scan_recent_history(path, ignored_characters=ignored_low)", main)
+        self.assertIn("filter_unallocated_passives(", main)
+
+
+class DistributionHygieneTests(unittest.TestCase):
+    FORBIDDEN = (
+        "builds.json",
+        "builds.json.bak",
+        "characters.json",
+        "settings.json",
+        "crafting_projects.json",
+        "session_history.json",
+        "filter_config.json",
+        "crash_error.log",
+        "logs",
+    )
+
+    def test_seed_data_is_generic(self) -> None:
+        seed = ROOT / "build_seed_data"
+        for name in ("poe2_tree_1_0_v3.json", "icon_index.json", "trade_catalog_cache.json", "uniques_db.json"):
+            self.assertTrue((seed / name).is_file(), f"Falta {name} en build_seed_data")
+        for name in self.FORBIDDEN:
+            self.assertFalse((seed / name).exists(), f"{name} no debe estar en build_seed_data")
+
+    def test_local_data_is_restored_but_not_packaged(self) -> None:
+        # dist/data puede contener datos personales: el release los restaura a propósito
+        # después de empaquetar. Lo que no puede pasar es que entren en el ZIP.
+        ps = (ROOT / "scripts" / "build_release.ps1").read_text(encoding="utf-8")
+        self.assertIn("DATA_RESTORED", ps)
+        data = ROOT / "dist" / "PoE2Companion" / "data"
+        if not data.exists():
+            return
+        with zipfile.ZipFile(ROOT / "dist" / "PoE2Companion-Windows.zip") as archive:
+            entries = {name.replace("\\", "/") for name in archive.namelist()}
+        for path in data.iterdir():
+            if path.is_file() and path.name in self.FORBIDDEN:
+                self.assertFalse(
+                    any(entry.endswith(f"/data/{path.name}") for entry in entries),
+                    f"{path.name} está en dist/data local pero no debe estar en el ZIP",
+                )
+
+    def test_runtime_diagnostics_reports_data_dir_and_file_status(self) -> None:
+        main = _read_main_ui_sources()
+        self.assertIn("Datos locales (ruta)", main)
+        self.assertIn("builds.json.bak", main)
+        self.assertIn("characters.json", main)
+        self.assertIn("settings.json", main)
+        self.assertIn("DATA_DIR", main)
+
+    def test_release_script_preserves_local_data(self) -> None:
+        ps = (ROOT / "scripts" / "build_release.ps1").read_text(encoding="utf-8")
+        self.assertIn("DATA_BACKUP", ps)
+        self.assertIn("DATA_RESTORED", ps)
+        self.assertIn("Compress-Archive", ps)
+        self.assertLess(ps.index("Compress-Archive"), ps.index("DATA_RESTORED"))
+        self.assertIn("DATA_BACKUP_REMOVED", ps)
+        self.assertLess(ps.index("DATA_RESTORED"), ps.index("DATA_BACKUP_REMOVED"))
+        # El respaldo solo se borra cuando la restauración terminó bien.
+        self.assertIn("if (-not (Test-Path -LiteralPath $distData))", ps)
+
+    def test_release_script_has_no_mojibake(self) -> None:
+        ps = (ROOT / "scripts" / "build_release.ps1").read_text(encoding="utf-8")
+        for bad in ("fall?", "c?digo", "despu?s"):
+            self.assertNotIn(bad, ps)
+        self.assertIn("falló", ps)
+        self.assertIn("código", ps)
+        self.assertIn("después", ps)
+
+    def test_zip_has_no_personal_files(self) -> None:
+        zip_path = ROOT / "dist" / "PoE2Companion-Windows.zip"
+        with zipfile.ZipFile(zip_path) as archive:
+            names = {name.replace("\\", "/") for name in archive.namelist()}
+        for name in self.FORBIDDEN:
+            self.assertFalse(
+                any(Path(entry).name == name for entry in names),
+                f"{name} no debe estar en el ZIP (ni en /data/ ni en la raíz)",
+            )
+
+
+class TreePhasesAndPartsTests(unittest.TestCase):
+    def test_infer_level_range_handles_41_to_maps(self) -> None:
+        from poe2_companion.mobalytics_importer import infer_level_range_from_label
+
+        lo, hi, _zones = infer_level_range_from_label("🔰41-Maps", 4, 6)
+        self.assertEqual((lo, hi), (41, 65))
+
+    def test_tree_viewer_does_not_mix_mapping_into_leveling_stage(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from poe2_companion.icon_manager import IconManager
+        from poe2_companion.models import BuildGuide, BuildStage, CharacterState
+        from poe2_companion.tree_data import PassiveTreeGraph
+        from poe2_companion.ui_tree_viewer import PassiveTreeViewerWidget
+
+        _app = QApplication.instance() or QApplication([])
+        graph = PassiveTreeGraph()
+        graph.ensure_loaded()
+        icons = IconManager(graph)
+        viewer = PassiveTreeViewerWidget(graph, icons, on_toggle_stage_passive=lambda _n: None)
+        self.assertTrue(viewer._show_step_numbers)
+
+        # Simula el orden real de Mobalytics: Mapping en índice 0 y 1-21 en índice 1
+        mapping_stage = BuildStage(
+            id="st_map",
+            name="⭐Mapping",
+            min_level=65,
+            max_level=100,
+            passives=["Nodos Árbol IDs: 10364, 42857, 7576, 33866, 49220, 36778, 36479, 12925, 61196, 56045"],
+        )
+        early_stage = BuildStage(
+            id="st_early",
+            name="🔰1-21",
+            min_level=1,
+            max_level=21,
+            passives=["Nodos Árbol IDs: 10364, 42857"],
+        )
+        build = BuildGuide(
+            title="Test Shadow",
+            class_name="Shadow",
+            ascendancy="Infiltrator",
+            stages=[mapping_stage, early_stage],
+        )
+        char = CharacterState(name="Tester", level=5, class_or_ascendancy="Shadow")
+
+        # Verificar tanto en 'current' (defecto) como en 'up_to_current'
+        for mode in ("current", "up_to_current"):
+            viewer._phase_mode = mode
+            pos = viewer.cmb_phase_mode.findData(mode)
+            if pos >= 0:
+                viewer.cmb_phase_mode.setCurrentIndex(pos)
+            viewer.refresh_tree_state(char, build, early_stage)
+            self.assertNotIn(49220, viewer._last_targets, f"No debe mezclar Mapping en modo {mode}")
+            self.assertIn(10364, viewer._last_targets)
+            self.assertIn(42857, viewer._last_targets)
+
+        # Verificar orden cronológico de píldoras/entries
+        ordered = viewer._ordered_stage_entries(build.stages)
+        self.assertEqual(ordered[0][1].id, "st_early")
+        self.assertEqual(ordered[1][1].id, "st_map")
+
+
+class MarketRedesignTests(unittest.TestCase):
+    def test_market_tab_has_new_visual_elements_and_preserves_contracts(self) -> None:
+        main = _read_main_ui_sources()
+        for frag in (
+            "MarketHeroCard",
+            "AttrChipBtn",
+            "ItemInspectorCard",
+            "MarketTable",
+            "self.inv_panel.setVisible(False)",
+            "Buscar por Atributos",
+            "evalúa el objeto bajo el cursor, sin Ctrl+C manual",
+            "_append_market_attr_chip",
+        ):
+            self.assertIn(frag, main)
+
+
+class CraftingEngineTests(unittest.TestCase):
+    def test_full_crafting_lifecycle_and_whittling_and_vaal(self) -> None:
+        import random
+
+        from poe2_companion.crafting_engine import (
+            CraftedMod,
+            apply_material,
+            get_whittling_target_index,
+            new_base_item,
+            reforge_three_to_one,
+            salvage_item_preview,
+            to_clipboard_text,
+        )
+        from poe2_companion.item_evaluator import parse_detailed_clipboard_item
+
+        rng = random.Random(42)
+        it = new_base_item("gothic_dagger", ilvl=80)
+        self.assertEqual(it.rarity, "Normal")
+
+        # Normal -> Magic (1 mod)
+        r = apply_material(it, "transmutation", rng=rng)
+        self.assertTrue(r.ok)
+        it = r.new_item
+        self.assertEqual(it.rarity, "Magic")
+        self.assertEqual(len(it.mods), 1)
+
+        # Magic -> 2 mods
+        r = apply_material(it, "augmentation", rng=rng)
+        self.assertTrue(r.ok)
+        it = r.new_item
+        self.assertEqual(len(it.mods), 2)
+
+        # Magic -> Rare (3 mods)
+        r = apply_material(it, "regal", rng=rng)
+        self.assertTrue(r.ok)
+        it = r.new_item
+        self.assertEqual(it.rarity, "Rare")
+        self.assertEqual(len(it.mods), 3)
+
+        # Exalted -> 4 mods
+        r = apply_material(it, "exalted", rng=rng)
+        self.assertTrue(r.ok)
+        it = r.new_item
+        self.assertEqual(len(it.mods), 4)
+
+        # Chaos en PoE 2 reemplaza SOLO 1 mod (mantiene la cantidad)
+        before_cnt = len(it.mods)
+        r = apply_material(it, "chaos", rng=rng)
+        self.assertTrue(r.ok)
+        it = r.new_item
+        self.assertEqual(len(it.mods), before_cnt)
+
+        # Omen of Whittling debe eliminar el mod de MENOR req_ilvl no fracturado
+        it.mods[0] = CraftedMod(
+            "m_hi", "prefix", "phys_pct", "{v}% increased Physical Damage", 1, 75, 130, 154, 145, ("physical",)
+        )
+        it.mods[1] = CraftedMod(
+            "m_low", "suffix", "light_radius_w", "{v}% increased Light Radius", 1, 1, 5, 10, 7, ("utility",)
+        )
+        it.mods[2].req_ilvl = 60
+        it.mods[3].req_ilvl = 55
+        self.assertEqual(get_whittling_target_index(it), 1)
+        r = apply_material(it, "chaos", active_omens={"omen_whittling"}, rng=rng)
+        self.assertTrue(r.ok)
+        self.assertIn("omen_whittling", r.consumed_omens)
+        self.assertFalse(any(m.mod_id == "m_low" for m in r.new_item.mods))
+        it = r.new_item
+
+        # Fracturing bloquea 1 mod
+        r = apply_material(it, "fracturing", rng=rng)
+        self.assertTrue(r.ok)
+        it = r.new_item
+        self.assertTrue(it.has_fractured())
+
+        # Artificer + Runa + Calidad
+        r = apply_material(it, "artificer", rng=rng)
+        self.assertTrue(r.ok)
+        it = r.new_item
+        self.assertEqual(it.sockets, 1)
+        r = apply_material(it, "rune_iron", rng=rng)
+        self.assertTrue(r.ok)
+        it = r.new_item
+        self.assertEqual(it.runes, ["rune_iron"])
+        r = apply_material(it, "whetstone", rng=rng)
+        self.assertTrue(r.ok)
+        it = r.new_item
+        self.assertEqual(it.quality, 5)
+
+        # Salvage preview antes de corromper
+        salv = salvage_item_preview(it)
+        self.assertTrue(any("Artificer's Shard" in s for s in salv))
+        self.assertTrue(any("Whetstone" in s for s in salv))
+
+        # Texto exportado debe ser parseable por el evaluador real
+        clip_txt = to_clipboard_text(it)
+        det = parse_detailed_clipboard_item(clip_txt)
+        self.assertIsNotNone(det)
+        self.assertEqual(det.rarity, "Rare")
+
+        # Vaal Orb corrompe e impide más orbes, pero permite cambiar runas
+        r = apply_material(it, "vaal", active_omens={"omen_corruption"}, rng=rng)
+        self.assertTrue(r.ok)
+        it = r.new_item
+        self.assertTrue(it.corrupted)
+        r_blocked = apply_material(it, "exalted", rng=rng)
+        self.assertFalse(r_blocked.ok)
+        r_rune = apply_material(it, "rune_desert", rng=rng)
+        self.assertTrue(r_rune.ok)
+
+        # Reforja 3->1: ilvl mínimo y Waystone +1 tier
+        ref_rare = reforge_three_to_one("rare_gear", (82, 74, 80), base_id="gothic_dagger", rng=rng)
+        self.assertTrue(ref_rare.ok)
+        self.assertEqual(ref_rare.output_ilvl, 74)
+        self.assertIsNotNone(ref_rare.item_result)
+        self.assertEqual(ref_rare.item_result.ilvl, 74)
+
+        ref_ws = reforge_three_to_one("waystones", (70, 70, 70), waystone_tier=7, rng=rng)
+        self.assertTrue(ref_ws.ok)
+        self.assertIn("Tier 8", ref_ws.title)
+
+    def test_catalysts_instill_build_plans_mod_pool_sim_and_market_query(self) -> None:
+        import random
+
+        from poe2_companion.crafting_engine import (
+            CraftedMod,
+            apply_amulet_instill,
+            apply_material,
+            build_market_query_from_crafted,
+            generate_build_crafting_plan,
+            get_available_mods_for_base,
+            new_base_item,
+            simulate_crafting_trials,
+        )
+        from poe2_companion.models import BuildGuide, BuildStage, SkillGroup
+
+        # Catalysts solo en joyería y reemplazo de tipo
+        dagger = new_base_item("gothic_dagger", ilvl=80)
+        self.assertFalse(apply_material(dagger, "catalyst_flesh").ok)
+        amu = new_base_item("solar_amulet", ilvl=80)
+        r = apply_material(amu, "catalyst_flesh")
+        self.assertTrue(r.ok)
+        self.assertEqual(r.new_item.quality, 5)
+        r = apply_material(r.new_item, "catalyst_flesh")
+        self.assertEqual(r.new_item.quality, 10)
+        r = apply_material(r.new_item, "catalyst_neural")
+        self.assertEqual(r.new_item.quality, 5)
+        amu = r.new_item
+
+        # Instill solo en amuletos no corruptos
+        self.assertFalse(apply_amulet_instill(dagger, "First Blood").ok)
+        r_in = apply_amulet_instill(amu, "Furious Wellspring")
+        self.assertTrue(r_in.ok)
+        self.assertEqual(r_in.new_item.instilled_notable, "Furious Wellspring")
+
+        # Planes personalizados por arquetipo
+        druid = BuildGuide(title="Bear Druid", class_name="Druid", ascendancy="Shaman", stages=[BuildStage(skills=[SkillGroup(main_skill="Maul")])])
+        shadow = BuildGuide(title="Perma Eclipse Shadow", class_name="Shadow", ascendancy="Assassin", stages=[BuildStage(skills=[SkillGroup(main_skill="Blade of Night")])])
+        caster = BuildGuide(title="Arc Stormweaver", class_name="Sorceress", ascendancy="Stormweaver", stages=[BuildStage(skills=[SkillGroup(main_skill="Spark", supports=["Spell Echo"])])])
+
+        self.assertEqual(generate_build_crafting_plan(druid, "weapon").recommended_base_id, "crumbling_maul")
+        self.assertEqual(generate_build_crafting_plan(shadow, "weapon").recommended_base_id, "gothic_dagger")
+        self.assertEqual(generate_build_crafting_plan(caster, "weapon").recommended_base_id, "attuned_wand")
+
+        # Pool de mods bloquea tiers altos con ilvl bajo
+        low_pool = get_available_mods_for_base("gothic_dagger", ilvl=20)
+        hi_pool = get_available_mods_for_base("gothic_dagger", ilvl=82)
+        low_phys = next(m for m in low_pool["prefixes"] if m["group"] == "phys_pct")
+        hi_phys = next(m for m in hi_pool["prefixes"] if m["group"] == "phys_pct")
+        self.assertFalse(next(t for t in low_phys["tiers"] if t["tier"] == 1)["unlocked"])
+        self.assertTrue(next(t for t in hi_phys["tiers"] if t["tier"] == 1)["unlocked"])
+
+        # Simulación Monte Carlo + Query de Mercado
+        rare_d = new_base_item("gothic_dagger", ilvl=82)
+        rare_d.rarity = "Rare"
+        rare_d.mods = [
+            CraftedMod("a", "prefix", "accuracy", "+{v} to Accuracy Rating", 2, 48, 170, 259, 210),
+            CraftedMod("b", "suffix", "attack_speed", "{v}% increased Attack Speed", 1, 72, 22, 27, 25),
+            CraftedMod("c", "suffix", "level_melee", "+{v} to Level of all Melee Skills", 2, 58, 3, 3, 3),
+        ]
+        sim = simulate_crafting_trials(rare_d, "exalted", {"phys_pct", "flat_phys"}, trials=30, rng=random.Random(1))
+        self.assertEqual(sim.trials, 30)
+        self.assertGreaterEqual(sim.hit_rate_pct, 0.0)
+        q = build_market_query_from_crafted(rare_d)
+        self.assertIn("attack_speed>=", q)
+        self.assertIn("melee_gems>=", q)
+
+
+class NewModulesTests(unittest.TestCase):
+    def test_player_death_and_session_tracker(self) -> None:
+        from poe2_companion.log_watcher import parse_log_line
+        from poe2_companion.session_tracker import SessionTracker
+
+        ev_en = parse_log_line("2026/12/20 19:00:00 12345 [INFO Client 1] : Shomla has been slain.")
+        self.assertIsNotNone(ev_en)
+        self.assertEqual(ev_en.kind, "player_death")
+        ev_es = parse_log_line("2026/12/20 19:01:00 12346 [INFO Client 1] : Llomla ha sido asesinado.")
+        self.assertIsNotNone(ev_es)
+        self.assertEqual(ev_es.kind, "player_death")
+
+        st = SessionTracker(start_ts=1000.0)
+        st.on_zone_change("Hideout", now_ts=1010.0)
+        st.on_zone_change("Steppe", area_level=79, now_ts=1020.0)
+        st.on_death("Shomla")
+        st.on_trade_whisper({"buyer": "Bob", "item": "Goldrim", "price": "2 divine"}, rates={"divine": 100.0, "chaos": 5.0})
+        st.on_zone_change("Hideout", now_ts=1220.0)  # 200s map run
+        sm = st.get_summary(now_ts=1300.0)
+        self.assertEqual(sm["maps_completed"], 1)
+        self.assertEqual(sm["deaths"], 1)
+        self.assertEqual(sm["sales_count"], 1)
+        self.assertAlmostEqual(sm["sales_total_ex"], 200.0)
+
+    def test_loot_filter_and_portable_build_roundtrip(self) -> None:
+        from poe2_companion.loot_filter_gen import (
+            decode_portable_build_code,
+            encode_portable_build_code,
+            generate_poe2_loot_filter,
+        )
+        from poe2_companion.models import BuildGuide, BuildStage, SkillGroup
+
+        build = BuildGuide(
+            title="Test Bear Druid",
+            class_name="Druid",
+            ascendancy="Shaman",
+            assigned_character="PrivateCharName",
+            stages=[BuildStage(name="Act 1", skills=[SkillGroup(main_skill="Maul")], unique_items=["Goldrim"])],
+            combo_rotation=["Roar -> Rampage"],
+        )
+        flt = generate_poe2_loot_filter(build, strictness="strict", min_craft_ilvl=78)
+        self.assertIn("ItemLevel >= 78", flt)
+        self.assertIn("Ruination Maul", flt)
+        self.assertIn("Divine Orb", flt)
+
+        code = encode_portable_build_code(build)
+        self.assertTrue(code.startswith("POE2B1:"))
+        decoded = decode_portable_build_code(code)
+        self.assertEqual(decoded.title, build.title)
+        self.assertEqual(decoded.assigned_character, "")
+        self.assertEqual(decoded.combo_rotation, ["Roar -> Rampage"])
+
+    def test_waystone_greater_perfect_orbs_f10_and_comparator(self) -> None:
+        import random
+
+        from poe2_companion.crafting_engine import (
+            CraftedMod,
+            analyze_waystone_danger,
+            apply_material,
+            compare_crafted_items,
+            from_equipped_entry,
+            new_base_item,
+        )
+
+        rng = random.Random(9)
+        # Orbes Perfect/Greater garantizan tier alto
+        dag = new_base_item("gothic_dagger", ilvl=82)
+        r = apply_material(dag, "perfect_transmutation", rng=rng)
+        self.assertTrue(r.ok)
+        self.assertLessEqual(r.new_item.mods[0].tier, 2)
+        r2 = apply_material(r.new_item, "greater_augmentation", rng=rng)
+        self.assertTrue(r2.ok)
+        self.assertLessEqual(r2.new_item.mods[1].tier, 3)
+
+        # Waystone danger analysis
+        ws = new_base_item("waystone_t15", ilvl=80)
+        ws.rarity = "Rare"
+        ws.mods = [
+            CraftedMod("w1", "prefix", "ws_drop_pct", "{v}% increased Waystones found in Area", 1, 70, 50, 75, 65),
+            CraftedMod("w2", "suffix", "ws_minus_max_res", "Players have -{v}% to all maximum Resistances", 1, 75, 10, 14, 12),
+            CraftedMod("w3", "suffix", "ws_less_recovery", "Players have {v}% less Recovery Rate of Life and ES", 1, 72, 40, 55, 50),
+        ]
+        info = analyze_waystone_danger(ws)
+        self.assertEqual(info["danger_level"], "¡PELIGROSO!")
+        self.assertEqual(info["drop_pct"], 65)
+
+        # Importar F10 y comparar Antes vs Después
+        entry = {
+            "name": "Soul Band",
+            "base_type": "Ruby Ring",
+            "item_class": "Ring",
+            "slot_family": "ring",
+            "rarity": "Rare",
+            "stats": {"life_total": 62, "fire_res": 31, "cold_res": 24},
+        }
+        before = from_equipped_entry("ring1", entry)
+        self.assertEqual(before.name, "Soul Band")
+        self.assertEqual(len(before.mods), 3)
+        after = apply_material(before, "exalted", rng=rng).new_item
+        diff = compare_crafted_items(before, after)
+        self.assertEqual(len(diff["added_mods"]), 1)
+        self.assertEqual(len(diff["kept_mods"]), 3)
+
+
+class FinalPolishTests(unittest.TestCase):
+    def test_crafted_item_json_round_trip(self) -> None:
+        from poe2_companion.crafting_engine import CraftedItem, CraftedMod
+
+        orig = CraftedItem(
+            base_id="solar_amulet",
+            name="Phoenix Charm",
+            base_name="Solar Amulet",
+            item_class="Amulet",
+            slot_family="amulet",
+            ilvl=82,
+            rarity="Rare",
+            quality=20,
+            max_sockets=1,
+            sockets=1,
+            runes=["rune_iron"],
+            implicit="+15 to Spirit",
+            corrupted_implicit="+5% to all Elemental Resistances",
+            mods=[
+                CraftedMod("m1", "prefix", "life", "+{v} to maximum Life", 1, 74, 90, 99, 95, ("life",), fractured=True),
+                CraftedMod("m2", "suffix", "fire_res", "+{v}% to Fire Resistance", 2, 60, 36, 40, 38, ("fire", "res")),
+            ],
+            corrupted=True,
+            catalyst_type="Life",
+            instilled_notable="Mind Over Matter",
+        )
+        raw = orig.to_dict()
+        restored = CraftedItem.from_dict(raw)
+        self.assertEqual(restored.base_id, orig.base_id)
+        self.assertEqual(restored.name, orig.name)
+        self.assertEqual(restored.ilvl, 82)
+        self.assertEqual(restored.quality, 20)
+        self.assertEqual(restored.runes, ["rune_iron"])
+        self.assertEqual(restored.corrupted, True)
+        self.assertEqual(restored.catalyst_type, "Life")
+        self.assertEqual(restored.instilled_notable, "Mind Over Matter")
+        self.assertEqual(restored.corrupted_implicit, orig.corrupted_implicit)
+        self.assertEqual(len(restored.mods), 2)
+        self.assertTrue(restored.mods[0].fractured)
+        self.assertEqual(restored.mods[0].tags, ("life",))
+        self.assertEqual(restored.mods[1].value, 38)
+
+    def test_crafting_projects_storage_round_trip(self) -> None:
+        from poe2_companion.crafting_engine import new_base_item
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_dir = storage.DATA_DIR
+            old_file = storage.CRAFTING_PROJECTS_FILE
+            try:
+                storage.DATA_DIR = Path(tmp)
+                storage.CRAFTING_PROJECTS_FILE = Path(tmp) / "crafting_projects.json"
+                self.assertEqual(storage.load_crafting_projects(), [])
+                item = new_base_item("waystone_t15", ilvl=80)
+                item.name = "Test Waystone"
+                storage.save_crafting_projects([
+                    {"id": "p1", "label": "Mi T15", "saved_at": "2026-12-20 19:40", "item": item.to_dict()}
+                ])
+                loaded = storage.load_crafting_projects()
+                self.assertEqual(len(loaded), 1)
+                self.assertEqual(loaded[0]["label"], "Mi T15")
+                self.assertEqual(loaded[0]["item"]["base_id"], "waystone_t15")
+                self.assertTrue(storage.CRAFTING_PROJECTS_FILE.is_file())
+            finally:
+                storage.DATA_DIR = old_dir
+                storage.CRAFTING_PROJECTS_FILE = old_file
+
+    def test_seed_index_contains_waystone_artwork_without_currency_omens(self) -> None:
+        import json
+
+        seed_idx = json.loads((ROOT / "build_seed_data" / "icon_index.json").read_text(encoding="utf-8"))
+        bases = seed_idx.get("bases") or {}
+        self.assertIn("waystone (tier 15)", bases)
+        self.assertIn("EndgameMap15.webp", bases["waystone (tier 15)"])
+        self.assertNotIn("omen of chaotic rarity", bases)
+        im_src = (ROOT / "poe2_companion" / "icon_manager.py").read_text(encoding="utf-8")
+        self.assertIn('"waystone":', im_src)
+
+    def test_watchlist_batch_check_wiring(self) -> None:
+        main_src = _read_main_ui_sources()
+        bridges_src = (ROOT / "poe2_companion" / "ui_bridges.py").read_text(encoding="utf-8")
+        self.assertIn("class WatchlistBatchBridge", bridges_src)
+        self.assertIn("btn_check_wl", main_src)
+        self.assertIn("def _check_all_watchlist_queries", main_src)
+        self.assertIn("WatchlistBatchBridge", main_src)
+        self.assertIn("crafting_projects\\.json", (ROOT / "scripts" / "build_release.ps1").read_text(encoding="utf-8"))
+
+
+class EquipScanAndPaperdollTests(unittest.TestCase):
+    def test_equip_hotkey_options_and_price_hotkey_isolation(self) -> None:
+        from poe2_companion.hotkeys import EQUIP_KEY_OPTIONS
+
+        self.assertTrue({"F10", "F11", "Ctrl+E", "Alt+E"}.issubset(set(EQUIP_KEY_OPTIONS.keys())))
+        self.assertNotIn("F10", PRICE_CHECK_KEY_OPTIONS)
+
+    def test_from_equipped_entry_accepts_evaluator_stat_keys(self) -> None:
+        from poe2_companion.crafting_engine import from_equipped_entry
+
+        entry = {
+            "name": "Storm Treads",
+            "base_type": "Silk Slippers",
+            "item_class": "Boots",
+            "slot_family": "boots",
+            "rarity": "Rare",
+            "stats": {
+                "life": 72.0,
+                "move_speed": 30.0,
+                "all_ele_res": 12.0,
+                "melee_gem_levels": 2.0,
+            },
+        }
+        it = from_equipped_entry("boots", entry)
+        rendered = " | ".join(m.render_text() for m in it.mods)
+        self.assertIn("+72 to maximum Life", rendered)
+        self.assertIn("30% increased Movement Speed", rendered)
+        self.assertIn("+12% to all Elemental Resistances", rendered)
+        self.assertIn("+2 to Level of all Melee Skills", rendered)
+
+    def test_main_wires_equip_scan_and_live_paperdoll_refresh(self) -> None:
+        main_src = _read_main_ui_sources()
+        hub_src = (ROOT / "poe2_companion" / "ui_character_hub.py").read_text(encoding="utf-8")
+        self.assertIn("def _on_equip_scan_mode_toggled", main_src)
+        self.assertIn("def _equip_item_and_notify", main_src)
+        self.assertIn("def _remove_character_equipped_slot", main_src)
+        self.assertIn("def _on_equip_hotkey_changed", main_src)
+        self.assertIn("self.character_hub.refresh_view(char, build)", main_src)
+        self.assertIn("btn_equip_scan", hub_src)
+        self.assertIn("all_ele_res", hub_src)
+        self.assertIn('_ival("life", "life_total")', hub_src)
+        self.assertIn("Pegar aquí", hub_src)
+
+
+class ExpandedOverlayAndAutoFlowTests(unittest.TestCase):
+    def test_phase_progress_computation_and_uniques(self) -> None:
+        from poe2_companion.models import BuildGuide, BuildStage, CharacterState, SkillGroup
+        from poe2_companion.phase_progress import compute_phase_progress, normalize_gem_key
+
+        st = BuildStage(
+            name="Acto 2: Progresión",
+            min_level=16,
+            max_level=30,
+            passives=["Nodos Árbol IDs: 101, 102, 103, 104"],
+            skills=[SkillGroup(main_skill="Maul (Rage)", supports=["Rapid Attacks", "Brutality"])],
+            unique_items=["Goldrim", "Wanderlust"],
+        )
+        bg = BuildGuide(title="Bear Test", stages=[st])
+        ch = CharacterState(
+            name="Hero",
+            level=24,
+            manual_allocated_passive_ids=[101, 102],
+            owned_gems=[normalize_gem_key("Maul"), normalize_gem_key("Rapid Attacks")],
+            owned_uniques=["Wanderlust"],
+            equipped_items={
+                "helmet": {
+                    "name": "Goldrim", "base_type": "Leather Cap", "score": 80.0,
+                    "stats": {"all_ele_res": 30.0},
+                },
+                "boots": {
+                    "name": "Old Boots", "base_type": "Boots", "score": 40.0,
+                    "stats": {"fire_res": 10.0},
+                },
+            },
+        )
+        prog = compute_phase_progress(ch, bg, st)
+        self.assertEqual(prog.passives_done, 2)
+        self.assertEqual(prog.passives_total, 4)
+        self.assertEqual(prog.passives_pct, 50)
+        self.assertEqual(prog.gems_done, 2)
+        self.assertEqual(prog.gems_total, 3)
+        self.assertEqual(prog.uniques_done, 2)
+        self.assertTrue(prog.uniques[0].equipped)
+        self.assertTrue(prog.uniques[1].owned)
+        self.assertEqual(prog.res_totals["fire_res"], 40)
+        self.assertEqual(prog.res_totals["cold_res"], 30)
+        self.assertEqual(prog.weakest_slot_label, "BOTAS")
+        self.assertGreater(prog.overall_pct, 50)
+
+    def test_character_owned_gems_uniques_and_session_history_round_trip(self) -> None:
+        from poe2_companion.models import CharacterState
+        from poe2_companion.session_tracker import SessionTracker
+
+        ch = CharacterState(name="X", owned_gems=["maul", "brutality"], owned_uniques=["Goldrim"])
+        ch2 = CharacterState.from_dict(ch.to_dict())
+        self.assertEqual(ch2.owned_gems, ["maul", "brutality"])
+        self.assertEqual(ch2.owned_uniques, ["Goldrim"])
+
+        st = SessionTracker(start_ts=100.0)
+        st.on_zone_change("Sandspit", area_level=65, log_timestamp="10:00:00", now_ts=110.0)
+        st.on_zone_change("Hideout", log_timestamp="10:02:00", now_ts=130.0)
+        st.on_death("X")
+        st.on_trade_whisper({"buyer": "Bob", "item": "Goldrim", "price": "5 Exalted"}, log_timestamp="10:03:00")
+        with tempfile.TemporaryDirectory() as tmp:
+            old_dir = storage.DATA_DIR
+            old_f = storage.SESSION_HISTORY_FILE
+            try:
+                storage.DATA_DIR = Path(tmp)
+                storage.SESSION_HISTORY_FILE = Path(tmp) / "session_history.json"
+                storage.save_session_history(st.to_dict())
+                loaded = storage.load_session_history()
+                st2 = SessionTracker()
+                st2.load_from_dict(loaded)
+                self.assertEqual(len(st2.runs), 1)
+                self.assertEqual(st2.runs[0].zone, "Sandspit")
+                self.assertEqual(st2.deaths, 1)
+                self.assertEqual(len(st2.sales), 1)
+                self.assertEqual(st2.sales[0].buyer, "Bob")
+            finally:
+                storage.DATA_DIR = old_dir
+                storage.SESSION_HISTORY_FILE = old_f
+
+    def test_expanded_overlay_and_autosave_wiring(self) -> None:
+        overlay_src = (ROOT / "poe2_companion" / "ui_overlay.py").read_text(encoding="utf-8")
+        main_src = _read_main_ui_sources()
+        ps_src = (ROOT / "scripts" / "build_release.ps1").read_text(encoding="utf-8")
+        for tok in ("def set_view_mode", "btn_expand", "btn_quick_scan", "expanded_tabs", "def _copy_quick_whisper_reply"):
+            self.assertIn(tok, overlay_src)
+        for tok in ("_editor_autosave_timer", "def _autosave_build_editor", "clip_build_banner", "compute_phase_progress", "save_session_history"):
+            self.assertIn(tok, main_src)
+        self.assertIn("session_history\\.json", ps_src)
+
+
+class LootFilterStudioTests(unittest.TestCase):
+    def test_all_presets_and_themes_generate_valid_poe2_filter_syntax(self) -> None:
+        from poe2_companion.loot_filter_gen import (
+            FILTER_THEMES,
+            FilterConfig,
+            generate_poe2_loot_filter,
+            validate_poe2_filter_text,
+        )
+        from poe2_companion.models import BuildGuide, BuildStage
+
+        build = BuildGuide(
+            title="Test Shadow",
+            class_name="Shadow",
+            ascendancy="Infiltrator",
+            stages=[BuildStage(name="Endgame", unique_items=["Astramentis", "Headhunter"])],
+        )
+        for preset in ("campaign", "balanced", "endgame", "uber"):
+            for theme_id in FILTER_THEMES.keys():
+                cfg = FilterConfig(color_theme=theme_id)
+                cfg.apply_preset(preset)
+                txt = generate_poe2_loot_filter(build, config=cfg)
+                ok, warns, count = validate_poe2_filter_text(txt)
+                self.assertTrue(ok, f"preset={preset} theme={theme_id} warns={warns}")
+                self.assertGreaterEqual(count, 12)
+                for cls_tok in ('"Waystones"', '"Omen"', '"Augment"', '"Uncut Skill Gems"', '"Tablet"', '"Pinnacle Keys"', '"Quest Items"'):
+                    self.assertIn(cls_tok, txt)
+                self.assertIn("Stellar Amulet", txt)
+                self.assertIn("Heavy Belt", txt)
+
+    def test_checklist_toggles_and_custom_bases_are_respected(self) -> None:
+        from poe2_companion.loot_filter_gen import (
+            FilterConfig,
+            generate_poe2_loot_filter,
+            get_filter_preview_samples,
+            validate_poe2_filter_text,
+        )
+
+        cfg = FilterConfig(
+            show_gold=False,
+            show_omens=False,
+            show_salvage_items=False,
+            custom_highlight_bases=["Crescent Dagger"],
+            custom_hide_bases=["Driftwood Club"],
+        )
+        txt = generate_poe2_loot_filter(None, config=cfg)
+        ok, warns, _cnt = validate_poe2_filter_text(txt)
+        self.assertTrue(ok, warns)
+        self.assertIn("[13] ORO OCULTO POR CHECKLIST", txt)
+        self.assertIn("[3] PRESAGIOS OCULTOS POR CHECKLIST", txt)
+        self.assertNotIn("Sockets >= 1", txt)
+        self.assertIn('"Crescent Dagger"', txt)
+        self.assertIn('"Driftwood Club"', txt)
+
+        samples = {s["category"]: s for s in get_filter_preview_samples(cfg, None)}
+        self.assertFalse(samples["Oro"]["visible"])
+        self.assertFalse(samples["Presagio Tier S"]["visible"])
+        self.assertTrue(samples["Currency Tier S"]["visible"])
+
+    def test_filter_config_storage_round_trip(self) -> None:
+        from poe2_companion.loot_filter_gen import FilterConfig
+
+        cfg = FilterConfig(
+            strictness="endgame",
+            color_theme="colorblind",
+            min_waystone_tier=14,
+            min_gold_stack=750,
+            show_salvage_items=False,
+            custom_highlight_bases=["Stellar Amulet"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            old_dir = storage.DATA_DIR
+            old_f = storage.FILTER_CONFIG_FILE
+            try:
+                storage.DATA_DIR = Path(tmp)
+                storage.FILTER_CONFIG_FILE = Path(tmp) / "filter_config.json"
+                storage.save_filter_config(cfg.to_dict())
+                loaded = FilterConfig.from_dict(storage.load_filter_config())
+                self.assertEqual(loaded.strictness, "endgame")
+                self.assertEqual(loaded.color_theme, "colorblind")
+                self.assertEqual(loaded.min_waystone_tier, 14)
+                self.assertEqual(loaded.min_gold_stack, 750)
+                self.assertFalse(loaded.show_salvage_items)
+                self.assertEqual(loaded.custom_highlight_bases, ["Stellar Amulet"])
+            finally:
+                storage.DATA_DIR = old_dir
+                storage.FILTER_CONFIG_FILE = old_f
+        self.assertIn("filter_config\\.json", (ROOT / "scripts" / "build_release.ps1").read_text(encoding="utf-8"))
+
+
+class UniquesDatabaseTests(unittest.TestCase):
+    def test_seed_uniques_db_contains_boss_and_global_drops(self) -> None:
+        from poe2_companion.uniques_db import format_drop_short, format_drop_tooltip, get_unique_db
+
+        db = get_unique_db()
+        self.assertGreaterEqual(db.count(), 400)
+
+        ing = db.lookup("Ingenuity")
+        self.assertIsNotNone(ing)
+        self.assertEqual(ing.base_type, "Utility Belt")
+        self.assertTrue(ing.boss_exclusive)
+        self.assertFalse(ing.chanceable)
+        self.assertIn("King in the Mists", ing.drop_source)
+        self.assertIn("Ritual", ing.drop_location)
+
+        temp = db.lookup("Temporalis")
+        self.assertIsNotNone(temp)
+        self.assertIn("Zarokh", temp.drop_source)
+        self.assertFalse(temp.chanceable)
+
+        howa = db.lookup("Hand of Wisdom and Action")
+        self.assertIsNotNone(howa)
+        self.assertIn("Xesht", howa.drop_source)
+
+        mor = db.lookup("Morior Invictus")
+        self.assertIsNotNone(mor)
+        self.assertIn("Arbiter of Ash", mor.drop_source)
+
+        astra = db.lookup("Astramentis")
+        self.assertIsNotNone(astra)
+        self.assertEqual(astra.base_type, "Stellar Amulet")
+        self.assertFalse(astra.boss_exclusive)
+        self.assertTrue(astra.chanceable)
+        self.assertIn("Chance en Stellar Amulet", format_drop_short(astra))
+        self.assertIn("Orb of Chance", format_drop_tooltip(astra))
+
+    def test_phase_progress_and_filter_use_uniques_db(self) -> None:
+        from poe2_companion.loot_filter_gen import FilterConfig, _collect_build_bases, generate_poe2_loot_filter
+        from poe2_companion.models import BuildGuide, BuildStage, CharacterState
+        from poe2_companion.phase_progress import compute_phase_progress
+
+        st = BuildStage(name="Endgame", min_level=55, max_level=100, unique_items=["Ingenuity", "Morior Invictus", "Astramentis"])
+        bg = BuildGuide(title="Test", stages=[st])
+        ch = CharacterState(name="Hero", level=70)
+        prog = compute_phase_progress(ch, bg, st)
+        by_name = {u.name: u for u in prog.uniques}
+        self.assertTrue(by_name["Ingenuity"].boss_exclusive)
+        self.assertIn("King in the Mists", by_name["Ingenuity"].drop_short)
+        self.assertTrue(by_name["Astramentis"].chanceable)
+
+        _craft, unique_drop, chance_only = _collect_build_bases(bg)
+        # Grand Regalia (Morior Invictus) MUST be highlighted as Unique drop, NEVER as Chance Orb white base!
+        self.assertIn("Grand Regalia", unique_drop)
+        self.assertNotIn("Grand Regalia", chance_only)
+        self.assertIn("Stellar Amulet", chance_only)
+        flt = generate_poe2_loot_filter(bg, config=FilterConfig())
+        self.assertIn("Grand Regalia", flt)
+
+
+class BuildPaperdollAndPopupTests(unittest.TestCase):
+    def test_stage_recommended_gear_round_trip_and_paperdoll_mapping(self) -> None:
+        from poe2_companion.models import BuildGuide, BuildStage
+        from poe2_companion.ui_build_paperdoll import build_stage_paperdoll_slots
+
+        st = BuildStage(
+            name="41-Maps",
+            min_level=41,
+            max_level=65,
+            unique_items=["Astramentis", "Ingenuity", "Goldrim"],
+            recommended_gear={
+                "weapon": {
+                    "slot": "weapon",
+                    "name": "Custom Dagger",
+                    "base_type": "Crescent Dagger",
+                    "rarity": "Rare",
+                    "priority": 1,
+                    "runes": ["Iron Rune"],
+                    "mods": ["+2 to Level of all Melee Skills"],
+                }
+            },
+        )
+        restored = BuildStage.from_dict(st.to_dict())
+        self.assertEqual(restored.recommended_gear["weapon"]["name"], "Custom Dagger")
+
+        bg = BuildGuide(title="Shadow", class_name="Shadow", ascendancy="Infiltrator", stages=[restored])
+        slots = build_stage_paperdoll_slots(bg, restored)
+        # All 10 gear slots + 2 flasks + 3 charms populated
+        for key in ("weapon", "offhand", "helmet", "chest", "gloves", "boots", "amulet", "ring1", "ring2", "belt", "flask1", "flask2", "charm1", "charm2", "charm3"):
+            self.assertIn(key, slots)
+        self.assertEqual(slots["weapon"]["name"], "Custom Dagger")
+        self.assertEqual(slots["amulet"]["name"], "Astramentis")
+        self.assertEqual(slots["belt"]["name"], "Ingenuity")
+        self.assertEqual(slots["helmet"]["name"], "Goldrim")
+        self.assertTrue(slots["belt"]["boss_exclusive"])
+
+    def test_negative_upgrade_wording_and_two_row_popup_buttons(self) -> None:
+        from poe2_companion.item_evaluator import DetailedItem, _compare_item_against_slot
+        from poe2_companion.models import CharacterState
+
+        ch = CharacterState(
+            name="Hero",
+            level=65,
+            equipped_items={
+                "weapon": {
+                    "name": "Corruption Thirst", "base_type": "Bloodletting Dagger", "item_class": "Daggers",
+                    "score": 59.7, "total_dps": 171.6, "phys_dps": 157.2, "ele_dps": 14.4, "stats": {},
+                }
+            },
+        )
+        cand = DetailedItem(
+            item_class="Daggers", trade_category="weapon.dagger", rarity="Rare",
+            name="Demon Thirst", base_type="Charged Dirk", total_dps=123.2, phys_dps=102.8, ele_dps=20.4,
+        )
+        comp = _compare_item_against_slot(cand, 51.9, ch)
+        joined = " ".join(comp.reasons)
+        self.assertIn("Baja", joined)
+        self.assertIn("Empeora", joined)
+        self.assertNotIn("Sube solo -", joined)
+        self.assertNotIn("Mejora del -", joined)
+
+        ov_src = (ROOT / "poe2_companion" / "ui_overlay.py").read_text(encoding="utf-8")
+        self.assertIn("Guardar en Mi Equipo (F10)", ov_src)
+        self.assertIn("market_row", ov_src)
+
+    def test_full_app_overlay_defaults_hotkeys_and_wiring(self) -> None:
+        from poe2_companion import hotkeys, storage
+
+        for key, expected in (
+            ("app_overlay_always_on_top", True),
+            ("app_overlay_mode", "floating"),
+            ("app_overlay_opacity", 1.0),
+            ("full_app_hotkey", "Alt+P"),
+            ("start_minimized_to_overlay", False),
+        ):
+            self.assertIn(key, storage.DEFAULT_SETTINGS)
+            self.assertEqual(storage.DEFAULT_SETTINGS[key], expected)
+
+        self.assertTrue({"Alt+P", "F4", "Ctrl+Space"}.issubset(set(hotkeys.FULL_APP_KEY_OPTIONS)))
+        self.assertNotIn("F10", hotkeys.PRICE_CHECK_KEY_OPTIONS)
+        self.assertEqual(hotkeys.HOTKEY_ID_TOGGLE_FULL_APP, 9105)
+        self.assertTrue(callable(hotkeys.focus_poe2_window))
+        self.assertTrue(callable(hotkeys.force_window_topmost))
+
+        ov_src = (ROOT / "poe2_companion" / "ui_overlay.py").read_text(encoding="utf-8")
+        self.assertIn("btn_fullscreen_app", ov_src)
+        self.assertIn("on_open_full_app", ov_src)
+
+        main_src = _read_main_ui_sources()
+        for frag in (
+            "return_to_game_overlay",
+            "set_app_display_mode",
+            "toggle_full_app_overlay",
+            "show_initial_window",
+            "btn_mode_mini",
+            "btn_mode_floating",
+            "btn_mode_fullscreen",
+            "WindowStaysOnTopHint",
+            "FramelessWindowHint",
+            "_DraggableHeaderBar",
+            "chk_app_overlay_topmost",
+            "cmb_full_app_hotkey",
+        ):
+            self.assertIn(frag, main_src)
+
+        craft_src = (ROOT / "poe2_companion" / "ui_crafting_tab.py").read_text(encoding="utf-8")
+        self.assertIn("def keyPressEvent(", craft_src)
+        self.assertIn("_held_cursor_mat_id is not None", craft_src)
+
+        entry_src = (ROOT / "poe2_companion" / "main.py").read_text(encoding="utf-8")
+        self.assertIn("win.show_initial_window()", entry_src)
+
+    def test_f7_toggles_fullscreen_app_and_restores_same_tab(self) -> None:
+        from unittest.mock import patch
+        from poe2_companion import ui_main
+
+        class _FakeTabs:
+            def __init__(self, idx: int = 0, total: int = 7) -> None:
+                self._idx = idx
+                self._total = total
+
+            def currentIndex(self) -> int:
+                return self._idx
+
+            def setCurrentIndex(self, idx: int) -> None:
+                self._idx = idx
+
+            def count(self) -> int:
+                return self._total
+
+        class _FakeOverlay:
+            def __init__(self, visible: bool = False) -> None:
+                self._visible = visible
+
+            def isVisible(self) -> bool:
+                return self._visible
+
+            def setVisible(self, vis: bool) -> None:
+                self._visible = vis
+
+            def hide(self) -> None:
+                self._visible = False
+
+            def show(self) -> None:
+                self._visible = True
+
+            def raise_(self) -> None:
+                pass
+
+        class _FakeMain:
+            def __init__(self) -> None:
+                self._overlay_app_mode = True
+                self._app_display_mode = "fullscreen"
+                self._overlay_hidden_for_fullscreen = True
+                self._f7_restore_main_window = False
+                self._f7_last_tab_index = ui_main.TAB_GUIDE
+                self._visible = True
+                self.tabs = _FakeTabs(idx=ui_main.TAB_TREE)
+                self.overlay = _FakeOverlay(visible=False)
+                self.settings = {"overlay_visible": True}
+                self.builds = []
+                self.applied_modes: list[tuple[str, bool]] = []
+                self.sync_calls = 0
+
+            def isVisible(self) -> bool:
+                return self._visible
+
+            def isMinimized(self) -> bool:
+                return False
+
+            def hide(self) -> None:
+                self._visible = False
+
+            def _flush_build_editor_to_memory(self) -> None:
+                pass
+
+            def _sync_header_toggle_buttons(self) -> None:
+                self.sync_calls += 1
+
+            def _apply_app_overlay_presentation(self, show_now: bool = False) -> None:
+                self._visible = True
+                self.applied_modes.append((self._app_display_mode, show_now))
+
+        fake = _FakeMain()
+        with (
+            patch.object(ui_main, "save_settings"),
+            patch.object(ui_main.QTimer, "singleShot") as mock_shot,
+        ):
+            # 1er F7 con App Completa en pantalla completa en Árbol -> oculta todo y recuerda pestaña.
+            ui_main.MainWindow.toggle_overlay_visibility(fake)
+            self.assertFalse(fake.isVisible())
+            self.assertFalse(fake.overlay.isVisible())
+            self.assertTrue(fake._f7_restore_main_window)
+            self.assertEqual(fake._f7_last_tab_index, ui_main.TAB_TREE)
+            self.assertFalse(fake._overlay_hidden_for_fullscreen)
+            mock_shot.assert_called()
+
+            # Simular que otra pestaña quedó seleccionada antes de reabrir: F7 debe restaurar TAB_TREE.
+            fake.tabs.setCurrentIndex(ui_main.TAB_SETTINGS)
+            ui_main.MainWindow.toggle_overlay_visibility(fake)
+            self.assertTrue(fake.isVisible())
+            self.assertFalse(fake._f7_restore_main_window)
+            self.assertEqual(fake.tabs.currentIndex(), ui_main.TAB_TREE)
+            self.assertEqual(fake.applied_modes, [("fullscreen", True)])
+
+            # Al usar return_to_game_overlay ('🎮 Juego' / Esc), se limpia _f7_restore_main_window.
+            fake._f7_restore_main_window = True
+            ui_main.MainWindow.return_to_game_overlay(fake)
+            self.assertFalse(fake._f7_restore_main_window)
+            self.assertFalse(fake.isVisible())
+            self.assertTrue(fake.overlay.isVisible())
+
+            # Si solo está el Mini-HUD, F7 alterna únicamente el Mini-HUD.
+            ui_main.MainWindow.toggle_overlay_visibility(fake)
+            self.assertFalse(fake.overlay.isVisible())
+            self.assertFalse(fake._f7_restore_main_window)
+            ui_main.MainWindow.toggle_overlay_visibility(fake)
+            self.assertTrue(fake.overlay.isVisible())
+
+    def test_performance_optimizations_and_opacity_migration(self) -> None:
+        import json
+        from poe2_companion import storage
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            orig_dir, orig_file = storage.DATA_DIR, storage.SETTINGS_FILE
+            try:
+                storage.DATA_DIR = tmp
+                storage.SETTINGS_FILE = tmp / "settings.json"
+                # 1) Legacy 0.94 migrates once to 1.0.
+                storage.SETTINGS_FILE.write_text(
+                    json.dumps({"app_overlay_opacity": 0.94}), encoding="utf-8"
+                )
+                s1 = storage.load_settings()
+                self.assertEqual(s1["app_overlay_opacity"], 1.0)
+                self.assertTrue(s1.get("perf_opacity_migrated_v1"))
+
+                # 2) Custom opacity chosen by the user is preserved untouched.
+                storage.SETTINGS_FILE.write_text(
+                    json.dumps({"app_overlay_opacity": 0.85}), encoding="utf-8"
+                )
+                s2 = storage.load_settings()
+                self.assertEqual(s2["app_overlay_opacity"], 0.85)
+            finally:
+                storage.DATA_DIR, storage.SETTINGS_FILE = orig_dir, orig_file
+
+        tree_src = (ROOT / "poe2_companion" / "ui_tree_viewer.py").read_text(encoding="utf-8")
+        self.assertIn("MinimalViewportUpdate", tree_src)
+        self.assertIn("CacheBackground", tree_src)
+        self.assertIn("DontAdjustForAntialiasing", tree_src)
+        self.assertIn("cell_size", tree_src)
+        self.assertNotIn("FullViewportUpdate", tree_src)
+
+        hk_src = (ROOT / "poe2_companion" / "hotkeys.py").read_text(encoding="utf-8")
+        self.assertIn("_FG_PROC_CACHE", hk_src)
+        self.assertIn("QueryFullProcessImageNameW", hk_src)
+
+        ocr_src = (ROOT / "poe2_companion" / "tooltip_ocr_watcher.py").read_text(encoding="utf-8")
+        self.assertIn("should_pause", ocr_src)
+
+        main_src = _read_main_ui_sources()
+        for frag in (
+            "_dirty_tabs",
+            "_flush_dirty_tab",
+            "_apply_max_performance_mode",
+            "_check_poe2_running_async",
+        ):
+            self.assertIn(frag, main_src)
+
+    def test_waystone_clipboard_detection_and_build_danger_analysis(self) -> None:
+        from poe2_companion.ingame_tools import analyze_clipboard_waystone, is_waystone_clipboard_text
+        from poe2_companion.models import BuildGuide, BuildStage, SkillGroup
+
+        safe_ws = (
+            "Item Class: Waystones\n"
+            "Rarity: Rare\n"
+            "Ancient Path\n"
+            "Waystone (Tier 15)\n"
+            "--------\n"
+            "Waystone Tier: 15\n"
+            "--------\n"
+            "115% increased Waystones found in Area\n"
+            "45% increased Rarity of Items found in Area\n"
+        )
+        danger_ws = (
+            "Item Class: Waystones\n"
+            "Rarity: Rare\n"
+            "Doomed Realm\n"
+            "Waystone (Tier 15)\n"
+            "--------\n"
+            "Waystone Tier: 15\n"
+            "--------\n"
+            "Players cannot regenerate Life\n"
+            "-10% to maximum player Resistances\n"
+            "Players are cursed with Elemental Weakness\n"
+            "Monsters take 45% reduced Extra Damage from Critical Strikes\n"
+            "--------\n"
+            "Corrupted\n"
+        )
+        self.assertTrue(is_waystone_clipboard_text(safe_ws))
+        self.assertFalse(is_waystone_clipboard_text("Rarity: Rare\nIron Ring\n"))
+
+        crit_build = BuildGuide(
+            title="Assassin Crit Cold",
+            ascendancy="Assassin",
+            key_mechanics=["100% crit ambush uptime", "life leech recovery"],
+            stages=[BuildStage(name="Endgame", skills=[SkillGroup(main_skill="Blade of Night")])],
+        )
+        rep_safe = analyze_clipboard_waystone(safe_ws, crit_build)
+        self.assertIsNotNone(rep_safe)
+        self.assertEqual(rep_safe.verdict, "SEGURA")
+        self.assertEqual(rep_safe.waystone_drop_pct, 115)
+
+        rep_bad = analyze_clipboard_waystone(danger_ws, crit_build)
+        self.assertIsNotNone(rep_bad)
+        self.assertEqual(rep_bad.verdict, "PELIGROSA")
+        self.assertTrue(rep_bad.corrupted)
+        self.assertTrue(any("Crítico" in w for w in rep_bad.build_specific_warnings))
+        self.assertTrue(rep_bad.anti_danger_regex)
+
+    def test_regex_builder_generates_valid_waystone_vendor_and_build_regex(self) -> None:
+        from poe2_companion.ingame_tools import build_poe2_regex
+        from poe2_companion.models import BuildGuide, BuildStage, SkillGroup
+
+        ws_rx = build_poe2_regex(
+            mode="waystones",
+            avoid_waystone_keys=["no_regen", "max_res"],
+            min_tier=15,
+            min_drop_pct=100,
+            corrupted_mode="clean",
+        )
+        self.assertIn("!(cannot regen|max.*res)", ws_rx["regex"])
+        self.assertIn("tier: 1[5-6]", ws_rx["regex"])
+        self.assertIn("!corrupted", ws_rx["regex"])
+
+        vd_rx = build_poe2_regex(mode="vendor", vendor_keys=["ms_25", "life"])
+        self.assertIn("maximum life", vd_rx["regex"])
+        self.assertLessEqual(vd_rx["length"], 250)
+
+        st = BuildStage(
+            name="Maps",
+            skills=[SkillGroup(main_skill="Herald of Ice")],
+            unique_items=["Goldrim (Cap)"],
+        )
+        b_rx = build_poe2_regex(mode="build", build=BuildGuide(title="T", stages=[st]), stage=st)
+        self.assertIn("herald", b_rx["regex"].lower())
+        self.assertIn("goldrim", b_rx["regex"].lower())
+
+    def test_cheatsheet_instill_recipes_and_universal_palette_search(self) -> None:
+        from poe2_companion.ingame_tools import search_instill_recipes, search_universal_palette
+        from poe2_companion.models import BuildGuide, BuildStage, SkillGroup
+
+        recs = search_instill_recipes("pure power")
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(len(recs[0]["emotions"]), 3)
+
+        all_recs = search_instill_recipes("")
+        self.assertGreaterEqual(len(all_recs), 25)
+
+        b = BuildGuide(
+            title="Cold",
+            stages=[BuildStage(name="L1", skills=[SkillGroup(main_skill="Biting Frost", supports=["Arcane Tempo"])])],
+        )
+        self.assertTrue(any(e.kind == "gem" for e in search_universal_palette("biting frost", build=b)))
+        self.assertTrue(any(e.kind == "unique" for e in search_universal_palette("astramentis")))
+        self.assertTrue(any(e.kind == "zone" for e in search_universal_palette("venom crypt")))
+        self.assertTrue(any(e.kind == "command" for e in search_universal_palette("/hideout")))
+        self.assertTrue(any(e.kind == "tab" for e in search_universal_palette("regex")))
+
+    def test_ui_wiring_for_all_eight_ingame_improvements(self) -> None:
+        from poe2_companion import storage
+
+        self.assertTrue(storage.DEFAULT_SETTINGS.get("show_progression_toasts"))
+
+        main_src = _read_main_ui_sources()
+        for frag in (
+            "WaystoneAlertPopup",
+            "PhaseToastPopup",
+            "CommandPaletteDialog",
+            "open_command_palette",
+            "Ctrl+K",
+            "Key_7",
+            "_on_tree_trace_mode_toggled",
+            "_refresh_farming_strip",
+            "_open_trade_queue_in_app",
+            "chk_progression_toasts",
+        ):
+            self.assertIn(frag, main_src)
+
+        ov_src = (ROOT / "poe2_companion" / "ui_overlay.py").read_text(encoding="utf-8")
+        for frag in ("strip_bar", "btn_strip_mode", "update_farming_strip", "on_open_trade_queue"):
+            self.assertIn(frag, ov_src)
+
+        tree_src = (ROOT / "poe2_companion" / "ui_tree_viewer.py").read_text(encoding="utf-8")
+        self.assertIn("btn_trace_mode", tree_src)
+        self.assertIn("set_trace_mode_active", tree_src)
+
+        hub_src = (ROOT / "poe2_companion" / "ui_character_hub.py").read_text(encoding="utf-8")
+        for frag in ("TradeQueueWidget", "RegexBuilderWidget", "Poe2CheatsheetWidget", "add_trade_whisper"):
+            self.assertIn(frag, hub_src)
+
+
+class EquipmentAndMiscMarketBugfixTests(unittest.TestCase):
+    def _shadow_phys_poison_build(self):
+        from poe2_companion.models import BuildGuide, BuildStage, SkillGroup
+
+        return BuildGuide(
+            id="sh_phys",
+            title="Shadow Daggers League Starter",
+            class_name="Shadow",
+            ascendancy="Infiltrator",
+            stages=[
+                BuildStage(
+                    id="s1",
+                    name="Mapping",
+                    skills=[
+                        SkillGroup(main_skill="Whirling Blades", supports=["Brutality II", "Rapid Attacks II"]),
+                        SkillGroup(main_skill="Viper Strike", supports=["Deadly Poison II", "Escalating Poison"]),
+                        SkillGroup(main_skill="Blade Vortex", supports=["Deadly Poison II", "Chaos Attunement"]),
+                        SkillGroup(main_skill="Shroud", supports=["Impale", "Second Wind III"]),
+                        SkillGroup(main_skill="Herald of Blood", supports=["Maim", "Culling Strike II"]),
+                    ],
+                    gameplay_notes=(
+                        "[CHANGELOG] Fixed bleed notes\n"
+                        "Check out my other builds: MrRonit's Ice Strike levelling + endgame\n"
+                        "Look for high physical damage on your daggers."
+                    ),
+                )
+            ],
+        )
+
+    def test_ctrl_alt_c_advanced_ranges_and_brackets_parse_all_stats(self) -> None:
+        from poe2_companion.item_evaluator import parse_detailed_clipboard_item
+
+        raw_ring = """Item Class: Rings
+Rarity: Rare
+Grim Coil
+Ruby Ring
+--------
+Item Level: 74
+--------
+{ Implicit Modifier "Flaming" }
++25(20-30)% to Fire Resistance (implicit)
+--------
+{ Prefix Modifier "Vigorous" }
++85(80-89) to maximum Life
+{ Prefix Modifier "Whispering" }
+Adds 6(5-7) to 12(9-13) Physical Damage to Attacks
+{ Prefix Modifier "Resplendent" }
++45(40-50) to maximum [EnergyShield|Energy Shield]
+{ Suffix Modifier "of the Prism" }
++22(18-24)% to Fire and Cold Resistances
+{ Suffix Modifier "of the Brute" }
++24(20-30) to [Strength|Strength]
+"""
+        it = parse_detailed_clipboard_item(raw_ring)
+        self.assertIsNotNone(it)
+        assert it is not None
+        st = it.stats_extracted
+        self.assertEqual(st.get("life"), 85.0)
+        self.assertAlmostEqual(st.get("flat_phys", 0.0), 9.0, places=1)
+        self.assertEqual(st.get("es_flat"), 45.0)
+        self.assertEqual(st.get("fire_res"), 47.0)  # 25 implicit + 22 dual
+        self.assertEqual(st.get("cold_res"), 22.0)
+        self.assertEqual(st.get("total_ele_res"), 69.0)
+        self.assertEqual(st.get("strength"), 24.0)
+
+        raw_boots = """Item Class: Boots
+Rarity: Unique
+Wondertrap
+Silk Slippers
+--------
+Energy Shield: 67 (augmented)
+--------
+Item Level: 68
+--------
+20(10-20)% increased Movement Speed
++37(30-50) to maximum [EnergyShield|Energy Shield]
++10(10-20) to [Strength|Strength]
++14(10-20) to [Dexterity|Dexterity]
++11(10-20) to [Intelligence|Intelligence]
+50% increased Rarity of Items found when on Low Life
+"""
+        bt = parse_detailed_clipboard_item(raw_boots)
+        self.assertIsNotNone(bt)
+        assert bt is not None
+        self.assertEqual(bt.stats_extracted.get("move_speed"), 20.0)
+        self.assertEqual(bt.stats_extracted.get("es_flat"), 37.0)
+        self.assertEqual(bt.stats_extracted.get("strength"), 10.0)
+        self.assertEqual(bt.stats_extracted.get("dexterity"), 14.0)
+        self.assertEqual(bt.stats_extracted.get("intelligence"), 11.0)
+        self.assertIsNone(bt.stats_extracted.get("rarity_mf"))
+        self.assertEqual(bt.stats_extracted.get("rarity_mf_conditional"), 50.0)
+
+    def test_physical_dagger_beats_elemental_dagger_for_physical_shadow_build(self) -> None:
+        from poe2_companion.item_evaluator import (
+            compare_item_against_equipped,
+            equip_item_in_character_slot,
+            infer_build_damage_types,
+            parse_detailed_clipboard_item,
+            score_item_for_build,
+        )
+        from poe2_companion.models import CharacterState
+
+        b = self._shadow_phys_poison_build()
+        dtypes = infer_build_damage_types(b)
+        self.assertGreaterEqual(dtypes.get("physical", 0.0), 0.5)
+        self.assertGreaterEqual(dtypes.get("chaos", 0.0), 0.5)
+        self.assertNotIn("cold", dtypes)
+
+        phys = parse_detailed_clipboard_item(
+            "Item Class: Daggers\nRarity: Rare\nCorruption Thirst\nBloodletting Dagger\n--------\n"
+            "Physical Damage: 65-120\nCritical Hit Chance: 15.0%\nAttacks per Second: 1.70\n--------\n"
+            "46% increased Physical Damage\nAdds 18 to 27 Physical Damage\n"
+        )
+        ele = parse_detailed_clipboard_item(
+            "Item Class: Daggers\nRarity: Rare\nStorm Fang\nCrescent Dagger\n--------\n"
+            "Physical Damage: 25-45\nElemental Damage: 65-125\nCritical Hit Chance: 14.0%\n"
+            "Attacks per Second: 1.75\n--------\nAdds 45 to 85 Fire Damage\n"
+            "10% increased Attack Speed\n+15 to Dexterity\n"
+        )
+        assert phys is not None and ele is not None
+        self.assertGreater(ele.total_dps, phys.total_dps)
+
+        fp = score_item_for_build(phys, b, char_level=71)
+        fe = score_item_for_build(ele, b, char_level=71)
+        self.assertGreater(fp.score_float, fe.score_float)
+        self.assertTrue(any("elemental" in w.lower() for w in fe.warnings))
+
+        ch = CharacterState(name="Shomla", level=71)
+        equip_item_in_character_slot(ch, phys, fp.score_float)
+        comp = compare_item_against_equipped(ele, fe.score_float, ch, damage_types=fe.damage_types)
+        self.assertIsNotNone(comp)
+        assert comp is not None
+        self.assertFalse(comp.is_upgrade)
+
+    def test_build_damage_override_affects_scoring_and_upgrade(self) -> None:
+        from poe2_companion.item_evaluator import (
+            compare_item_against_equipped,
+            equip_item_in_character_slot,
+            evaluate_item_across_builds,
+            parse_detailed_clipboard_item,
+            score_item_for_build,
+        )
+        from poe2_companion.models import CharacterState
+
+        b = self._shadow_phys_poison_build()
+        phys = parse_detailed_clipboard_item(
+            "Item Class: Daggers\nRarity: Rare\nA\nBloodletting Dagger\n--------\n"
+            "Physical Damage: 60-110\nCritical Hit Chance: 14.0%\nAttacks per Second: 1.60\n--------\n"
+            "40% increased Physical Damage\n"
+        )
+        cold_d = parse_detailed_clipboard_item(
+            "Item Class: Daggers\nRarity: Rare\nB\nCrescent Dagger\n--------\n"
+            "Physical Damage: 25-40\nCold Damage: 55-110\nCritical Hit Chance: 14.0%\nAttacks per Second: 1.70\n--------\n"
+            "Adds 40 to 80 Cold Damage\n30% increased Cold Damage\n"
+        )
+        assert phys is not None and cold_d is not None
+        ov_phys = {"physical": 1.0}
+        ov_cold = {"cold": 1.0}
+        sc_cold_as_phys = score_item_for_build(cold_d, b, 70, damage_types_override=ov_phys)
+        sc_cold_as_cold = score_item_for_build(cold_d, b, 70, damage_types_override=ov_cold)
+        self.assertGreater(sc_cold_as_cold.score_float, sc_cold_as_phys.score_float + 20.0)
+
+        ch = CharacterState(name="Tester", level=70)
+        sc_phys = score_item_for_build(phys, b, 70, damage_types_override=ov_phys)
+        equip_item_in_character_slot(ch, phys, sc_phys.score_float)
+        rep = evaluate_item_across_builds(cold_d, b, [b], char_level=70, active_char=ch, damage_types_override=ov_phys)
+        assert rep.slot_comparison is not None
+        self.assertFalse(rep.slot_comparison.is_upgrade)
+
+    def test_dual_wield_daggers_compare_against_both_weapon_slots(self) -> None:
+        from poe2_companion.item_evaluator import (
+            compare_item_against_equipped,
+            equip_item_in_character_slot,
+            parse_detailed_clipboard_item,
+            score_item_for_build,
+        )
+        from poe2_companion.models import CharacterState
+
+        b = self._shadow_phys_poison_build()
+        w1 = parse_detailed_clipboard_item(
+            "Item Class: Daggers\nRarity: Rare\nStrong Dagger\nBloodletting Dagger\n--------\n"
+            "Physical Damage: 80-140\nAttacks per Second: 1.70\n--------\n40% increased Physical Damage\n"
+        )
+        w2 = parse_detailed_clipboard_item(
+            "Item Class: Daggers\nRarity: Rare\nWeak Dagger\nSkinning Knife\n--------\n"
+            "Physical Damage: 20-40\nAttacks per Second: 1.50\n--------\n10% increased Physical Damage\n"
+        )
+        cand = parse_detailed_clipboard_item(
+            "Item Class: Daggers\nRarity: Rare\nMid Dagger\nParrying Dagger\n--------\n"
+            "Physical Damage: 55-95\nAttacks per Second: 1.65\n--------\n35% increased Physical Damage\n"
+        )
+        assert w1 is not None and w2 is not None and cand is not None
+        ch = CharacterState(name="Shomla", level=70)
+        equip_item_in_character_slot(ch, w1, score_item_for_build(w1, b, 70).score_float, preferred_slot_key="weapon")
+        equip_item_in_character_slot(ch, w2, score_item_for_build(w2, b, 70).score_float, preferred_slot_key="offhand")
+        sc_c = score_item_for_build(cand, b, 70)
+        comp = compare_item_against_equipped(cand, sc_c.score_float, ch, damage_types=sc_c.damage_types)
+        assert comp is not None
+        self.assertEqual(comp.slot_key, "offhand")
+        self.assertTrue(comp.is_upgrade)
+
+    def test_parse_and_search_djinn_barya_with_area_level(self) -> None:
+        from unittest.mock import patch
+        from poe2_companion.trade_api import (
+            Poe2TradeClient,
+            TradeSearchResult,
+            parse_special_or_misc_clipboard_item,
+        )
+
+        txt = (
+            "Item Class: Trial Coins\n"
+            "Rarity: Normal\n"
+            "Djinn Barya\n"
+            "--------\n"
+            "Area Level: 65\n"
+            "Number of Trials: 3\n"
+            "--------\n"
+            "Item Level: 65\n"
+        )
+        sp = parse_special_or_misc_clipboard_item(txt)
+        self.assertIsNotNone(sp)
+        assert sp is not None
+        self.assertEqual(sp.kind, "area_level_key")
+        self.assertEqual(sp.base_type, "Djinn Barya")
+        self.assertEqual(sp.area_level, 65)
+        self.assertEqual(sp.num_trials, 3)
+
+        client = Poe2TradeClient()
+        captured: dict[str, object] = {}
+
+        def fake_fetch(**kwargs):
+            captured.update(kwargs)
+            return TradeSearchResult(
+                item_query=sp.display_label, league="Standard", query_id="q1",
+                total_found=12, trade_url="https://example.com",
+                min_price_label="1 Exalted", median_price_label="~2 Exalted",
+            )
+
+        with patch.object(client, "_run_search_and_fetch", side_effect=fake_fetch):
+            res = client.search_special_item_market(sp, league="Standard")
+        self.assertEqual(res.total_found, 12)
+        q = captured["payload"]["query"]  # type: ignore[index]
+        self.assertEqual(q["type"], "Djinn Barya")
+        self.assertEqual(q["filters"]["misc_filters"]["filters"]["area_level"]["min"], 65)
+
+    def test_parse_and_search_ultimatum_uncut_gem_waystone_omen_and_unique(self) -> None:
+        from unittest.mock import patch
+        from poe2_companion.trade_api import (
+            Poe2TradeClient,
+            TradeSearchResult,
+            parse_special_or_misc_clipboard_item,
+        )
+
+        client = Poe2TradeClient()
+        calls: list[dict[str, object]] = []
+
+        def fake_fetch(**kwargs):
+            calls.append(kwargs)
+            return TradeSearchResult(
+                item_query="ok", league="Standard", query_id="q",
+                total_found=5, trade_url="https://example.com",
+                min_price_label="1 Exalted", median_price_label="~1 Exalted",
+            )
+
+        samples = [
+            "Item Class: Miscellaneous Map Items\nRarity: Normal\nInscribed Ultimatum\n--------\nArea Level: 75\nNumber of Trials: 10\n",
+            "Item Class: Uncut Skill Gems\nRarity: Currency\nUncut Skill Gem (Level 19)\n--------\nItem Level: 19\n",
+            "Item Class: Waystones\nRarity: Rare\nDeadly Path\nWaystone (Tier 15)\n--------\nWaystone Tier: 15\n",
+            "Item Class: Stackable Currency\nRarity: Currency\nOmen of Whittling\n--------\nStack Size: 1/10\n",
+            "Item Class: Amulets\nRarity: Unique\nAstramentis\nStellar Amulet\n--------\n+95 to all Attributes\n",
+        ]
+        with patch.object(client, "_run_search_and_fetch", side_effect=fake_fetch):
+            for s in samples:
+                sp = parse_special_or_misc_clipboard_item(s)
+                self.assertIsNotNone(sp, s)
+                assert sp is not None
+                client.search_special_item_market(sp, league="Standard")
+
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(calls[0]["payload"]["query"]["filters"]["misc_filters"]["filters"]["area_level"]["min"], 75)  # type: ignore[index]
+        self.assertEqual(calls[1]["payload"]["query"]["type"], "Uncut Skill Gem (Level 19)")  # type: ignore[index]
+        self.assertEqual(calls[2]["payload"]["query"]["filters"]["map_filters"]["filters"]["map_tier"]["min"], 15)  # type: ignore[index]
+        self.assertEqual(calls[3]["payload"]["query"]["type"], "Omen of Whittling")  # type: ignore[index]
+        self.assertEqual(calls[4]["payload"]["query"]["name"], "Astramentis")  # type: ignore[index]
+
+    def test_rare_physical_dagger_search_uses_equipment_pdps_and_never_crashes(self) -> None:
+        from unittest.mock import patch
+        from poe2_companion.item_evaluator import parse_detailed_clipboard_item
+        from poe2_companion.trade_api import Poe2TradeClient, TradeSearchResult
+
+        dagger = parse_detailed_clipboard_item(
+            "Item Class: Daggers\nRarity: Rare\nCorruption Thirst\nBloodletting Dagger\n--------\n"
+            "Physical Damage: 65-120\nCritical Hit Chance: 15.0%\nAttacks per Second: 1.70\n--------\n"
+            "16% increased Physical Damage\n"
+        )
+        assert dagger is not None
+        client = Poe2TradeClient()
+        client.stat_ids = {"spirit": "explicit.spirit", "total_life": "pseudo.life"}  # sin phys_pct!
+        captured: dict[str, object] = {}
+
+        def fake_fetch(**kwargs):
+            captured.update(kwargs)
+            return TradeSearchResult(
+                item_query="d", league="Standard", query_id="q",
+                total_found=20, trade_url="https://example.com",
+                min_price_label="5 Exalted", median_price_label="~10 Exalted",
+            )
+
+        with patch.object(client, "_run_search_and_fetch", side_effect=fake_fetch):
+            res = client.search_rare_item_market(dagger, league="Standard", slot_family="weapon")
+        self.assertEqual(res.total_found, 20)
+        q = captured["payload"]["query"]  # type: ignore[index]
+        self.assertNotIn("name", q)
+        self.assertNotIn("type", q)
+        self.assertEqual(q["filters"]["type_filters"]["filters"]["category"]["option"], "weapon.dagger")
+        self.assertGreaterEqual(q["filters"]["equipment_filters"]["filters"]["pdps"]["min"], 120)
+
+    def test_trade_api_cleans_poe2_dict_mod_entries(self) -> None:
+        from poe2_companion.trade_api import _clean_trade_mod_entry
+
+        self.assertEqual(
+            _clean_trade_mod_entry({"description": "+24 to [Strength|Strength]", "domain": "explicit"}),
+            "+24 to Strength",
+        )
+        self.assertEqual(_clean_trade_mod_entry("15% increased [Attack] Speed"), "15% increased Attack Speed")
+
+    def test_suggested_market_query_uses_real_stat_keys(self) -> None:
+        from poe2_companion.item_evaluator import DetailedItem
+        from poe2_companion.ui_main import MainWindow
+
+        fake = type("Fake", (), {"_market_preferred_attributes": lambda self: ["melee_gems", "crit_bonus"]})()
+        it = DetailedItem(
+            item_class="Amulets", trade_category="accessory.amulet", rarity="Rare",
+            name="Collar", base_type="Lunar Amulet",
+            stats_extracted={"life": 80.0, "all_attr": 16.0, "melee_gem_levels": 2.0, "crit_bonus": 25.0},
+        )
+        q = MainWindow._suggested_market_query_for_item(fake, it)  # type: ignore[arg-type]
+        self.assertIn("life>=56", q)
+        self.assertIn("all_attr>=11", q)
+        self.assertIn("melee_gems>=2", q)
+        self.assertIn("crit_bonus>=17", q)
+
+    def test_upgrade_popup_colors_off_build_gains_muted(self) -> None:
+        from PySide6.QtCore import QPoint
+        from PySide6.QtWidgets import QApplication, QLabel
+        from poe2_companion.item_evaluator import DetailedItem, SlotUpgradeComparison, StatDiffLine
+        from poe2_companion.ui_overlay import UpgradeAlertPopup
+
+        app = QApplication.instance() or QApplication([])
+        up = UpgradeAlertPopup(
+            on_confirm_equip=lambda *_: None,
+            on_ignore_item=lambda *_: None,
+        )
+        item = DetailedItem(
+            item_class="Daggers", trade_category="weapon.dagger", rarity="Rare",
+            name="Storm Fang", base_type="Crescent Dagger",
+        )
+        comp = SlotUpgradeComparison(
+            slot_key="weapon",
+            slot_label="ARMA PRINCIPAL",
+            replaced_name="Corruption Thirst",
+            old_score=74.0,
+            new_score=31.9,
+            pct_improvement=-56.9,
+            is_upgrade=False,
+            stat_diffs=[
+                StatDiffLine(text="+10% Veloc. Ataque  (0% → 10%)", delta=10.0, is_positive=True, is_relevant=True),
+                StatDiffLine(text="+166.2 DPS Elemental  (0.0 → 166.2)", delta=166.2, is_positive=True, is_relevant=False),
+                StatDiffLine(text="-96.0 DPS Físico  (157.2 → 61.2)", delta=-96.0, is_positive=False, is_relevant=False),
+            ],
+            build_damage_types={"physical": 1.0},
+        )
+        up.move(-5000, -5000)
+        up.show_comparison(item, comp, anchor_pos=QPoint(-5000, -5000))
+        app.processEvents()
+        labels = [up.diffs_lay.itemAt(i).widget() for i in range(up.diffs_lay.count())]
+        texts_styles = [(w.text(), w.styleSheet()) for w in labels if isinstance(w, QLabel)]
+        up.hide()
+
+        self.assertEqual(len(texts_styles), 3)
+        self.assertIn("#6ee7b7", texts_styles[0][1])
+        self.assertNotIn("(fuera de build)", texts_styles[0][0])
+        self.assertIn("(fuera de build)", texts_styles[1][0])
+        self.assertIn("#9ca3af", texts_styles[1][1])
+        self.assertNotIn("#6ee7b7", texts_styles[1][1])
+        self.assertIn("#fca5a5", texts_styles[2][1])
+
+
+class NavigationAndAppBugfixTests(unittest.TestCase):
+    def test_escape_and_alt_p_hide_full_app_without_showing_mini_hud_and_restore_tab(self) -> None:
+        from unittest.mock import patch
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtCore import QEvent
+        from poe2_companion import ui_main
+
+        class _Tabs:
+            def __init__(self, idx: int = 0) -> None:
+                self._idx = idx
+
+            def currentIndex(self) -> int:
+                return self._idx
+
+            def setCurrentIndex(self, idx: int) -> None:
+                self._idx = idx
+
+            def count(self) -> int:
+                return 7
+
+        class _Ov:
+            def __init__(self) -> None:
+                self.visible = False
+
+            def isVisible(self) -> bool:
+                return self.visible
+
+            def hide(self) -> None:
+                self.visible = False
+
+            def show(self) -> None:
+                self.visible = True
+
+        class _Main:
+            def __init__(self) -> None:
+                self._overlay_app_mode = True
+                self._app_display_mode = "fullscreen"
+                self._overlay_hidden_for_fullscreen = True
+                self._f7_restore_main_window = False
+                self._f7_last_tab_index = ui_main.TAB_GUIDE
+                self._tree_trace_mode = False
+                self._main_click_through = False
+                self._visible = True
+                self.tabs = _Tabs(ui_main.TAB_TREE)
+                self.overlay = _Ov()
+                self.settings = {"overlay_visible": True}
+                self.builds = []
+                self.applied = 0
+
+            def isVisible(self) -> bool:
+                return self._visible
+
+            def isMinimized(self) -> bool:
+                return False
+
+            def hide(self) -> None:
+                self._visible = False
+
+            def focusWidget(self):
+                return None
+
+            def _apply_app_overlay_presentation(self, show_now: bool = False) -> None:
+                self._visible = True
+                self.applied += 1
+
+        fake = _Main()
+        with (
+            patch.object(ui_main, "save_settings"),
+            patch.object(ui_main.QTimer, "singleShot"),
+        ):
+            # Esc en Árbol Pasivo oculta App Completa SIN abrir la pestaña pequeña Mini-HUD y recuerda TAB_TREE
+            ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+            ui_main.MainWindow.keyPressEvent(fake, ev)  # type: ignore[arg-type]
+            self.assertFalse(fake.isVisible())
+            self.assertFalse(fake.overlay.isVisible())
+            self.assertTrue(fake._f7_restore_main_window)
+            self.assertEqual(fake._f7_last_tab_index, ui_main.TAB_TREE)
+
+            # Cambiar pestaña internamente y reabrir con Alt+P debe volver a TAB_TREE
+            fake.tabs.setCurrentIndex(ui_main.TAB_SETTINGS)
+            ui_main.MainWindow.toggle_full_app_overlay(fake)  # type: ignore[arg-type]
+            self.assertTrue(fake.isVisible())
+            self.assertEqual(fake.tabs.currentIndex(), ui_main.TAB_TREE)
+            self.assertFalse(fake._f7_restore_main_window)
+
+            # Alt+P estando abierta también oculta SIN mostrar el Mini-HUD
+            ui_main.MainWindow.toggle_full_app_overlay(fake)  # type: ignore[arg-type]
+            self.assertFalse(fake.isVisible())
+            self.assertFalse(fake.overlay.isVisible())
+            self.assertTrue(fake._f7_restore_main_window)
+            self.assertEqual(fake._f7_last_tab_index, ui_main.TAB_TREE)
+
+    def test_f8_click_through_targets_main_window_when_visible(self) -> None:
+        from unittest.mock import patch
+        from poe2_companion import ui_main
+
+        class _Ov:
+            def __init__(self) -> None:
+                self.visible = False
+
+            def isVisible(self) -> bool:
+                return self.visible
+
+            def show(self) -> None:
+                self.visible = True
+
+        class _Main:
+            def __init__(self) -> None:
+                self._overlay_app_mode = True
+                self._main_click_through = False
+                self._visible = True
+                self.overlay = _Ov()
+                self.messages: list[str] = []
+
+            def isVisible(self) -> bool:
+                return self._visible
+
+            def isMinimized(self) -> bool:
+                return False
+
+            def statusBar(self):
+                m = self.messages
+                return type("SB", (), {"showMessage": lambda _s, msg, *_a: m.append(msg)})()
+
+        fake = _Main()
+        ct_calls: list[bool] = []
+        with patch.object(
+            ui_main.MainWindow,
+            "_set_main_click_through",
+            side_effect=lambda _s, en: (setattr(fake, "_main_click_through", en), ct_calls.append(en)),
+        ):
+            ui_main.MainWindow.toggle_overlay_click_through(fake)  # type: ignore[arg-type]
+            self.assertTrue(fake._main_click_through)
+            self.assertFalse(fake.overlay.isVisible())
+            ui_main.MainWindow.toggle_overlay_click_through(fake)  # type: ignore[arg-type]
+            self.assertFalse(fake._main_click_through)
+        self.assertEqual(ct_calls, [True, False])
+
+    def test_tree_shortcuts_use_widget_context_and_ignore_text_inputs(self) -> None:
+        tree_src = (ROOT / "poe2_companion" / "ui_tree_viewer.py").read_text(encoding="utf-8")
+        self.assertIn("WidgetWithChildrenShortcut", tree_src)
+        self.assertIn("def _can_handle_tree_shortcut", tree_src)
+        self.assertIn("QPlainTextEdit", tree_src)
+        self.assertIn("QSpinBox", tree_src)
+
+    def test_export_safe_profile_uses_build_title_not_name(self) -> None:
+        main_src = _read_main_ui_sources()
+        self.assertIn("(build.title or \"build\")", main_src)
+        self.assertNotIn("(build.name or \"build\")", main_src)
+
+    def test_session_tracker_resets_stale_previous_day_session(self) -> None:
+        from poe2_companion.session_tracker import SessionTracker
+
+        st = SessionTracker()
+        now = 1_800_000_000.0
+        # Sesión vieja (> 6 horas) -> reinicia el cronómetro a ahora sin perder el historial guardado
+        st.load_from_dict(
+            {
+                "session_start_ts": now - 86400.0,
+                "current_zone": "Steppe",
+                "deaths": 7,
+                "runs": [{"zone": "Steppe", "area_level": 79, "duration_sec": 120, "timestamp": "12:00:00"}],
+                "sales": [],
+            },
+            now_ts=now,
+        )
+        self.assertEqual(st.session_start_ts, now)
+        self.assertEqual(st.deaths, 7)
+        self.assertEqual(len(st.runs), 1)
+
+        # Sesión reciente (< 6 horas) -> debe conservarse intacta
+        st.load_from_dict(
+            {
+                "session_start_ts": now - 1800.0,
+                "current_zone": "Hideout",
+                "deaths": 2,
+                "runs": [{"zone": "Crypt", "area_level": 75, "duration_sec": 140, "timestamp": "12:10:00"}],
+                "sales": [],
+            },
+            now_ts=now,
+        )
+        self.assertEqual(st.deaths, 2)
+        self.assertEqual(len(st.runs), 1)
+        self.assertEqual(st.session_start_ts, now - 1800.0)
+
+    def test_trade_whisper_parses_spanish_and_comma_prices(self) -> None:
+        from poe2_companion.log_watcher import parse_log_line
+
+        en_line = (
+            '2026/12/22 10:00:00 123 [INFO Client 1] @From RichBuyer: '
+            'Hi, I would like to buy your Astramentis listed for 1,500 exalted in Conquerors of Wraeclast '
+            '(stash tab "Sell"; position: left 3, top 4)'
+        )
+        ev_en = parse_log_line(en_line)
+        self.assertIsNotNone(ev_en)
+        assert ev_en is not None
+        self.assertEqual(ev_en.kind, "trade_whisper")
+        self.assertEqual(ev_en.data["price"], "1500 exalted")
+
+        es_line = (
+            '2026/12/22 10:05:00 124 [INFO Client 1] @Desde CompradorES: '
+            'Hola, me gustaría comprar tu Goldrim listado por 15 exalted en Conquerors of Wraeclast '
+            '(pestaña "Venta"; posición: izquierda 2, arriba 5)'
+        )
+        ev_es = parse_log_line(es_line)
+        self.assertIsNotNone(ev_es)
+        assert ev_es is not None
+        self.assertEqual(ev_es.kind, "trade_whisper")
+        self.assertEqual(ev_es.data["buyer"], "CompradorES")
+        self.assertEqual(ev_es.data["item"], "Goldrim")
+        self.assertEqual(ev_es.data["price"], "15 exalted")
+        self.assertEqual(ev_es.data["tab"], "Venta")
+
+    def test_crafting_import_syncs_base_combo_and_uses_damage_override(self) -> None:
+        craft_src = (ROOT / "poe2_companion" / "ui_crafting_tab.py").read_text(encoding="utf-8")
+        self.assertIn("get_damage_override", craft_src)
+        self.assertIn("damage_types_override=dmg_ov", craft_src)
+        self.assertIn("pos_b = self.cmb_base.findData(self._item.base_id)", craft_src)
+
+
+class CharacterFilterAndDeleteTests(unittest.TestCase):
+    def test_scan_recent_history_filters_whispers_other_players_town_strangers_and_ignored(self) -> None:
+        from poe2_companion.log_watcher import scan_recent_history
+
+        lines = [
+            '2026/12/22 10:00:00 1 [INFO Client 1] : You have entered Shrike Island.',
+            '2026/12/22 10:01:00 2 [INFO Client 1] : Shomla (Infiltrator) is now level 70',
+            '2026/12/22 10:01:05 3 [INFO Client 1] : Successfully allocated passive skill id: 101, name: Honed Blade',
+            '2026/12/22 10:02:00 4 [INFO Client 1] @From BuyerGuy: Hi, I would like to buy your Item listed for 5 exalted in League',
+            '2026/12/22 10:02:10 5 [INFO Client 1] : BuyerGuy (Deadeye) is now level 85',
+            '2026/12/22 10:03:00 6 [INFO Client 1] : catapimbaOfuratripa (Assassin) is now level 61',
+            '2026/12/22 10:04:00 7 [INFO Client 1] : You have entered The Ziggurat Refuge.',
+            '2026/12/22 10:04:10 8 [INFO Client 1] : Zarsamora (Oracle) is now level 68',
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "Client.txt"
+            log_p.write_text("\n".join(lines), encoding="utf-8")
+            chars, last_active, _ = scan_recent_history(
+                str(log_p), ignored_characters={"catapimbaofuratripa"}
+            )
+        self.assertEqual(list(chars.keys()), ["Shomla"])
+        self.assertEqual(last_active, "Shomla")
+
+    def test_delete_character_adds_to_ignored_and_prevents_resurrection(self) -> None:
+        from unittest.mock import patch
+        from poe2_companion import ui_main
+        from poe2_companion.log_watcher import LogEvent
+        from poe2_companion.models import CharacterState
+        from poe2_companion.session_tracker import SessionTracker
+
+        class _FakeMain:
+            def __init__(self) -> None:
+                self.characters = {
+                    "Shomla": CharacterState(name="Shomla", class_or_ascendancy="Infiltrator", level=71, equipped_items={"weapon": {"name": "D"}}),
+                    "Zarsamora": CharacterState(name="Zarsamora", class_or_ascendancy="Oracle", level=68),
+                }
+                self.settings = {"active_character": "Zarsamora", "ignored_characters": [], "client_txt_path": ""}
+                self.builds = []
+                self._known_party_members = {"partybro"}
+                self.session_tracker = SessionTracker()
+                self.messages: list[str] = []
+
+            def _get_active_char(self):
+                return self.characters[self.settings["active_character"]]
+
+            def _ignored_characters_low(self):
+                return ui_main.MainWindow._ignored_characters_low(self)  # type: ignore[arg-type]
+
+            def statusBar(self):
+                m = self.messages
+                return type("SB", (), {"showMessage": lambda _s, msg, *_a: m.append(msg)})()
+
+        fake = _FakeMain()
+        with (
+            patch.object(ui_main, "save_characters"),
+            patch.object(ui_main, "save_settings"),
+            patch.object(ui_main, "save_session_history"),
+            patch.object(ui_main, "scan_recent_history", return_value=(
+                {"Zarsamora": CharacterState(name="Zarsamora", level=68), "Shomla": CharacterState(name="Shomla", level=71)},
+                "Zarsamora",
+                set(),
+            )),
+        ):
+            ok = ui_main.MainWindow._delete_active_character(fake, skip_confirm=True)  # type: ignore[arg-type]
+            self.assertTrue(ok)
+            self.assertNotIn("Zarsamora", fake.characters)
+            self.assertIn("zarsamora", fake.settings["ignored_characters"])
+            self.assertEqual(fake.settings["active_character"], "Shomla")
+
+            # Re-escanear Client.txt NO resucita al personaje borrado
+            ui_main.MainWindow._merge_client_txt_history(fake)  # type: ignore[arg-type]
+            self.assertNotIn("Zarsamora", fake.characters)
+            self.assertEqual(fake.settings["active_character"], "Shomla")
+
+            # Eventos en vivo de ignorado o party member NO resucitan ni suman muertes
+            ui_main.MainWindow._on_live_log_event(fake, LogEvent("level_up", {"character": "Zarsamora", "ascendancy": "Oracle", "level": 69}))  # type: ignore[arg-type]
+            self.assertNotIn("Zarsamora", fake.characters)
+            ui_main.MainWindow._on_live_log_event(fake, LogEvent("player_death", {"character": "partybro"}))  # type: ignore[arg-type]
+            self.assertEqual(fake.session_tracker.deaths, 0)
+            ui_main.MainWindow._on_live_log_event(fake, LogEvent("player_death", {"character": "RandomStranger"}))  # type: ignore[arg-type]
+            self.assertEqual(fake.session_tracker.deaths, 0)
+
+    def test_header_has_delete_character_button(self) -> None:
+        main_src = _read_main_ui_sources()
+        for frag in ("self.btn_del_char", "def _delete_active_character", "def _clear_ignored_characters", "ignored_characters"):
+            self.assertIn(frag, main_src)
+
+    def test_f9_price_toast_popup_displays_when_f7_overlay_is_hidden(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion import ui_main
+        from poe2_companion.trade_api import TradeListing, TradeSearchResult
+        from poe2_companion.ui_overlay import PriceCheckToastPopup
+
+        app = QApplication.instance() or QApplication([])
+
+        class _HiddenOverlay:
+            def __init__(self) -> None:
+                self.visible = False
+                self.toast_calls = 0
+
+            def isVisible(self) -> bool:
+                return self.visible
+
+            def show_price_toast(self, *_a, **_k) -> None:
+                self.toast_calls += 1
+
+            def show_price_message(self, *_a, **_k) -> None:
+                pass
+
+        class _FakeUpgradePopup:
+            def __init__(self, visible: bool = False) -> None:
+                self.visible = visible
+                self.appended: list[TradeSearchResult] = []
+
+            def isVisible(self) -> bool:
+                return self.visible
+
+            def append_market_price_line(self, res: TradeSearchResult) -> None:
+                self.appended.append(res)
+
+        popup = PriceCheckToastPopup()
+        res = TradeSearchResult(
+            item_query="Djinn Barya (Nv.Área 65)",
+            league="Conquerors of Wraeclast",
+            query_id="qb1",
+            total_found=48,
+            trade_url="https://www.pathofexile.com/trade2/search/poe2/Standard/qb1",
+            min_price_label="1 Exalted",
+            median_price_label="~3 Exalted",
+            applied_filters_summary="Misc: Djinn Barya | Nivel de Área ≥ 65 | Pruebas: 3",
+            listings=[
+                TradeListing(
+                    name="", type_line="Djinn Barya", price_amount=1, price_currency="exalted",
+                    price_type="~price", ilvl=65, corrupted=False, unidentified=False,
+                    seller_account="SellerA", indexed_ago="hace 2m",
+                )
+            ],
+        )
+
+        class _Main:
+            def __init__(self, up_vis: bool = False) -> None:
+                self.overlay = _HiddenOverlay()
+                self.price_toast_popup = popup
+                self.upgrade_popup = _FakeUpgradePopup(visible=up_vis)
+
+            def _overlay_price_panel_visible(self) -> bool:
+                return ui_main.MainWindow._overlay_price_panel_visible(self)  # type: ignore[arg-type]
+
+        # 1) F7 oculto + ítem misc (Djinn Barya) -> se abre PriceCheckToastPopup SIN abrir overlay
+        m1 = _Main(up_vis=False)
+        ui_main.MainWindow._notify_price_result(m1, res, append_eval=False, from_hotkey=True)  # type: ignore[arg-type]
+        app.processEvents()
+        self.assertTrue(popup.isVisible())
+        self.assertFalse(m1.overlay.isVisible())
+        self.assertTrue(popup.btn_trade.isEnabled())
+        self.assertIn("~3 Exalted", popup.lbl_body.text())
+        self.assertIn("Nivel de Área ≥ 65", popup.lbl_body.text())
+
+        # 2) Si UpgradeAlertPopup ya está visible para equipo, actualiza ese popup y oculta el toast duplicado
+        m2 = _Main(up_vis=True)
+        ui_main.MainWindow._notify_price_result(m2, res, append_eval=True, from_hotkey=True)  # type: ignore[arg-type]
+        self.assertEqual(len(m2.upgrade_popup.appended), 1)
+        self.assertFalse(popup.isVisible())
+
+    def test_price_toast_popup_shows_errors_and_trade_button(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.ui_overlay import PriceCheckToastPopup
+
+        app = QApplication.instance() or QApplication([])
+        popup = PriceCheckToastPopup()
+        popup.show_message("Error HTTP 429 en PoE 2 Trade API")
+        app.processEvents()
+        self.assertTrue(popup.isVisible())
+        self.assertFalse(popup.btn_trade.isEnabled())
+        self.assertIn("429", popup.lbl_body.text())
+        popup.hide()
+
+
+class OcrAndLegacyBaselineRegressionTests(unittest.TestCase):
+    """Regresiones para errores de OCR en tooltips de PoE 2 y comparaciones contra slots legacy sin stats."""
+
+    def test_ocr_amulet_never_reads_next_line_as_base_energy_shield(self) -> None:
+        from poe2_companion.item_evaluator import parse_ocr_tooltip_item
+
+        # Líneas exactas producidas por Windows OCR sobre la captura del usuario
+        item = parse_ocr_tooltip_item([
+            "SHADE'S LUNAR AMULET OF THE GALAXY",
+            "AMULET",
+            "REQUIRES: LEVEL 44",
+            "+20 Ío MAXIMUKn ENEkGY SHIELD",
+            "1096 INCREASED EVASION RATING",
+            "+18 TO ALL ATTRIBUTES",
+        ])
+        self.assertIsNotNone(item)
+        assert item is not None
+        self.assertEqual(item.energy_shield, 0)
+        self.assertEqual(item.armour, 0)
+        self.assertEqual(item.evasion, 0)
+        self.assertEqual(item.stats_extracted.get("es_flat"), 20.0)
+        self.assertEqual(item.stats_extracted.get("evasion_pct"), 10.0)
+        self.assertEqual(item.stats_extracted.get("all_attr"), 18.0)
+
+        # Incluso si ENERGY SHIELD está escrito perfecto, jamás debe cruzar salto de línea hacia 1096
+        clean_item = parse_ocr_tooltip_item([
+            "SHADE'S LUNAR AMULET OF THE GALAXY",
+            "AMULET",
+            "REQUIRES: LEVEL 44",
+            "+20 TO MAXIMUM ENERGY SHIELD",
+            "1096 INCREASED EVASION RATING",
+            "+18 TO ALL ATTRIBUTES",
+        ])
+        self.assertIsNotNone(clean_item)
+        assert clean_item is not None
+        self.assertEqual(clean_item.energy_shield, 0)
+        self.assertEqual(clean_item.stats_extracted.get("es_flat"), 20.0)
+        self.assertEqual(clean_item.stats_extracted.get("evasion_pct"), 10.0)
+        self.assertEqual(clean_item.stats_extracted.get("all_attr"), 18.0)
+
+    def test_ocr_rejoins_split_lines_and_keeps_real_armour_base_es(self) -> None:
+        from poe2_companion.item_evaluator import parse_ocr_tooltip_item
+
+        amulet = parse_ocr_tooltip_item([
+            "SHADE'S LUNAR AMULET",
+            "AMULET",
+            "+20 TO MAXIMUM",
+            "ENERGY SHIELD",
+        ])
+        self.assertIsNotNone(amulet)
+        assert amulet is not None
+        self.assertEqual(amulet.energy_shield, 0)
+        self.assertEqual(amulet.stats_extracted.get("es_flat"), 20.0)
+
+        chest = parse_ocr_tooltip_item([
+            "Vaal Regalia",
+            "Body Armour",
+            "Energy Shield: 240",
+            "+45 to maximum Life",
+        ])
+        self.assertIsNotNone(chest)
+        assert chest is not None
+        self.assertEqual(chest.energy_shield, 240)
+        self.assertEqual(chest.stats_extracted.get("life"), 45.0)
+
+    def test_legacy_zero_stat_equipped_slot_does_not_claim_false_upgrade(self) -> None:
+        from poe2_companion.item_evaluator import DetailedItem, _compare_item_against_slot
+        from poe2_companion.models import CharacterState
+
+        ch = CharacterState(
+            name="Tester",
+            level=50,
+            equipped_items={
+                "amulet": {
+                    "name": "Skull Choker",
+                    "base_type": "Lunar Amulet",
+                    "score": 0.0,
+                    "stats": {},
+                }
+            },
+        )
+        candidate = DetailedItem(
+            item_class="Amulets",
+            trade_category="accessory.amulet",
+            rarity="Magic",
+            name="Shade's Lunar Amulet of the Galaxy",
+            base_type="Lunar Amulet",
+            stats_extracted={"es_flat": 20.0, "all_attr": 18.0},
+        )
+        comp = _compare_item_against_slot(candidate, 15.0, ch)
+        self.assertIsNotNone(comp)
+        assert comp is not None
+        self.assertFalse(comp.is_upgrade)
+        self.assertEqual(comp.pct_improvement, 0.0)
+        self.assertIn("re-escanea", " ".join(comp.reasons).lower())
+
+
+class PoE2V1AuditFixesTests(unittest.TestCase):
+    """Regresiones de los 4 arreglos de auditoría: dual-wield/dedup, captura Mobalytics 1.0, bases 1.0 y scoring."""
+
+    def test_equip_item_deduplicates_rings_and_supports_dual_wield_daggers(self) -> None:
+        from poe2_companion.item_evaluator import DetailedItem, equip_item_in_character_slot
+        from poe2_companion.models import CharacterState
+
+        ch = CharacterState(name="Shomla", level=72)
+        r1 = DetailedItem(
+            item_class="Rings", trade_category="accessory.ring", rarity="Rare",
+            name="Venopuncture", base_type="Iron Ring", stats_extracted={"life": 40.0},
+        )
+        self.assertEqual(equip_item_in_character_slot(ch, r1, 20.0), "ANILLO 1")
+        # Re-equipar el mismo anillo actualiza ANILLO 1, nunca lo duplica en ANILLO 2
+        self.assertEqual(equip_item_in_character_slot(ch, r1, 22.0), "ANILLO 1")
+        self.assertNotIn("ring2", ch.equipped_items)
+
+        d1 = DetailedItem(
+            item_class="Daggers", trade_category="weapon.dagger", rarity="Rare",
+            name="Corruption Thirst", base_type="Bloodletting Dagger", phys_dps=157.2, total_dps=171.6,
+        )
+        d2 = DetailedItem(
+            item_class="Daggers", trade_category="weapon.dagger", rarity="Rare",
+            name="Nightfang", base_type="Midnight Dirk", phys_dps=190.0, total_dps=190.0,
+        )
+        self.assertEqual(equip_item_in_character_slot(ch, d1, 60.0), "ARMA PRINCIPAL")
+        # Re-equipar la misma daga la actualiza en su ranura sin duplicarla
+        self.assertEqual(equip_item_in_character_slot(ch, d1, 64.0), "ARMA PRINCIPAL")
+        self.assertNotIn("offhand", ch.equipped_items)
+        # Una segunda daga distinta sí llena la mano secundaria
+        self.assertEqual(equip_item_in_character_slot(ch, d2, 72.0), "MANO SECUNDARIA")
+        self.assertEqual(ch.equipped_items["weapon"]["name"], "Corruption Thirst")
+        self.assertEqual(ch.equipped_items["offhand"]["name"], "Nightfang")
+
+    def test_mobalytics_title_cleanup_and_gear_notes_synthesis(self) -> None:
+        from poe2_companion.mobalytics_importer import _clean_mobalytics_title, build_from_webview_capture
+        from poe2_companion.webview_capture import INJECT_TOOLBAR_JS
+
+        self.assertEqual(
+            _clean_mobalytics_title("PoE 2\xa0\n1 SHOT T16 BOSSES! Shadow/Daggers"),
+            "1 SHOT T16 BOSSES! Shadow/Daggers",
+        )
+        payload = {
+            "title": "PoE 2\xa0\nShadow Daggers",
+            "captured_stages": [
+                {
+                    "variant_name": "🔰41-Maps",
+                    "min_level": 65,
+                    "max_level": 100,
+                    "skills": [{"main_skill": "Whirling Blades", "supports": []}],
+                    "gear_notes": [],
+                    "recommended_gear": {
+                        "weapon": {"name": "Nightfang", "base_type": "Midnight Dirk", "rarity": "Rare"},
+                    },
+                }
+            ],
+        }
+        guide = build_from_webview_capture(payload)
+        self.assertEqual(guide.title, "Shadow Daggers")
+        st = guide.stages[0]
+        self.assertEqual((st.min_level, st.max_level), (41, 65))
+        self.assertTrue(any("Midnight Dirk" in g for g in st.gear_notes))
+        self.assertIn("resolveRef", INJECT_TOOLBAR_JS)
+        self.assertIn("[data-slot]", INJECT_TOOLBAR_JS)
+
+    def test_poe2_1_0_dagger_bases_in_filter_forge_and_uniques_db(self) -> None:
+        from poe2_companion.crafting_engine import ITEM_BASES
+        from poe2_companion.loot_filter_gen import generate_poe2_loot_filter
+        from poe2_companion.models import BuildGuide, BuildStage
+        from poe2_companion.uniques_db import get_unique_db
+
+        self.assertEqual(ITEM_BASES["gothic_dagger"].name, "Midnight Dirk")
+        udb = get_unique_db()
+        wb = udb.lookup("Winter's Bite")
+        self.assertIsNotNone(wb)
+        assert wb is not None
+        self.assertEqual(wb.base_type, "Glass Shank")
+
+        shadow = BuildGuide(
+            title="Shadow Infiltrator Daggers",
+            class_name="Shadow",
+            ascendancy="Infiltrator",
+            stages=[BuildStage(name="Mapping", unique_items=["Winter's Bite"])],
+        )
+        flt = generate_poe2_loot_filter(shadow, strictness="balanced")
+        for expected in ("Midnight Dirk", "Ritual Dagger", "Crescent Dagger", "Glass Shank"):
+            self.assertIn(expected, flt)
+
+    def test_wondertrap_rarity_scoring_ailment_mods_and_reevaluate_cleans_duplicates(self) -> None:
+        from poe2_companion.item_evaluator import (
+            DetailedItem,
+            _extract_semantic_stats,
+            reevaluate_character_equipped_items,
+            score_item_for_build,
+        )
+        from poe2_companion.models import BuildGuide, BuildStage, CharacterState
+
+        shadow = BuildGuide(
+            title="Shadow Infiltrator Daggers",
+            class_name="Shadow",
+            ascendancy="Infiltrator",
+            stages=[BuildStage(name="Mapping")],
+        )
+        wondertrap = DetailedItem(
+            item_class="Boots",
+            trade_category="armour.boots",
+            rarity="Unique",
+            name="Wondertrap",
+            base_type="Silk Slippers",
+            energy_shield=67,
+            stats_extracted={"lightning_res": 18.0, "total_ele_res": 18.0, "rarity_mf": 50.0},
+        )
+        fit = score_item_for_build(wondertrap, shadow, char_level=72)
+        self.assertGreater(fit.score_float, 15.0)
+        self.assertTrue(any("Item Rarity" in p for p in fit.pros))
+
+        parsed_st = _extract_semantic_stats([
+            "20% chance to Impale",
+            "15% chance to inflict Bleeding",
+            "25% chance to Poison",
+            "30% increased magnitude of Bleeding",
+            "Adds 1 to 4 Physical Damage to Attacks",
+        ])
+        self.assertEqual(parsed_st.get("impale_chance"), 20.0)
+        self.assertEqual(parsed_st.get("bleed_chance"), 15.0)
+        self.assertEqual(parsed_st.get("poison_chance"), 25.0)
+        self.assertEqual(parsed_st.get("ailment_dmg_pct"), 30.0)
+        self.assertEqual(parsed_st.get("flat_phys"), 2.5)
+
+        ch = CharacterState(
+            name="Shomla",
+            level=72,
+            equipped_items={
+                "weapon": {
+                    "name": "Corruption Thirst", "base_type": "Bloodletting Dagger",
+                    "item_class": "Daggers", "slot_family": "weapon",
+                    "phys_dps": 157.2, "total_dps": 171.6, "score": 10.0,
+                    "fingerprint": "dup-dagger-fp", "stats": {"phys_pct": 16.0},
+                },
+                "offhand": {
+                    "name": "Corruption Thirst", "base_type": "Bloodletting Dagger",
+                    "item_class": "Daggers", "slot_family": "weapon",
+                    "phys_dps": 157.2, "total_dps": 171.6, "score": 10.0,
+                    "fingerprint": "dup-dagger-fp", "stats": {"phys_pct": 16.0},
+                },
+                "boots": {
+                    "name": "Wondertrap", "base_type": "Silk Slippers",
+                    "item_class": "Boots", "slot_family": "boots", "rarity": "Unique",
+                    "energy_shield": 67, "score": 0.0,
+                    "fingerprint": "wt-fp",
+                    "stats": {"lightning_res": 18.0, "total_ele_res": 18.0, "rarity_mf": 50.0},
+                },
+            },
+        )
+        updated, notes = reevaluate_character_equipped_items(ch, shadow, remove_exact_duplicates=True)
+        self.assertNotIn("offhand", ch.equipped_items)
+        self.assertEqual(updated, 2)
+        self.assertTrue(any("duplicada" in n.lower() for n in notes))
+        self.assertGreater(ch.equipped_items["boots"]["score"], 15.0)
+
+
+class QolAndCustomFilterTests(unittest.TestCase):
+    """Pruebas para los 6 QoL nuevos y el creador de filtros super-personalizable."""
+
+    def test_custom_filter_rules_category_overrides_and_drop_simulator(self) -> None:
+        from poe2_companion.loot_filter_gen import (
+            CustomFilterRule,
+            FilterConfig,
+            generate_poe2_loot_filter,
+            simulate_drop_in_filter,
+            validate_poe2_filter_text,
+        )
+        from poe2_companion.models import BuildGuide, BuildStage
+
+        cfg = FilterConfig()
+        cfg.custom_rules = [
+            CustomFilterRule(
+                name="Dagas Endgame VIP",
+                enabled=True,
+                action="Show",
+                item_class="Daggers",
+                base_types=["Midnight Dirk"],
+                min_ilvl=74,
+                text_hex="#00ffaa",
+                border_hex="#00ffaa",
+                bg_hex="#0b2220",
+                font_size=42,
+                beam_color="Purple",
+                minimap_icon="Purple Star",
+                sound_id=6,
+            ),
+            CustomFilterRule(
+                name="Ocultar arco malo",
+                enabled=True,
+                action="Hide",
+                base_types=["Crude Bow"],
+            ),
+        ]
+        cfg.category_overrides = {
+            "tier_s": {"font_size": 45, "beam_color": "Cyan"},
+        }
+        roundtrip = FilterConfig.from_dict(cfg.to_dict())
+        self.assertEqual(len(roundtrip.custom_rules), 2)
+        self.assertEqual(roundtrip.category_overrides["tier_s"]["beam_color"], "Cyan")
+
+        build = BuildGuide(title="Shadow Daggers", class_name="Shadow", ascendancy="Infiltrator", stages=[BuildStage(name="Mapping")])
+        txt = generate_poe2_loot_filter(build, config=roundtrip)
+        ok, warns, count = validate_poe2_filter_text(txt)
+        self.assertTrue(ok, f"Warnings: {warns}")
+        self.assertGreater(count, 10)
+
+        sim_dagger = simulate_drop_in_filter(
+            txt, item_class="Daggers", base_type="Midnight Dirk", rarity="Rare", ilvl=76
+        )
+        self.assertEqual(sim_dagger["action"], "Show")
+        self.assertIn("Dagas Endgame VIP", sim_dagger["rule_comment"])
+        self.assertEqual(sim_dagger["beam"], "Purple")
+        self.assertTrue(sim_dagger["sound"].startswith("6 "))
+
+        sim_bow = simulate_drop_in_filter(
+            txt, item_class="Bows", base_type="Crude Bow", rarity="Normal", ilvl=70
+        )
+        self.assertEqual(sim_bow["action"], "Hide")
+
+        sim_div = simulate_drop_in_filter(
+            txt, item_class="Stackable Currency", base_type="Divine Orb", rarity="Normal", ilvl=80
+        )
+        self.assertEqual(sim_div["action"], "Show")
+        self.assertEqual(sim_div["beam"], "Cyan")
+        self.assertEqual(sim_div["font_size"], 45)
+
+    def test_priority_upgrades_and_budgeted_trade_payload(self) -> None:
+        from unittest.mock import patch
+        from poe2_companion.gear_advisor import compute_priority_upgrades
+        from poe2_companion.models import BuildGuide, BuildStage, CharacterState
+        from poe2_companion.trade_api import Poe2TradeClient, TradeSearchResult
+
+        build = BuildGuide(title="Shadow Infiltrator Daggers", class_name="Shadow", ascendancy="Infiltrator", stages=[BuildStage(name="Mapping")])
+        ch = CharacterState(
+            name="Shomla",
+            level=74,
+            equipped_items={
+                "weapon": {"name": "Old Blade", "base_type": "Obsidian Dagger", "score": 30.0, "stats": {}},
+                "boots": {"name": "Wondertrap", "base_type": "Silk Slippers", "score": 20.0, "stats": {"lightning_res": 18.0, "total_ele_res": 18.0, "rarity_mf": 50.0}},
+            },
+        )
+        recs = compute_priority_upgrades(ch, build, budget_exalted=15, limit=3)
+        self.assertEqual(len(recs), 3)
+        self.assertTrue(any("Midnight Dirk" in r.detail for r in recs))
+        self.assertTrue(any(r.slot_key == "boots" for r in recs))
+
+        client = Poe2TradeClient()
+        client.stat_ids = {"total_ele_res": "pseudo.res", "total_life": "pseudo.life"}
+        captured: dict[str, object] = {}
+
+        def fake_fetch(**kwargs):
+            captured.update(kwargs)
+            return TradeSearchResult(
+                item_query="x", league="x", query_id="q", total_found=3,
+                trade_url="u", min_price_label="", median_price_label="",
+            )
+
+        with patch.object(client, "_run_search_and_fetch", side_effect=fake_fetch):
+            client.search_by_attributes(
+                "ele_res>=30 life>=50",
+                league="Standard",
+                slot_family="ring",
+                max_price_amount=15,
+                max_price_currency="exalted",
+            )
+        tf = captured["payload"]["query"]["filters"]["trade_filters"]["filters"]["price"]  # type: ignore[index]
+        self.assertEqual(tf, {"option": "exalted", "max": 15.0})
+
+    def test_f9_verdict_quick_price_tag_and_floating_trade_whisper_popup(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.trade_api import TradeSearchResult
+        from poe2_companion.ui_overlay import (
+            PriceCheckToastPopup,
+            TradeWhisperPopup,
+            classify_f9_verdict,
+            format_quick_price_tag,
+        )
+
+        app = QApplication.instance() or QApplication([])
+        r_div = TradeSearchResult(
+            item_query="Headhunter", league="Standard", query_id="q1", total_found=5,
+            trade_url="https://example.test/1", min_price_label="1.5 Divine", median_price_label="~2 Divine",
+        )
+        r_ex = TradeSearchResult(
+            item_query="Rare Ring", league="Standard", query_id="q2", total_found=9,
+            trade_url="https://example.test/2", min_price_label="10 Exalted", median_price_label="~15 Exalted",
+        )
+        self.assertEqual(format_quick_price_tag(r_div), "~price 2 divine")
+        self.assertEqual(format_quick_price_tag(r_ex), "~price 15 exalted")
+        self.assertIn("VENDER", classify_f9_verdict(r_div)[0])
+
+        toast = PriceCheckToastPopup()
+        toast.show_trade_result(r_div)
+        toast.show_trade_result(r_ex)
+        app.processEvents()
+        self.assertTrue(toast.lbl_verdict.isVisible())
+        self.assertTrue(toast.btn_copy_price.isEnabled())
+        self.assertEqual(toast.lbl_hist_pos.text(), "2/2")
+        toast._step_history(-1)
+        self.assertEqual(toast.lbl_hist_pos.text(), "1/2")
+        toast.hide()
+
+        tw = TradeWhisperPopup()
+        tw.add_whisper({"buyer": "ExileOne", "item": "Midnight Dirk", "price": "15 exalted", "tab": "Sale"})
+        tw.add_whisper({"buyer": "ExileTwo", "item": "Omen", "price": "1 divine"})
+        app.processEvents()
+        self.assertTrue(tw.isVisible())
+        self.assertIn("2/2", tw.lbl_hdr.text())
+        tw._copy_tpl("/invite {b}")
+        self.assertEqual(app.clipboard().text(), "/invite ExileTwo")
+        tw._dismiss_current()
+        self.assertEqual(len(tw._queue), 1)
+        tw._dismiss_current()
+        self.assertFalse(tw.isVisible())
+
+    def test_level_up_milestone_toast_app_health_and_personal_backup_zip(self) -> None:
+        from poe2_companion.models import BuildGuide, BuildStage, CharacterState
+        from poe2_companion.progression_advisor import compute_app_health_items, get_level_up_milestone_toast
+        from poe2_companion.storage import export_personal_backup_zip, import_personal_backup_zip
+        import zipfile
+
+        build = BuildGuide(title="Shadow Infiltrator Daggers", class_name="Shadow", ascendancy="Infiltrator", stages=[BuildStage(id="s1", name="Mapping", min_level=65, max_level=100)])
+        ch = CharacterState(name="Shomla", level=74, equipped_items={"amulet": {"score": 0.0, "stats": {}}})
+        ms = get_level_up_milestone_toast(ch, build, prev_stage_id="s1")
+        self.assertIsNotNone(ms)
+        assert ms is not None
+        self.assertIn("Midnight Dirk", ms[0] + " " + ms[1])
+
+        health = compute_app_health_items(ch, build, {"client_txt_path": ""})
+        ids = {h["id"] for h in health}
+        self.assertIn("client_txt", ids)
+        self.assertIn("unscanned_gear", ids)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            dst = Path(tmp) / "dst"
+            src.mkdir()
+            dst.mkdir()
+            (src / "builds.json").write_text("[]", encoding="utf-8")
+            (src / "settings.json").write_text(
+                json.dumps({"selected_league": "Test", "poesessid": "SECRET", "poesessid_protected": "ENC_SRC"}),
+                encoding="utf-8",
+            )
+            zpath = Path(tmp) / "backup.zip"
+            exported = export_personal_backup_zip(zpath, data_dir=src)
+            self.assertIn("builds.json", exported)
+            self.assertIn("settings.json", exported)
+            with zipfile.ZipFile(zpath, "r") as zf:
+                s_in_zip = json.loads(zf.read("settings.json").decode("utf-8"))
+                self.assertNotIn("poesessid", s_in_zip)
+                self.assertNotIn("poesessid_protected", s_in_zip)
+                zf.close()
+            # Añadir entrada maliciosa para comprobar que se rechaza path traversal
+            with zipfile.ZipFile(zpath, "a") as zf:
+                zf.writestr("../evil.txt", "boom")
+
+            (dst / "settings.json").write_text(
+                json.dumps({"poesessid_protected": "LOCAL_ENC"}), encoding="utf-8"
+            )
+            restored = import_personal_backup_zip(zpath, data_dir=dst)
+            self.assertIn("builds.json", restored)
+            self.assertNotIn("../evil.txt", restored)
+            self.assertFalse((Path(tmp) / "evil.txt").exists())
+            dst_s = json.loads((dst / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(dst_s.get("poesessid_protected"), "LOCAL_ENC")
+            self.assertEqual(dst_s.get("selected_league"), "Test")
+
+    def test_equip_scan_mode_rescanning_full_gear_stays_active_until_10_session_slots(self) -> None:
+        from unittest.mock import patch
+        from poe2_companion import ui_main
+        from poe2_companion.item_evaluator import DetailedItem, EQUIPMENT_SLOT_LABELS
+        from poe2_companion.models import CharacterState
+
+        ch = CharacterState(
+            name="Shomla",
+            level=72,
+            equipped_items={
+                sk: {"name": f"Old {sk}", "base_type": "Base", "score": 10.0, "stats": {}}
+                for sk in EQUIPMENT_SLOT_LABELS
+            },
+        )
+
+        class _FakeStatus:
+            def showMessage(self, *_a, **_kw) -> None:
+                pass
+
+        class _FakeOverlay:
+            def __init__(self) -> None:
+                self.scan_calls: list[tuple[bool, int]] = []
+            def show_price_message(self, _m: str) -> None:
+                pass
+            def set_equip_scan_mode(self, active: bool, count: int, _chk: str) -> None:
+                self.scan_calls.append((active, count))
+
+        class _FakePopup:
+            def __init__(self) -> None:
+                self.shown = False
+            def hide(self) -> None:
+                pass
+            def show_comparison(self, *_a, **_kw) -> None:
+                self.shown = True
+
+        class _FakeToast:
+            def __init__(self) -> None:
+                self.toasts: list[str] = []
+            def show_toast(self, title: str, *_a, **_kw) -> None:
+                self.toasts.append(title)
+
+        class _FakeMain:
+            def __init__(self) -> None:
+                self._equip_scan_mode = False
+                self._equip_scan_session_slots: set[str] = set()
+                self._equip_scan_idle_ticks = 0
+                self._last_auto_clip_fp = ""
+                self.settings = {"inventory_scan_mode": False}
+                self.characters = {"Shomla": ch}
+                self.builds = []
+                self.overlay = _FakeOverlay()
+                self.upgrade_popup = _FakePopup()
+                self.price_toast_popup = _FakePopup()
+                self.phase_toast = _FakeToast()
+            def statusBar(self) -> _FakeStatus:
+                return _FakeStatus()
+            def _get_active_char(self) -> CharacterState:
+                return ch
+            def _get_active_build(self):
+                return None
+            def _damage_types_for_current_build(self, _b):
+                return None
+            def _refresh_equipped_gear_summary_bar(self, _c) -> None:
+                pass
+            def _format_equip_scan_checklist(self, _c) -> str:
+                return ""
+            def _on_equip_scan_mode_toggled(self, active: bool) -> None:
+                ui_main.MainWindow._on_equip_scan_mode_toggled(self, active)  # type: ignore[arg-type]
+
+        m = _FakeMain()
+        with patch.object(ui_main, "save_characters"), patch.object(ui_main, "save_settings"):
+            ui_main.MainWindow._on_equip_scan_mode_toggled(m, True)  # type: ignore[arg-type]
+            boots = DetailedItem(item_class="Boots", trade_category="armour.boots", rarity="Rare", name="Woe Sole", base_type="Bulwark Greaves", armour=401)
+            amulet = DetailedItem(item_class="Amulets", trade_category="accessory.amulet", rarity="Rare", name="New Neck", base_type="Lunar Amulet")
+            ui_main.MainWindow._equip_item_and_notify(m, boots, preferred_slot_key="boots")  # type: ignore[arg-type]
+            ui_main.MainWindow._equip_item_and_notify(m, amulet, preferred_slot_key="amulet")  # type: ignore[arg-type]
+
+            self.assertTrue(m._equip_scan_mode)
+            self.assertEqual(len(m._equip_scan_session_slots), 2)
+            self.assertEqual(ch.equipped_items["boots"]["name"], "Woe Sole")
+            self.assertFalse(m.upgrade_popup.shown)
+
+            for sk in ("weapon", "offhand", "helmet", "chest", "gloves", "ring1", "ring2", "belt"):
+                it = DetailedItem(item_class="Rings", trade_category="accessory.ring", rarity="Rare", name=f"New {sk}", base_type="Iron Ring")
+                ui_main.MainWindow._equip_item_and_notify(m, it, preferred_slot_key=sk)  # type: ignore[arg-type]
+            self.assertFalse(m._equip_scan_mode)
+            self.assertTrue(any("10/10" in t for t in m.phase_toast.toasts))
+
+    def test_passive_ocr_suppressed_during_equip_and_inventory_scan_modes(self) -> None:
+        from poe2_companion import ui_main
+
+        class _FakeMain:
+            def __init__(self, eq_mode: bool, inv_mode: bool) -> None:
+                self._shutting_down = False
+                self._hover_capture_busy = False
+                self._equip_scan_mode = eq_mode
+                self.settings = {"inventory_scan_mode": inv_mode}
+                self._ignored_item_fps: set[str] = set()
+                self._last_auto_clip_fp = ""
+                self.evaluated = False
+            def _evaluate_passive_detected_item(self, *_a, **_kw) -> None:
+                self.evaluated = True
+
+        lines = ["Woe Sole", "Bulwark Greaves", "Boots", "Armour: 401", "+18% to Lightning Resistance"]
+        m_eq = _FakeMain(eq_mode=True, inv_mode=False)
+        ui_main.MainWindow._on_passive_ocr_tooltip_lines(m_eq, lines)  # type: ignore[arg-type]
+        self.assertFalse(m_eq.evaluated)
+
+        m_inv = _FakeMain(eq_mode=False, inv_mode=True)
+        ui_main.MainWindow._on_passive_ocr_tooltip_lines(m_inv, lines)  # type: ignore[arg-type]
+        self.assertFalse(m_inv.evaluated)
+
+
+class ProHudAndWindowMemoryTests(unittest.TestCase):
+    """Pruebas del rediseño profesional de cabeceras, Mini-HUD y memoria unificada de pestañas."""
+
+    def test_snap_rect_to_screen_edges_and_corner_presets(self) -> None:
+        from PySide6.QtCore import QRect
+        from poe2_companion.ui_overlay import snap_rect_to_screen_edges
+
+        avail = QRect(0, 0, 1920, 1040)
+        # Cerca de borde izquierdo/superior -> se imanta a (0, 0)
+        p_tl = snap_rect_to_screen_edges(QRect(10, 12, 320, 200), avail, threshold=16)
+        self.assertEqual((p_tl.x(), p_tl.y()), (0, 0))
+        # Cerca de borde derecho/inferior -> se imanta exacto a (1600, 840)
+        p_br = snap_rect_to_screen_edges(QRect(1590, 830, 320, 200), avail, threshold=16)
+        self.assertEqual((p_br.x(), p_br.y()), (1600, 840))
+        # Fuera de pantalla -> se recorta dentro de avail
+        p_cl = snap_rect_to_screen_edges(QRect(-50, 9999, 320, 200), avail, threshold=16)
+        self.assertEqual((p_cl.x(), p_cl.y()), (0, 840))
+
+    def test_overlay_lock_hover_fade_and_minimal_toolbar(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.ui_overlay import InGameOverlayWindow
+
+        _app = QApplication.instance() or QApplication([])
+        locked_events: list[bool] = []
+        fade_events: list[bool] = []
+        moved: list[tuple[int, int]] = []
+        ov = InGameOverlayWindow(
+            on_step_stage=lambda _d: None,
+            on_auto_stage=lambda: None,
+            on_mark_bonus_done=lambda _k: None,
+            on_position_changed=lambda x, y: moved.append((x, y)),
+            on_hide_overlay=lambda: None,
+            on_quit_app=lambda: None,
+            on_open_main_window=lambda _i: None,
+            on_lock_changed=lambda b: locked_events.append(b),
+            on_hover_fade_changed=lambda b: fade_events.append(b),
+        )
+        self.assertIsNotNone(ov.btn_mini_more.menu())
+        self.assertEqual(ov.lbl_drag_grip.text(), "⠿")
+        ov.set_position_locked(True)
+        self.assertEqual(locked_events[-1], True)
+        self.assertEqual(ov.lbl_drag_grip.text(), "🔒")
+        ov.set_hover_fade_enabled(False)
+        self.assertEqual(fade_events[-1], False)
+        ov._apply_hover_fade(False)
+        self.assertEqual(ov.btn_expand.styleSheet(), "")
+        ov.snap_to_corner("tr")
+        self.assertTrue(len(moved) >= 1)
+        ov.close()
+
+    def test_close_event_and_esc_preserve_exact_tab_and_subtab(self) -> None:
+        from poe2_companion import ui_main
+
+        class _FakeTabs:
+            def __init__(self, idx: int, n: int = 7) -> None:
+                self._idx = idx
+                self._n = n
+            def currentIndex(self) -> int:
+                return self._idx
+            def setCurrentIndex(self, idx: int) -> None:
+                self._idx = idx
+            def count(self) -> int:
+                return self._n
+
+        class _FakeHub:
+            def __init__(self, sub_idx: int) -> None:
+                self.sub_tabs = _FakeTabs(sub_idx, n=6)
+
+        class _FakeMain:
+            def __init__(self) -> None:
+                self.tabs = _FakeTabs(ui_main.TAB_CHARACTER, n=7)
+                self.guide_tabs = _FakeTabs(3, n=7)
+                self.character_hub = _FakeHub(2)  # Sub-pestaña Filtro
+                self._f7_last_tab_index = 0
+                self._f7_last_sub_tabs: dict[int, int] = {}
+                self._f7_restore_main_window = False
+
+        m = _FakeMain()
+        ui_main.MainWindow._remember_current_view_state(m)  # type: ignore[arg-type]
+        self.assertTrue(m._f7_restore_main_window)
+        self.assertEqual(m._f7_last_tab_index, ui_main.TAB_CHARACTER)
+        self.assertEqual(m._f7_last_sub_tabs[ui_main.TAB_CHARACTER], 2)
+        self.assertEqual(m._f7_last_sub_tabs[ui_main.TAB_GUIDE], 3)
+
+        # Cambiar a otras pestañas y restaurar -> vuelve exacto a Personaje & Sesión -> Filtro
+        m.tabs.setCurrentIndex(0)
+        m.guide_tabs.setCurrentIndex(0)
+        m.character_hub.sub_tabs.setCurrentIndex(0)
+        ui_main.MainWindow._restore_remembered_view_state(m)  # type: ignore[arg-type]
+        self.assertEqual(m.tabs.currentIndex(), ui_main.TAB_CHARACTER)
+        self.assertEqual(m.character_hub.sub_tabs.currentIndex(), 2)
+        self.assertEqual(m.guide_tabs.currentIndex(), 3)
+
+    def test_pin_toggle_and_floating_rect_defaults(self) -> None:
+        from poe2_companion.storage import DEFAULT_SETTINGS
+
+        for key in ("app_floating_rect", "overlay_width", "overlay_height", "overlay_locked", "overlay_hover_fade"):
+            self.assertIn(key, DEFAULT_SETTINGS)
+        src = _read_main_ui_sources()
+        self.assertIn("btn_pin_topmost", src)
+        self.assertIn("btn_header_more", src)
+        self.assertIn("_build_pro_status_bar", src)
+        self.assertIn("MainWindow._remember_current_view_state(self)", src)
+
+
+class ProPolishDetailsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_new_defaults_and_hotkey_conflict_helper(self) -> None:
+        from poe2_companion.hotkeys import PALETTE_KEY_OPTIONS, format_hotkey_conflict_status
+        from poe2_companion.storage import DEFAULT_SETTINGS
+
+        self.assertEqual(DEFAULT_SETTINGS["app_normal_rect"], [])
+        self.assertEqual(DEFAULT_SETTINGS["palette_hotkey"], "Ctrl+K")
+        self.assertIs(DEFAULT_SETTINGS["overlay_auto_hide_on_blur"], False)
+        self.assertIn("Ctrl+K", PALETTE_KEY_OPTIONS)
+        self.assertIn("Desactivado", PALETTE_KEY_OPTIONS)
+
+        has_c, txt_ok = format_hotkey_conflict_status(["F7", "F8", "F9"], [], palette_key="Ctrl+K")
+        self.assertFalse(has_c)
+        self.assertIn("sin conflictos", txt_ok)
+        self.assertIn("Ctrl+K", txt_ok)
+
+        has_c2, txt_bad = format_hotkey_conflict_status(["F7"], ["F9 (ocupado)"], palette_key="Alt+K")
+        self.assertTrue(has_c2)
+        self.assertIn("F9 (ocupado)", txt_bad)
+
+    def test_auto_hide_on_blur_preserves_overlay_visible(self) -> None:
+        from poe2_companion import ui_main
+
+        class _FakeOv:
+            def __init__(self) -> None:
+                self._vis = True
+
+            def isVisible(self) -> bool:
+                return self._vis
+
+            def hide(self) -> None:
+                self._vis = False
+
+            def show(self) -> None:
+                self._vis = True
+
+        class _FakeWin:
+            def __init__(self) -> None:
+                self.settings = {"overlay_auto_hide_on_blur": True, "overlay_visible": True}
+                self._overlay_hidden_by_blur = False
+                self._overlay_hidden_for_fullscreen = False
+                self.overlay = _FakeOv()
+
+            def isVisible(self) -> bool:
+                return False
+
+            def isMinimized(self) -> bool:
+                return False
+
+        w = _FakeWin()
+        ui_main.MainWindow._apply_overlay_blur_auto_hide(w, False)  # type: ignore[arg-type]
+        self.assertFalse(w.overlay.isVisible())
+        self.assertTrue(w._overlay_hidden_by_blur)
+        self.assertTrue(w.settings["overlay_visible"])
+
+        ui_main.MainWindow._apply_overlay_blur_auto_hide(w, True)  # type: ignore[arg-type]
+        self.assertTrue(w.overlay.isVisible())
+        self.assertFalse(w._overlay_hidden_by_blur)
+
+        # Si el usuario lo ocultó manualmente con F7 (overlay_visible=False), no debe reabrirse
+        w.overlay.hide()
+        w.settings["overlay_visible"] = False
+        w._overlay_hidden_by_blur = True
+        ui_main.MainWindow._apply_overlay_blur_auto_hide(w, True)  # type: ignore[arg-type]
+        self.assertFalse(w.overlay.isVisible())
+
+    def test_reset_all_window_geometries_updates_both_profiles(self) -> None:
+        from unittest.mock import patch
+        from PySide6.QtCore import QRect
+        from poe2_companion import ui_main
+
+        class _FakeScreen:
+            def availableGeometry(self) -> QRect:
+                return QRect(0, 0, 1920, 1080)
+
+        class _FakeOv:
+            def __init__(self) -> None:
+                self.pos = (500, 500)
+                self.locked = True
+                self.shown = False
+
+            def set_position_locked(self, locked: bool) -> None:
+                self.locked = locked
+
+            def move(self, x: int, y: int) -> None:
+                self.pos = (x, y)
+
+            def show(self) -> None:
+                self.shown = True
+
+        class _FakeWin:
+            def __init__(self) -> None:
+                self.settings = {
+                    "app_floating_rect": [100, 100, 1100, 700],
+                    "app_normal_rect": [2000, 100, 1100, 700],
+                    "overlay_locked": True,
+                    "overlay_width": 600,
+                    "overlay_height": 500,
+                    "overlay_x": 1500,
+                    "overlay_y": 900,
+                }
+                self._floating_geometry = None
+                self._normal_geometry = None
+                self._app_display_mode = "floating"
+                self._overlay_hidden_by_blur = True
+                self.overlay = _FakeOv()
+                self.geom = None
+                self.snacks: list[str] = []
+
+            def isMaximized(self) -> bool:
+                return False
+
+            def isVisible(self) -> bool:
+                return False
+
+            def isMinimized(self) -> bool:
+                return False
+
+            def setGeometry(self, r: QRect) -> None:
+                self.geom = r
+
+            def _on_overlay_moved(self, x: int, y: int) -> None:
+                self.settings["overlay_x"] = x
+                self.settings["overlay_y"] = y
+
+            def _sync_header_toggle_buttons(self) -> None:
+                pass
+
+            def show_snackbar(self, message: str, kind: str = "success", duration_ms: int = 3200) -> None:
+                self.snacks.append(message)
+
+        w = _FakeWin()
+        with patch.object(ui_main.QGuiApplication, "primaryScreen", return_value=_FakeScreen()), \
+             patch.object(ui_main, "save_settings", lambda _s: None):
+            ui_main.MainWindow._reset_all_window_geometries(w)  # type: ignore[arg-type]
+
+        self.assertEqual(w.overlay.pos, (30, 80))
+        self.assertFalse(w.overlay.locked)
+        self.assertTrue(w.overlay.shown)
+        self.assertEqual(w.settings["overlay_x"], 30)
+        self.assertEqual(w.settings["overlay_y"], 80)
+        self.assertEqual(w.settings["overlay_width"], 0)
+        self.assertEqual(w.settings["overlay_height"], 0)
+        self.assertEqual(w.settings["app_floating_rect"], w.settings["app_normal_rect"])
+        self.assertFalse(w._overlay_hidden_by_blur)
+        self.assertTrue(len(w.snacks) == 1)
+
+    def test_snackbar_and_clickable_status_bar_client_wiring(self) -> None:
+        from PySide6.QtWidgets import QWidget
+        from poe2_companion.ui_ingame_widgets import InAppSnackbar
+
+        host = QWidget()
+        host.resize(1000, 700)
+        sb = InAppSnackbar(host)
+        sb.show_message("Guardado correctamente", kind="success", duration_ms=2500)
+        self.assertFalse(sb.isHidden())
+        self.assertEqual(sb.lbl_msg.text(), "Guardado correctamente")
+        self.assertLessEqual(sb.x() + sb.width(), host.width())
+        self.assertLessEqual(sb.y() + sb.height(), host.height())
+
+        src = _read_main_ui_sources()
+        self.assertIn("self.btn_sb_client = QPushButton", src)
+        self.assertIn("self.btn_sb_client.clicked.connect(self._show_runtime_diagnostics)", src)
+        self.assertIn("self.lbl_sb_client = self.btn_sb_client", src)
+        self.assertIn("self.snackbar = InAppSnackbar(self)", src)
+        self.assertIn("self.cmb_palette_hotkey = QComboBox()", src)
+        self.assertIn("self.lbl_hotkey_conflicts = QLabel", src)
+
+
+class IntensiveBugHuntRegressionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_webview_capture_and_ui_main_static_fixes(self) -> None:
+        wv = (ROOT / "poe2_companion" / "webview_capture.py").read_text(encoding="utf-8")
+        self.assertIn("let title = (h1 ? h1.innerText : document.title || '').trim();", wv)
+        self.assertIn("document.getElementById('poe2-btn-auto-all')", wv)
+        self.assertIn("log_arg = sys.argv[3] if len(sys.argv) > 3 else None", wv)
+
+        main_src = _read_main_ui_sources()
+        self.assertIn("\nimport time\n", main_src)
+        self.assertNotIn("TAB_DASHBOARD", main_src)
+        self.assertNotIn("txt_market_query", main_src)
+
+        pa_src = (ROOT / "poe2_companion" / "progression_advisor.py").read_text(encoding="utf-8")
+        self.assertEqual(pa_src.count("def get_level_up_milestone_toast("), 1)
+        self.assertEqual(pa_src.count("def compute_app_health_items("), 1)
+
+    def test_quick_setup_wizard_and_session_tracker_spanish(self) -> None:
+        from poe2_companion.session_tracker import SessionTracker, _estimate_price_exalted, is_town_or_hideout
+        from poe2_companion.ui_ingame_widgets import QuickSetupWizardDialog
+
+        dlg = QuickSetupWizardDialog(
+            client_txt_path="C:/fake/Client.txt",
+            league="Standard",
+            has_build=True,
+            equipped_count=5,
+        )
+        dlg.close()
+
+        st = SessionTracker.from_dict({"deaths": 3, "runs": [], "sales": []})
+        self.assertEqual(st.deaths, 3)
+        self.assertTrue(is_town_or_hideout("Refugio del Ziggurat"))
+        self.assertTrue(is_town_or_hideout("Campamento de Clearfell"))
+        self.assertGreater(_estimate_price_exalted("2 orbe divino"), 100.0)
+        self.assertGreater(_estimate_price_exalted("5 orbe del caos"), 10.0)
+
+    def test_storage_poesessid_delete_and_empty_builds_not_resurrected(self) -> None:
+        import tempfile
+        from unittest.mock import patch
+        from poe2_companion import storage
+
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            s_file = tp / "settings.json"
+            b_file = tp / "builds.json"
+            b_bak = tp / "builds.json.bak"
+            with patch.object(storage, "DATA_DIR", tp), \
+                 patch.object(storage, "SETTINGS_FILE", s_file), \
+                 patch.object(storage, "BUILDS_FILE", b_file):
+                s = {"selected_league": "Standard", "poesessid": "TOKEN_ABC"}
+                storage.save_settings(s)
+                if storage.protect_secret("TOKEN_ABC"):
+                    self.assertIn("poesessid_protected", s)
+                s["poesessid"] = ""
+                storage.save_settings(s)
+                self.assertNotIn("poesessid_protected", s)
+                raw_s = s_file.read_text(encoding="utf-8")
+                self.assertNotIn("poesessid_protected", raw_s)
+
+                b_bak.write_text('[{"id":"b1","title":"Old"}]', encoding="utf-8")
+                b_file.write_text("[]", encoding="utf-8")
+                self.assertEqual(storage.load_builds(), [])
+
+    def test_pob_xml_level_ranges_and_tree_node_ids(self) -> None:
+        from poe2_companion.mobalytics_importer import infer_level_range_from_label, parse_pob2_code
+        from poe2_companion.tree_data import PassiveTreeGraph
+
+        xml_raw = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<PathOfBuilding2><Build className="Shadow" ascendClassName="Infiltrator" level="70"/>'
+            '<Tree activeSpec="1"><Spec title="Maps" nodes="30,52"/></Tree>'
+            '<Skills/><Items/></PathOfBuilding2>'
+        )
+        bld = parse_pob2_code(xml_raw)
+        self.assertEqual(bld.ascendancy, "Infiltrator")
+
+        self.assertEqual(infer_level_range_from_label("PoE 2 Endgame")[:2], (65, 100))
+        self.assertEqual(infer_level_range_from_label("T15 Maps")[:2], (65, 100))
+
+        tg = PassiveTreeGraph()
+        tg.ensure_loaded()
+        main_ids, asc_ids = tg.extract_target_nodes_from_stage([
+            "Árbol 'Endgame': 110 nodos pasivos planificados en PoB 2.",
+            "Nodos Árbol IDs: 30, 52",
+        ], set())
+        all_ids = set(main_ids) | set(asc_ids)
+        self.assertIn(52, all_ids)
+        self.assertIn(30, all_ids)
+        self.assertNotIn(110, all_ids)
+
+    def test_item_evaluator_trade_and_gear_advisor_fixes(self) -> None:
+        from poe2_companion.gear_advisor import compute_priority_upgrades
+        from poe2_companion.item_evaluator import (
+            _infer_item_class_from_title,
+            compare_item_against_equipped,
+            parse_detailed_clipboard_item,
+            score_item_for_build,
+        )
+        from poe2_companion.models import BuildGuide, BuildStage, CharacterState, SkillGroup
+        from poe2_companion.trade_api import SLOT_FAMILY_TO_TRADE_CATEGORY
+
+        self.assertEqual(_infer_item_class_from_title("Dualstring Bow"), "bows")
+        self.assertEqual(_infer_item_class_from_title("Searing Wand"), "wands")
+        self.assertEqual(_infer_item_class_from_title("Ringmail Gauntlets"), "gloves")
+
+        # all_attr no duplica strength/dexterity/intelligence
+        amu = parse_detailed_clipboard_item(
+            "Rarity: Rare\nTest Amulet\nSolar Amulet\n--------\nItem Level: 80\n--------\n+22 to all Attributes"
+        )
+        self.assertEqual(amu.stats_extracted.get("all_attr"), 22.0)
+        self.assertEqual(amu.stats_extracted.get("strength", 0.0), 0.0)
+
+        # Sceptre de caster/minion con Spirit + Cast Speed puntúa > 0
+        minion_build = BuildGuide(
+            title="Infernalist Minion Witch",
+            class_name="Witch",
+            ascendancy="Infernalist",
+            stages=[BuildStage(name="Maps", skills=[SkillGroup(main_skill="Skeletal Arsonist")])],
+        )
+        sceptre = parse_detailed_clipboard_item(
+            "Item Class: Sceptres\nRarity: Rare\nSoul Wand\nOmen Sceptre\n--------\n"
+            "Item Level: 80\n--------\n+120 to Spirit\n22% increased Cast Speed\n+2 to Level of all Minion Skills"
+        )
+        sc = score_item_for_build(sceptre, minion_build, char_level=75)
+        self.assertGreater(sc.score, 40)
+
+        # 2H no se compara contra offhand dual-wield
+        ch = CharacterState(
+            name="Test",
+            level=75,
+            equipped_items={
+                "weapon": {"name": "D1", "base_type": "Midnight Dirk", "item_class": "Daggers", "slot_family": "weapon", "score": 60.0, "stats": {}},
+                "offhand": {"name": "D2", "base_type": "Honed Dagger", "item_class": "Daggers", "slot_family": "weapon", "score": 55.0, "stats": {}},
+            },
+        )
+        bow = parse_detailed_clipboard_item(
+            "Item Class: Bows\nRarity: Rare\nTest Bow\nGemini Bow\n--------\n"
+            "Physical Damage: 80-120\nAttacks per Second: 1.40\nItem Level: 80"
+        )
+        comp = compare_item_against_equipped(bow, 70.0, ch)
+        self.assertIsNotNone(comp)
+        self.assertEqual(comp.slot_key, "weapon")
+
+        self.assertEqual(SLOT_FAMILY_TO_TRADE_CATEGORY.get("weapon"), "weapon")
+
+        # Gear advisor aplica penalización de resistencias y query de arma para Ranger
+        ranger_build = BuildGuide(
+            title="Deadeye Lightning Arrow Bow",
+            class_name="Ranger",
+            ascendancy="Deadeye",
+            stages=[BuildStage(name="Maps")],
+        )
+        ch_r = CharacterState(
+            name="R",
+            level=70,
+            equipped_items={
+                "boots": {"name": "B", "base_type": "Silk Slippers", "score": 40.0, "stats": {"fire_res": 75, "cold_res": 75, "lightning_res": 75, "move_speed": 30}},
+            },
+        )
+        recs = compute_priority_upgrades(ch_r, ranger_build, budget_exalted=20, limit=3)
+        self.assertTrue(any("proj_gems" in r.attribute_query for r in recs))
+        self.assertTrue(any("resistencias" in r.headline.lower() for r in recs))
+
+    def test_crafting_filter_and_uniques_db_fixes(self) -> None:
+        from poe2_companion.crafting_engine import (
+            CraftedMod,
+            from_detailed_item,
+            new_base_item,
+            simulate_crafting_trials,
+            to_clipboard_text,
+        )
+        from poe2_companion.item_evaluator import parse_detailed_clipboard_item
+        from poe2_companion.loot_filter_gen import CustomFilterRule, FilterConfig, generate_poe2_loot_filter
+        from poe2_companion.models import BuildGuide, BuildStage
+
+        # CustomFilterRule.from_dict tolera sound_id vacío
+        rule = CustomFilterRule.from_dict({"name": "Test", "sound_id": "", "min_ilvl": ""})
+        self.assertEqual(rule.sound_id, 1)
+
+        # from_detailed_item lee mod_lines reales
+        det = parse_detailed_clipboard_item(
+            "Item Class: Rings\nRarity: Rare\nTest Loop\nRuby Ring\n--------\n"
+            "Item Level: 75\n--------\n+70 to maximum Life\n+30% to Fire Resistance"
+        )
+        crafted = from_detailed_item(det)
+        self.assertEqual(len(crafted.mods), 2)
+
+        # to_clipboard_text emite daño elemental
+        wep = new_base_item("gothic_dagger", ilvl=80)
+        wep.rarity = "Rare"
+        wep.mods.append(CraftedMod("m1", "prefix", "flat_cold_w", "Adds {v} to Cold Damage (promedio)", 1, 74, 38, 52, 45))
+        txt = to_clipboard_text(wep)
+        self.assertIn("Elemental Damage:", txt)
+
+        # simulate_crafting_trials no cobra omens no consumidos (omen_whittling con greater_exalted)
+        import random
+        sim_plain = simulate_crafting_trials(wep, "greater_exalted", {"flat_phys"}, active_omens=set(), trials=10, rng=random.Random(7))
+        sim_omen = simulate_crafting_trials(wep, "greater_exalted", {"flat_phys"}, active_omens={"omen_whittling"}, trials=10, rng=random.Random(7))
+        self.assertEqual(sim_omen.est_cost_ex, sim_plain.est_cost_ex)
+
+        # Filtro generado no incluye bases obsoletas "Expert " y muestra oro con min_gold_stack=0
+        b = BuildGuide(title="Shadow Daggers", class_name="Shadow", stages=[BuildStage(name="Maps")])
+        cfg = FilterConfig(show_gold=True, min_gold_stack=0, show_low_currency=False)
+        flt = generate_poe2_loot_filter(b, config=cfg)
+        self.assertNotIn("Expert ", flt)
+        self.assertIn("TODO EL ORO VISIBLE", flt)
+
+        # fetch_single_unique elimina apóstrofos en el slug
+        db_src = (ROOT / "poe2_companion" / "uniques_db.py").read_text(encoding="utf-8")
+        self.assertIn('clean.replace("\'", "")', db_src)
+
+    def test_overlay_compact_expanded_normal_view_modes_geometry(self) -> None:
+        from poe2_companion.ui_overlay import InGameOverlayWindow
+
+        ov = InGameOverlayWindow(
+            on_step_stage=lambda _d: None,
+            on_auto_stage=lambda: None,
+            on_mark_bonus_done=lambda _z: None,
+            on_position_changed=lambda _x, _y: None,
+        )
+        ov.set_view_mode("expanded")
+        self.assertGreaterEqual(ov.width(), 760)
+        self.assertGreaterEqual(ov.maximumWidth(), 800)
+
+        ov.set_view_mode("compact")
+        self.assertLessEqual(ov.height(), 140)
+        self.assertTrue(ov.body_widget.isHidden())
+        self.assertTrue(ov.size_grip.isHidden())
+        self.assertEqual(ov.btn_collapse.text(), "+")
+
+        ov.set_view_mode("normal")
+        self.assertFalse(ov.body_widget.isHidden())
+        self.assertFalse(ov.size_grip.isHidden())
+        self.assertEqual(ov.btn_collapse.text(), "−")
+        self.assertGreaterEqual(ov.width(), 455)
+        self.assertLessEqual(ov.width(), 510)
+        ov.close()
+
+    def test_rare_jewel_pricing_with_explicit_stat_map(self) -> None:
+        from unittest.mock import patch
+        from poe2_companion.item_evaluator import (
+            _infer_item_class_from_title,
+            infer_equipment_slot_family,
+            parse_detailed_clipboard_item,
+        )
+        from poe2_companion.trade_api import (
+            SLOT_FAMILY_TO_TRADE_CATEGORY,
+            Poe2TradeClient,
+            TradeSearchResult,
+            match_explicit_mod_line,
+        )
+
+        self.assertEqual(SLOT_FAMILY_TO_TRADE_CATEGORY.get("jewel"), "jewel")
+        self.assertEqual(_infer_item_class_from_title("Time-Lost Ruby"), "jewels")
+
+        explicit_map = {
+            "#% increased fire damage": "explicit.stat_3962278098",
+            "#% increased presence area of effect": "explicit.stat_101878827",
+            "banner skills have #% increased duration": "explicit.stat_2720982137",
+        }
+        self.assertEqual(
+            match_explicit_mod_line("10% increased Fire Damage", explicit_map)[0],  # type: ignore[index]
+            "explicit.stat_3962278098",
+        )
+        self.assertEqual(
+            match_explicit_mod_line("20% increased Presence Area of Effect", explicit_map)[0],  # type: ignore[index]
+            "explicit.stat_101878827",
+        )
+        self.assertEqual(
+            match_explicit_mod_line("Banner Skills have 21% increased Duration (fractured)", explicit_map)[0],  # type: ignore[index]
+            "explicit.stat_2720982137",
+        )
+        self.assertIsNone(match_explicit_mod_line("10% increased Fire Damage (implicit)", explicit_map))
+
+        sample = (
+            "Item Class: Jewels\n"
+            "Rarity: Rare\n"
+            "Pandemonium Sliver\n"
+            "Ruby\n"
+            "--------\n"
+            "Item Level: 75\n"
+            "--------\n"
+            "10% increased Fire Damage\n"
+            "20% increased Presence Area of Effect\n"
+            "Banner Skills have 21% increased Duration\n"
+            "--------\n"
+            "Place into an allocated Jewel Socket on the Passive Skill Tree. Right click to remove from the Socket."
+        )
+        det = parse_detailed_clipboard_item(sample)
+        self.assertIsNotNone(det)
+        assert det is not None
+        self.assertEqual(det.trade_category, "jewel")
+
+        client = Poe2TradeClient()
+        client.stat_ids = {"total_life": "pseudo.life"}
+        client.explicit_stat_map = explicit_map
+
+        calls: list[dict] = []
+
+        def fake_fetch(**kwargs):
+            calls.append(kwargs)
+            total = 0 if len(calls) == 1 else 12
+            return TradeSearchResult(
+                item_query=kwargs["label"],
+                league=kwargs["league"],
+                query_id="qid",
+                total_found=total,
+                trade_url="https://example.com",
+                min_price_label="1 exalted" if total else "Sin resultados",
+                median_price_label="2 exalted" if total else "Sin resultados",
+                applied_filters_summary=kwargs["filters_summary"],
+            )
+
+        with patch.object(client, "_run_search_and_fetch", side_effect=fake_fetch):
+            res = client.search_rare_item_market(
+                det, league="Standard", slot_family=infer_equipment_slot_family(det)
+            )
+        self.assertEqual(res.total_found, 12)
+        self.assertEqual(len(calls), 2)
+        q1 = calls[0]["payload"]["query"]
+        q2 = calls[1]["payload"]["query"]
+        self.assertEqual(q1["filters"]["type_filters"]["filters"]["category"]["option"], "jewel")
+        self.assertEqual(len(q1["stats"][0]["filters"]), 3)
+        self.assertEqual(len(q2["stats"][0]["filters"]), 2)
+        self.assertIn("Ranura: jewel", calls[0]["filters_summary"])
+
+        # Time-Lost Jewel incluye filter "type" y joya normal sin mods no lanza ValueError
+        tl_det = parse_detailed_clipboard_item(
+            "Item Class: Jewels\nRarity: Normal\nTime-Lost Ruby\n--------\nItem Level: 70\n--------\n"
+            "Radius: Medium\nPlace into an allocated Jewel Socket on the Passive Skill Tree."
+        )
+        assert tl_det is not None
+        calls.clear()
+        with patch.object(client, "_run_search_and_fetch", side_effect=fake_fetch):
+            client.search_rare_item_market(tl_det, league="Standard", slot_family="")
+        self.assertEqual(calls[0]["payload"]["query"]["type"], "Time-Lost Ruby")
+
+    def test_conditional_low_life_rarity_and_highlighted_compared_piece(self) -> None:
+        from poe2_companion.item_evaluator import (
+            DetailedItem,
+            SlotUpgradeComparison,
+            _extract_semantic_stats,
+        )
+        from poe2_companion.ui_overlay import UpgradeAlertPopup
+
+        st = _extract_semantic_stats([
+            "50% increased Rarity of Items found when on Low Life",
+            "22% increased Rarity of Items found",
+        ])
+        self.assertEqual(st.get("rarity_mf"), 22.0)
+        self.assertEqual(st.get("rarity_mf_conditional"), 50.0)
+
+        popup = UpgradeAlertPopup(
+            on_confirm_equip=lambda _it, _sc, _sk: None,
+            on_ignore_item=lambda _it: None,
+        )
+        item = DetailedItem(
+            item_class="Boots",
+            trade_category="armour.boots",
+            rarity="Rare",
+            name="Vortex Sole",
+            base_type="Bound Sandals",
+        )
+        comp = SlotUpgradeComparison(
+            slot_key="boots",
+            slot_label="BOTAS",
+            replaced_name="Wondertrap (Silk Slippers)",
+            old_score=18.6,
+            new_score=75.3,
+            pct_improvement=304.8,
+            is_upgrade=True,
+        )
+        popup.show_comparison(item, comp)
+        txt = popup.lbl_replaces.text()
+        self.assertIn("Comparando contra tu equipo guardado", txt)
+        self.assertIn("Wondertrap (Silk Slippers)", txt)
+        self.assertIn("F10", txt)
+        popup.close()
+
+    def test_sound_fx_wav_generation_and_volume_scaling(self) -> None:
+        import struct
+        from poe2_companion.sound_fx import generate_chime_wav
+
+        def _peak_pcm(wav_bytes: bytes) -> int:
+            # Saltar cabecera WAV estándar de 44 bytes (PCM 16-bit mono)
+            pcm = wav_bytes[44:]
+            samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+            return max(abs(s) for s in samples) if samples else 0
+
+        self.assertEqual(generate_chime_wav(0.0), b"")
+        self.assertEqual(generate_chime_wav(-0.5), b"")
+
+        wav_low = generate_chime_wav(0.2, sound_id=1, kind="filter")
+        wav_mid = generate_chime_wav(0.6, sound_id=1, kind="filter")
+        wav_hi = generate_chime_wav(1.0, sound_id=1, kind="filter")
+        for w in (wav_low, wav_mid, wav_hi):
+            self.assertEqual(w[:4], b"RIFF")
+            self.assertEqual(w[8:12], b"WAVE")
+
+        p_low, p_mid, p_hi = _peak_pcm(wav_low), _peak_pcm(wav_mid), _peak_pcm(wav_hi)
+        self.assertLess(p_low, p_mid)
+        self.assertLess(p_mid, p_hi)
+
+        # Diferentes kinds y sound_ids generan WAV válidos
+        w_whisper = generate_chime_wav(0.7, kind="whisper")
+        w_equip = generate_chime_wav(0.7, kind="equip")
+        w_tier_s = generate_chime_wav(0.8, sound_id=6, kind="filter")
+        self.assertEqual(w_whisper[:4], b"RIFF")
+        self.assertEqual(w_equip[:4], b"RIFF")
+        self.assertEqual(w_tier_s[:4], b"RIFF")
+        self.assertNotEqual(len(w_whisper), len(w_equip))
+
+        main_src = _read_main_ui_sources()
+        hub_src = (ROOT / "poe2_companion" / "ui_character_hub.py").read_text(encoding="utf-8")
+        for frag in ("sld_app_sound_vol", "lbl_app_sound_vol", "btn_test_app_sound", "play_sample_sound"):
+            self.assertIn(frag, main_src)
+        for frag in ("lbl_filter_vol", "btn_test_filter_sound", "_schedule_filter_sound_preview", "play_sample_sound"):
+            self.assertIn(frag, hub_src)
+
+    def test_loot_filter_no_distilled_and_legacy_validation(self) -> None:
+        from poe2_companion.loot_filter_gen import (
+            FILTER_ITEM_CLASSES,
+            FilterConfig,
+            generate_poe2_loot_filter,
+            sanitize_legacy_poe2_filter_text,
+            validate_poe2_filter_text,
+        )
+
+        cfg = FilterConfig()
+        cfg.apply_preset("balanced")
+        txt = generate_poe2_loot_filter(None, config=cfg)
+        self.assertNotIn('"Distilled"', txt)
+        self.assertIn('"Liquid "', txt)
+        ok, warns, _cnt = validate_poe2_filter_text(txt)
+        self.assertTrue(ok, f"Filtro generado con avisos: {warns}")
+
+        self.assertNotIn("Shields", FILTER_ITEM_CLASSES)
+        self.assertIn("Tower Shields", FILTER_ITEM_CLASSES)
+        self.assertIn("Bucklers", FILTER_ITEM_CLASSES)
+
+        bad_txt = (
+            "Show\n"
+            '    Class == "Shields"\n'
+            '    BaseType "Distilled" "Expert Gothic Dagger"\n'
+        )
+        ok_bad, warns_bad, _cnt = validate_poe2_filter_text(bad_txt)
+        self.assertFalse(ok_bad)
+        joined = " ".join(warns_bad)
+        self.assertIn("Shields", joined)
+        self.assertIn("Distilled", joined)
+        self.assertIn("Expert", joined)
+
+        cleaned, notes = sanitize_legacy_poe2_filter_text(
+            'Show\n    Class == "Stackable Currency"\n    BaseType "Essence" "Distilled"\n'
+        )
+        self.assertNotIn('"Distilled"', cleaned)
+        self.assertIn('"Liquid "', cleaned)
+        self.assertTrue(notes)
+
+    def test_item_parser_no_overcalculation_negatives_minions_and_ocr_bounds(self) -> None:
+        from poe2_companion.item_evaluator import (
+            compare_item_against_equipped,
+            parse_detailed_clipboard_item,
+            parse_ocr_tooltip_item,
+            score_item_for_build,
+        )
+        from poe2_companion.models import BuildGuide, BuildStage, CharacterState, SkillGroup
+
+        ring = parse_detailed_clipboard_item(
+            "Item Class: Rings\nRarity: Rare\nPandemonium Hold\nRuby Ring\n--------\n"
+            "Item Level: 78\n--------\n"
+            "{ Implicit Modifier }\n+25(20-30)% to Fire Resistance (implicit)\n--------\n"
+            "+15%(12-16%) to all Elemental Resistances\n"
+            "-18% to Cold Resistance\n"
+            "+18 to all Attributes\n"
+            "+15 to Strength and Dexterity\n"
+        )
+        assert ring is not None
+        self.assertEqual(ring.stats_extracted.get("all_ele_res"), 15.0)
+        self.assertEqual(ring.stats_extracted.get("fire_res"), 25.0)
+        self.assertEqual(ring.stats_extracted.get("cold_res"), -18.0)
+        self.assertEqual(ring.stats_extracted.get("total_ele_res"), 52.0)  # 25 + 45 - 18
+
+        chest = parse_detailed_clipboard_item(
+            "Item Class: Body Armours\nRarity: Rare\nGoliath Shell\nUtzaal Cuirass\n--------\n"
+            "Armour: 1,245 (augmented)\nEnergy Shield: 107 (augmented)\n--------\n"
+            "+23 to maximum Energy Shield\n+110 to maximum Life\n"
+        )
+        assert chest is not None
+        self.assertEqual(chest.armour, 1245)
+        self.assertEqual(chest.energy_shield, 107)
+
+        sceptre = parse_detailed_clipboard_item(
+            "Item Class: Sceptres\nRarity: Rare\nBlight Baton\nRattling Sceptre\n--------\n"
+            "Spirit: 135 (augmented)\n--------\n"
+            "Minions have +30% to all Elemental Resistances\n"
+            "Minions deal 45% increased Physical Damage\n"
+            "Allies in your Presence deal 20% increased Fire Damage\n"
+            "Adds 15 to 30 Fire Damage to Spells\n"
+        )
+        assert sceptre is not None
+        self.assertEqual(sceptre.stats_extracted.get("spirit"), 135.0)
+        self.assertNotIn("all_ele_res", sceptre.stats_extracted)
+        self.assertNotIn("total_ele_res", sceptre.stats_extracted)
+        self.assertNotIn("phys_pct", sceptre.stats_extracted)
+        self.assertNotIn("fire_pct", sceptre.stats_extracted)
+        self.assertNotIn("flat_fire", sceptre.stats_extracted)
+        self.assertEqual(sceptre.stats_extracted.get("flat_spell_fire"), 22.5)
+
+        # Comparación de armadura NO duplica es_flat; comparación de anillo separa atributos exactos
+        ch = CharacterState(name="Shomla", level=75)
+        chest_comp = compare_item_against_equipped(chest, 50.0, ch, damage_types={"physical": 1.0})
+        assert chest_comp is not None
+        self.assertFalse(any(d.stat_key == "es_flat" for d in chest_comp.stat_diffs))
+
+        ring_comp = compare_item_against_equipped(ring, 55.0, ch, damage_types={"physical": 1.0})
+        assert ring_comp is not None
+        diff_labels = " | ".join(d.text for d in ring_comp.stat_diffs)
+        self.assertIn("Todos los Atributos", diff_labels)
+        self.assertIn("Fuerza", diff_labels)
+        self.assertIn("Destreza", diff_labels)
+        self.assertFalse(any(d.stat_key == "attributes" for d in ring_comp.stat_diffs))
+        self.assertNotIn("+30 Atributos", diff_labels)
+
+        # Comparación de arma NO duplica mods locales ya incluidos en DPS/APS/Crit
+        wep = parse_detailed_clipboard_item(
+            "Item Class: Daggers\nRarity: Rare\nChimeric Barb\nCinquedea\n--------\n"
+            "Physical Damage: 75-130 (augmented)\nCritical Hit Chance: 18.60% (augmented)\n"
+            "Attacks per Second: 1.75 (augmented)\n--------\n"
+            "48% increased Physical Damage\nAdds 18 to 36 Physical Damage\n"
+            "24% increased Critical Hit Chance\n15% increased Attack Speed\n"
+        )
+        assert wep is not None
+        b = BuildGuide(
+            id="t_d",
+            title="Shadow Daggers",
+            class_name="Shadow",
+            ascendancy="Infiltrator",
+            stages=[BuildStage(name="Maps", skills=[SkillGroup(main_skill="Viper Strike")])],
+        )
+        wep_score = score_item_for_build(wep, b, char_level=75)
+        wep_comp = compare_item_against_equipped(wep, wep_score.score_float, ch, damage_types=wep_score.damage_types)
+        assert wep_comp is not None
+        wep_diff_keys = {d.stat_key for d in wep_comp.stat_diffs}
+        for local_k in ("flat_phys", "phys_pct", "attack_speed", "crit_chance"):
+            self.assertNotIn(local_k, wep_diff_keys)
+
+        # OCR ignora ruido numérico inicial y descarta lecturas imposibles (+1096 ES)
+        ocr_ok = parse_ocr_tooltip_item([
+            "30",
+            "Sapphire Ring",
+            "Ring",
+            "+10% to all Elemental Resistances",
+            "+31% to Lightning Resistance",
+        ])
+        self.assertIsNotNone(ocr_ok)
+        assert ocr_ok is not None
+        self.assertNotEqual(ocr_ok.name, "30")
+        self.assertTrue(ocr_ok.from_ocr)
+
+        ocr_bad = parse_ocr_tooltip_item([
+            "Shade's Lunar Amulet",
+            "Lunar Amulet",
+            "+1096 to maximum Energy Shield",
+        ])
+        self.assertIsNone(ocr_bad)
+
+
+class PhasesOneToFourRoadmapTests(unittest.TestCase):
+    def test_pure_python_bfs_tree_pathfinding_without_networkx(self) -> None:
+        from poe2_companion.tree_data import PassiveNode, PassiveTreeGraph, _SimpleGraph, _bfs_nearest_target
+
+        g = _SimpleGraph()
+        for u, v in ((1, 2), (2, 3), (3, 4), (2, 5)):
+            g.add_edge(u, v)
+        self.assertEqual(g.number_of_nodes(), 5)
+        self.assertEqual(g.number_of_edges(), 4)
+        path = _bfs_nearest_target(g, {1}, {4, 5})
+        self.assertEqual(path, [1, 2, 5])
+
+        tg = PassiveTreeGraph()
+        tg.loaded = True
+        for nid, x, y, asc in ((10, 0, 0, ""), (11, 1, 0, ""), (12, 2, 0, ""), (20, 10, 10, "Shaman"), (21, 11, 10, "Shaman")):
+            tg.nodes[nid] = PassiveNode(node_id=nid, string_id=f"s{nid}", name=f"N{nid}", x=x, y=y, ascendancy_name=asc)
+            tg.graph.add_node(nid)
+        tg.graph.add_edge(10, 11)
+        tg.graph.add_edge(11, 12)
+        tg.graph.add_edge(20, 21)
+        self.assertEqual(tg.compute_next_steps_path({10}, [12]), [11, 12])
+        self.assertEqual(tg.compute_ascendancy_path({20}, [21], ascendancy="Shaman"), [21])
+
+    def test_economy_cache_parse_lookup_ttl_and_trade_instant(self) -> None:
+        from poe2_companion.economy_cache import Poe2EconomyCache, parse_poe_ninja_exchange_payload
+        from poe2_companion.trade_api import Poe2TradeClient, SpecialMarketItem
+
+        sample = {
+            "core": {"rates": {"exalted": 100.0, "chaos": 10.0}, "items": []},
+            "items": [{"id": "annul", "name": "Orb of Annulment"}],
+            "lines": [{"id": "annul", "primaryValue": 0.5, "volumePrimaryValue": 42, "sparkline": {"totalChange": 12.5}}],
+        }
+        rates, quotes = parse_poe_ninja_exchange_payload(sample, "Currency")
+        self.assertEqual(rates["divine"], 100.0)
+        self.assertAlmostEqual(rates["chaos"], 10.0, places=1)
+        q = quotes["orb of annulment"]
+        self.assertEqual(q.exalted_value, 50.0)
+        self.assertEqual(q.change_7d_pct, 12.5)
+        self.assertIn("50.0 Exalted", q.price_label)
+
+        ec = Poe2EconomyCache(ttl_sec=600.0)
+        ec.store_quotes("TestLeague", rates, quotes, now_ts=1000.0)
+        self.assertTrue(ec.is_fresh("TestLeague", now_ts=1500.0))
+        self.assertFalse(ec.is_fresh("TestLeague", now_ts=1700.0))
+        hit = ec.lookup_instant_price("Orb of Annulment", "TestLeague", allow_fetch=False, now_ts=1100.0)
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit.exalted_value, 50.0)
+
+        client = Poe2TradeClient()
+        client.economy_cache = ec
+        res = client.search_special_item_market(
+            SpecialMarketItem(kind="currency_or_misc", name="", base_type="Orb of Annulment"),
+            league="TestLeague",
+        )
+        self.assertEqual(res.min_price_label, "50.0 Exalted")
+        self.assertIn("poe.ninja", res.exchange_rate_note)
+
+    def test_high_value_mods_and_custom_mod_ratio_search(self) -> None:
+        from poe2_companion.item_evaluator import detect_high_value_mods, parse_detailed_clipboard_item
+        from poe2_companion.trade_api import Poe2TradeClient
+
+        boots = parse_detailed_clipboard_item(
+            "Item Class: Boots\nRarity: Rare\nStorm Stride\nBound Sandals\n--------\n"
+            "30% increased Movement Speed\n+95 to maximum Life\n+40% to Fire Resistance\n+35% to Cold Resistance\n"
+        )
+        assert boots is not None
+        badges = detect_high_value_mods(boots)
+        self.assertTrue(any("Move Speed" in b for b in badges))
+        self.assertTrue(any("Vida" in b for b in badges))
+        self.assertTrue(any("Resis" in b for b in badges))
+
+        client = Poe2TradeClient()
+        client.stat_ids = {"move_speed": "s.ms", "total_life": "s.life", "total_ele_res": "s.res"}
+        captured = {}
+
+        def _fake_fetch(**kwargs):
+            captured["payload"] = kwargs["payload"]
+            from poe2_companion.trade_api import TradeSearchResult
+            return TradeSearchResult(
+                item_query="x",
+                league="L",
+                query_id="q1",
+                total_found=1,
+                trade_url="",
+                min_price_label="1 Exalted",
+                median_price_label="1 Exalted",
+            )
+
+        with unittest.mock.patch.object(client, "_run_search_and_fetch", side_effect=_fake_fetch):
+            client.search_rare_item_market(
+                boots,
+                league="Standard",
+                slot_family="boots",
+                selected_stat_keys=["move_speed"],
+                min_roll_ratio=0.90,
+            )
+        flts = captured["payload"]["query"]["stats"][0]["filters"]
+        self.assertEqual(len(flts), 1)
+        self.assertEqual(flts[0]["id"], "s.ms")
+        self.assertEqual(flts[0]["value"]["min"], 27)  # 30 * 0.90
+
+    def test_session_profitability_per_char_filters_and_zone_bonus_alerts(self) -> None:
+        from poe2_companion.campaign_data import find_pending_campaign_bonuses_for_zone
+        from poe2_companion.session_tracker import SessionTracker
+        from poe2_companion import storage
+
+        st = SessionTracker(start_ts=1000.0)
+        st.record_loot_drop("1 Divine Orb", 100.0)
+        st.record_loot_drop("20 Exalted", 20.0)
+        sm = st.get_summary(now_ts=1000.0 + 1800.0, divine_to_exalted=100.0)
+        self.assertEqual(sm["total_earned_exalted"], 120.0)
+        self.assertAlmostEqual(sm["exalted_per_hour"], 240.0, places=1)
+        self.assertAlmostEqual(sm["divine_per_hour"], 2.4, places=2)
+        st2 = SessionTracker.from_dict(st.to_dict(), now_ts=1000.0 + 1800.0)
+        self.assertEqual(st2.manual_loot_exalted, 120.0)
+
+        # Per-character filter profiles round-trip in temp dir
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            orig = storage.FILTER_CONFIG_FILE
+            storage.FILTER_CONFIG_FILE = Path(td) / "filter_config.json"
+            try:
+                storage.save_filter_config({"strictness": "uber"}, character_name="Shomla")
+                storage.save_filter_config({"strictness": "campaign"}, character_name="Llomla")
+                self.assertEqual(storage.load_filter_config("Shomla")["strictness"], "uber")
+                self.assertEqual(storage.load_filter_config("Llomla")["strictness"], "campaign")
+            finally:
+                storage.FILTER_CONFIG_FILE = orig
+
+        pending = find_pending_campaign_bonuses_for_zone("The Venom Crypts", set())
+        self.assertTrue(len(pending) >= 1)
+        cleared = find_pending_campaign_bonuses_for_zone("The Venom Crypts", {"the venom crypts"})
+        self.assertEqual(cleared, [])
+
+    def test_phase2_ux_fixes_and_phase4_modular_mixins(self) -> None:
+        from poe2_companion.ui_builds_tab import BuildsTabMixin
+        from poe2_companion.ui_dashboard_tab import DashboardTabMixin
+        from poe2_companion.ui_main import MainWindow
+        from poe2_companion.ui_market_tab import MarketTabMixin
+        from poe2_companion.ui_settings_tab import SettingsTabMixin
+
+        self.assertTrue(issubclass(MainWindow, DashboardTabMixin))
+        self.assertTrue(issubclass(MainWindow, MarketTabMixin))
+        self.assertTrue(issubclass(MainWindow, BuildsTabMixin))
+        self.assertTrue(issubclass(MainWindow, SettingsTabMixin))
+
+        main_lines = (ROOT / "poe2_companion" / "ui_main.py").read_text(encoding="utf-8").splitlines()
+        self.assertLess(len(main_lines), 3800)
+
+        all_src = _read_main_ui_sources()
+        self.assertIn("_clear_character_equipped_gear_confirmed", all_src)
+        self.assertIn("sld_opacity.setRange(45, 100)", all_src)
+        self.assertIn("Ahora (Prioridades)", all_src)
+        ov_src = (ROOT / "poe2_companion" / "ui_overlay.py").read_text(encoding="utf-8")
+        self.assertIn("sld_mini_opacity.setRange(45, 100)", ov_src)
+        self.assertIn("btn_toggle_mods", ov_src)
+        self.assertIn("_run_exp_market_search", ov_src)
+
+    def test_unidentified_unique_parses_without_name_and_queries_by_base_type(self) -> None:
+        from poe2_companion.item_evaluator import parse_detailed_clipboard_item
+        from poe2_companion.trade_api import Poe2TradeClient, SpecialMarketItem, UniqueCatalogItem
+
+        clip = (
+            "Item Class: Two Hand Maces\n"
+            "Rarity: Unique\n"
+            "Temple Maul\n"
+            "--------\n"
+            "Physical Damage: 32-66\n"
+            "Cold Damage: 9-15 (augmented)\n"
+            "Critical Hit Chance: 5.00%\n"
+            "Attacks per Second: 1.20\n"
+            "--------\n"
+            "Requires: Level 1, 52 Str\n"
+            "--------\n"
+            "Adds 9 to 15 Cold Damage\n"
+            "Gain 35 Life per enemy killed\n"
+            "--------\n"
+            "Unidentified\n"
+        )
+        detailed = parse_detailed_clipboard_item(clip)
+        self.assertIsNotNone(detailed)
+        assert detailed is not None
+        self.assertTrue(detailed.unidentified)
+        self.assertEqual(detailed.name, "")
+        self.assertEqual(detailed.base_type, "Temple Maul")
+
+        client = Poe2TradeClient()
+        client._set_uniques([UniqueCatalogItem(name="Shyaba", base_type="Temple Maul", category="weapon")])
+        seen_payloads: list[dict] = []
+
+        def _fake_req(url: str, payload=None, timeout: int = 15):
+            if "/search/poe2/" in url:
+                seen_payloads.append(payload)
+                return {"id": "qid123", "total": 1, "result": ["item1"]}
+            if "/fetch/" in url:
+                return {
+                    "result": [
+                        {
+                            "item": {"name": "Shyaba", "typeLine": "Temple Maul", "ilvl": 40, "identified": True},
+                            "listing": {
+                                "price": {"amount": 5, "currency": "chaos", "type": "~price"},
+                                "account": {"name": "seller1"},
+                                "indexed": "2026-12-26T12:00:00Z",
+                            },
+                        }
+                    ]
+                }
+            return {}
+
+        with unittest.mock.patch.object(client, "get_exchange_rates", return_value={"exalted": 1.0, "chaos": 2.0, "divine": 100.0}), \
+                unittest.mock.patch.object(client, "_request_json", side_effect=_fake_req):
+            # Case A: name="" (normal path after parser fix)
+            res_a = client.search_special_item_market(
+                SpecialMarketItem(
+                    kind="unique",
+                    name="",
+                    base_type="Temple Maul",
+                    rarity="Unique",
+                    unidentified=True,
+                ),
+                league="Standard",
+            )
+            # Case B: defensive path if someone passes name="Temple Maul" with unidentified=True
+            res_b = client.search_special_item_market(
+                SpecialMarketItem(
+                    kind="unique",
+                    name="Temple Maul",
+                    base_type="Temple Maul",
+                    rarity="Unique",
+                    unidentified=True,
+                ),
+                league="Standard",
+            )
+
+        self.assertEqual(len(seen_payloads), 2)
+        for p in seen_payloads:
+            q = p["query"]
+            self.assertNotIn("name", q)
+            self.assertEqual(q["type"], "Temple Maul")
+            self.assertEqual(q["filters"]["type_filters"]["filters"]["rarity"]["option"], "unique")
+        self.assertIn("posible: Shyaba", res_a.applied_filters_summary)
+        self.assertIn("posible: Shyaba", res_b.applied_filters_summary)
+
+    def test_search_unique_http_400_unknown_item_name_falls_back_to_type(self) -> None:
+        from poe2_companion.trade_api import Poe2TradeClient
+
+        client = Poe2TradeClient()
+        seen_payloads: list[dict] = []
+
+        def _fake_req(url: str, payload=None, timeout: int = 15):
+            if "/search/poe2/" in url:
+                seen_payloads.append(payload)
+                if "name" in payload.get("query", {}):
+                    raise RuntimeError(
+                        'Error HTTP 400 en PoE 2 Trade API: {"error":{"code":2,"message":"Unknown item name"}}'
+                    )
+                return {"id": "qid456", "total": 1, "result": ["item1"]}
+            if "/fetch/" in url:
+                return {
+                    "result": [
+                        {
+                            "item": {"name": "Shyaba", "typeLine": "Temple Maul", "ilvl": 40, "identified": True},
+                            "listing": {
+                                "price": {"amount": 1, "currency": "regal", "type": "~price"},
+                                "account": {"name": "seller2"},
+                                "indexed": "2026-12-26T12:00:00Z",
+                            },
+                        }
+                    ]
+                }
+            return {}
+
+        with unittest.mock.patch.object(client, "get_exchange_rates", return_value={"exalted": 1.0, "chaos": 2.0, "divine": 100.0}), \
+                unittest.mock.patch.object(client, "_request_json", side_effect=_fake_req):
+            res = client.search_unique_market(
+                item_name="Unknown Unique Name",
+                league="Standard",
+                fallback_base_type="Temple Maul",
+            )
+
+        self.assertEqual(len(seen_payloads), 2)
+        self.assertEqual(seen_payloads[0]["query"].get("name"), "Unknown Unique Name")
+        self.assertNotIn("name", seen_payloads[1]["query"])
+        self.assertEqual(seen_payloads[1]["query"].get("type"), "Temple Maul")
+        self.assertEqual(seen_payloads[1]["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "unique")
+        self.assertEqual(res.total_found, 1)
+        self.assertEqual(res.listings[0].name, "Shyaba")
+
+    def test_f7_and_mode_switches_never_duplicate_minihud_over_full_app(self) -> None:
+        from unittest.mock import patch
+        from poe2_companion import ui_main
+        from poe2_companion.ui_settings_tab import SettingsTabMixin
+
+        class _FakeTabs:
+            def __init__(self, idx: int) -> None:
+                self._idx = idx
+
+            def currentIndex(self) -> int:
+                return self._idx
+
+            def setCurrentIndex(self, idx: int) -> None:
+                self._idx = idx
+
+            def count(self) -> int:
+                return 7
+
+        class _FakeOverlay:
+            def __init__(self, visible: bool = False) -> None:
+                self._visible = visible
+
+            def isVisible(self) -> bool:
+                return self._visible
+
+            def setVisible(self, vis: bool) -> None:
+                self._visible = bool(vis)
+
+            def hide(self) -> None:
+                self._visible = False
+
+            def show(self) -> None:
+                self._visible = True
+
+        class _FakeMain:
+            def __init__(self, overlay_app_mode: bool, display_mode: str) -> None:
+                self._overlay_app_mode = overlay_app_mode
+                self._app_display_mode = display_mode
+                self._overlay_hidden_for_fullscreen = False
+                self._overlay_hidden_by_blur = True
+                self._f7_restore_main_window = False
+                self._f7_last_tab_index = ui_main.TAB_GUIDE
+                self._f7_last_sub_tabs: dict[int, int] = {}
+                self._visible = True
+                self.tabs = _FakeTabs(ui_main.TAB_TREE)
+                self.overlay = _FakeOverlay(visible=False)
+                self.settings = {"overlay_visible": True, "overlay_auto_hide_on_blur": True}
+                self.builds = []
+
+            def isVisible(self) -> bool:
+                return self._visible
+
+            def isMinimized(self) -> bool:
+                return False
+
+            def hide(self) -> None:
+                self._visible = False
+
+            def _flush_build_editor_to_memory(self) -> None:
+                pass
+
+            def _sync_header_toggle_buttons(self) -> None:
+                pass
+
+            def _apply_app_overlay_presentation(self, show_now: bool = False) -> None:
+                if show_now and self.overlay.isVisible():
+                    self.overlay.hide()
+                self._visible = True
+
+        # 1) Ventana normal (_overlay_app_mode=False) y 2) Ventana flotante (_overlay_app_mode=True)
+        for ov_mode, disp_mode in ((False, "floating"), (True, "floating")):
+            fake = _FakeMain(ov_mode, disp_mode)
+            with patch.object(ui_main, "save_settings"), patch.object(ui_main.QTimer, "singleShot"):
+                ui_main.MainWindow.toggle_overlay_visibility(fake)
+                self.assertFalse(fake.isVisible())
+                self.assertFalse(fake.overlay.isVisible())
+                self.assertTrue(fake._f7_restore_main_window)
+                self.assertEqual(fake._f7_last_tab_index, ui_main.TAB_TREE)
+
+                fake.overlay.show()
+                fake.tabs.setCurrentIndex(ui_main.TAB_SETTINGS)
+                ui_main.MainWindow.toggle_overlay_visibility(fake)
+                self.assertTrue(fake.isVisible())
+                self.assertFalse(fake.overlay.isVisible())
+                self.assertFalse(fake._f7_restore_main_window)
+                self.assertEqual(fake.tabs.currentIndex(), ui_main.TAB_TREE)
+
+            # 3) _apply_overlay_blur_auto_hide(True) con App Completa visible no muestra Mini-HUD
+            fake._overlay_hidden_by_blur = True
+            SettingsTabMixin._apply_overlay_blur_auto_hide(fake, True)
+            self.assertFalse(fake.overlay.isVisible())
+
+        # 4) Comprobación de código fuente en _apply_app_overlay_presentation
+        main_src = (ROOT / "poe2_companion" / "ui_main.py").read_text(encoding="utf-8")
+        start = main_src.index("def _apply_app_overlay_presentation(")
+        end = main_src.index("def show_initial_window(", start)
+        block = main_src[start:end]
+        self.assertIn("self.overlay.hide()", block)
+        self.assertNotIn("self.overlay.show()", block)
+
+
+class IdealAppFeaturesTests(unittest.TestCase):
+    def test_advanced_ctrl_alt_c_affix_tiers_and_simple_estimation(self) -> None:
+        from poe2_companion.item_evaluator import (
+            format_affix_summary_badge,
+            parse_detailed_clipboard_item,
+        )
+
+        adv_clip = (
+            "Item Class: Boots\n"
+            "Rarity: Rare\n"
+            "Storm Stride\n"
+            "Bound Sandals\n"
+            "--------\n"
+            "Item Level: 81\n"
+            "--------\n"
+            "{ Prefix Modifier \"Cheetah's\" (Tier: 1) — Speed }\n"
+            "30% increased Movement Speed\n"
+            "{ Prefix Modifier \"Vigorous\" (Tier: 2) — Life }\n"
+            "+95(90-99) to maximum Life\n"
+            "{ Suffix Modifier \"of the Magma\" (Tier: 1) — Elemental, Fire, Resistance }\n"
+            "+43(42-45)% to Fire Resistance\n"
+            "{ Suffix Modifier \"of the Walrus\" (Tier: 2) — Elemental, Cold, Resistance }\n"
+            "+38(36-41)% to Cold Resistance\n"
+            "{ Suffix Modifier \"of the Tempest\" (Tier: 3) — Elemental, Lightning, Resistance }\n"
+            "+33(30-35)% to Lightning Resistance\n"
+        )
+        it = parse_detailed_clipboard_item(adv_clip)
+        assert it is not None
+        self.assertTrue(it.has_advanced_mod_info)
+        self.assertEqual(it.prefix_count, 2)
+        self.assertEqual(it.open_prefixes, 1)
+        self.assertEqual(it.suffix_count, 3)
+        self.assertEqual(it.open_suffixes, 0)
+        badge = format_affix_summary_badge(it)
+        self.assertIn("2/3 Prefijos (1 libre)", badge)
+        self.assertIn("3/3 Sufijos (lleno)", badge)
+        self.assertIn("T1", badge)
+
+        simple_clip = (
+            "Item Class: Boots\n"
+            "Rarity: Rare\n"
+            "Dusk Pace\n"
+            "Bound Sandals\n"
+            "--------\n"
+            "Item Level: 75\n"
+            "--------\n"
+            "25% increased Movement Speed\n"
+            "+70 to maximum Life\n"
+            "+35% to Fire Resistance\n"
+        )
+        it_s = parse_detailed_clipboard_item(simple_clip)
+        assert it_s is not None
+        self.assertFalse(it_s.has_advanced_mod_info)
+        self.assertEqual(it_s.prefix_count, 2)
+        self.assertEqual(it_s.suffix_count, 1)
+        self.assertIn("~2/3 Prefijos", format_affix_summary_badge(it_s))
+
+    def test_global_character_stats_and_swap_alerts(self) -> None:
+        from poe2_companion.item_evaluator import (
+            compute_character_global_stats,
+            compute_swap_global_alerts,
+            parse_detailed_clipboard_item,
+            serialize_equipped_item,
+        )
+        from poe2_companion.models import CharacterState
+
+        old_boots = parse_detailed_clipboard_item(
+            "Item Class: Boots\nRarity: Rare\nOld Boots\nBound Sandals\n--------\n"
+            "+40% to Cold Resistance\n+30 to Dexterity\n+30 to Spirit\n"
+        )
+        chest = parse_detailed_clipboard_item(
+            "Item Class: Body Armours\nRarity: Rare\nSafe Chest\nUtzaal Cuirass\n--------\n"
+            "+45% to all Elemental Resistances\n+55% to Fire Resistance\n"
+            "+55% to Cold Resistance\n+55% to Lightning Resistance\n"
+        )
+        helmet = parse_detailed_clipboard_item(
+            "Item Class: Helmets\nRarity: Rare\nSafe Helm\nHunter Hood\n--------\n"
+            "+35% to all Elemental Resistances\n"
+        )
+        assert old_boots is not None and chest is not None and helmet is not None
+        ch = CharacterState(
+            name="Shomla",
+            level=75,
+            equipped_items={
+                "boots": serialize_equipped_item(old_boots, 50.0),
+                "chest": serialize_equipped_item(chest, 60.0),
+                "helmet": serialize_equipped_item(helmet, 55.0),
+            },
+        )
+        gs = compute_character_global_stats(ch)
+        # Penalización Nv.75 = -60, all_ele = 80, cold = 40+55 -> 75+40 = 115
+        self.assertEqual(gs["penalty"], -60.0)
+        self.assertGreaterEqual(gs["cold_res"], 75.0)
+
+        new_boots_bad = parse_detailed_clipboard_item(
+            "Item Class: Boots\nRarity: Rare\nNo Res Boots\nBound Sandals\n--------\n"
+            "30% increased Movement Speed\n+100 to maximum Life\n"
+        )
+        assert new_boots_bad is not None
+        # Bajar la res de frío en el pecho para provocar caída bajo 75%
+        ch.equipped_items["chest"]["stats"]["cold_res"] = 10.0
+        ch.equipped_items["helmet"]["stats"]["all_ele_res"] = 20.0
+        # cold_res before = -60 + (45+20) + 10 + 40 = 55; after = 15 (baja más)
+        alerts = compute_swap_global_alerts(ch, "boots", new_boots_bad)
+        self.assertTrue(any("Frío" in a for a in alerts))
+        self.assertTrue(any("Destreza" in a for a in alerts))
+        self.assertTrue(any("Spirit" in a for a in alerts))
+
+        # Al alcanzar el cap >=75% muestra alerta verde
+        ch.equipped_items["chest"]["stats"]["cold_res"] = 50.0
+        # before = -60 + 65 + 50 + 0 = 55; after with +25% cold = 80
+        ch.equipped_items["boots"]["stats"]["cold_res"] = 0.0
+        good_boots = parse_detailed_clipboard_item(
+            "Item Class: Boots\nRarity: Rare\nCap Boots\nBound Sandals\n--------\n"
+            "+25% to Cold Resistance\n"
+        )
+        assert good_boots is not None
+        alerts_ok = compute_swap_global_alerts(ch, "boots", good_boots)
+        self.assertTrue(any("¡Alcanzas cap de Res. Frío!" in a for a in alerts_ok))
+
+    def test_pobbin_url_fetch_and_recommended_gear_extraction(self) -> None:
+        import base64
+        import zlib
+        from unittest.mock import MagicMock, patch
+        from poe2_companion.mobalytics_importer import (
+            import_pob2_from_input,
+            looks_like_pobbin_url,
+            parse_pob2_code,
+        )
+
+        self.assertTrue(looks_like_pobbin_url("https://pobb.in/AbCd1234"))
+        self.assertTrue(looks_like_pobbin_url("pobb.in/XyZ987"))
+        self.assertTrue(looks_like_pobbin_url("https://poe.ninja/poe2/pob/abc123"))
+        self.assertTrue(looks_like_pobbin_url("https://pastebin.com/AbCd1234"))
+        self.assertFalse(looks_like_pobbin_url("https://mobalytics.gg/poe-2/builds/foo"))
+
+        xml = (
+            '<PathOfBuilding>'
+            '<Build className="Shadow" ascendClassName="Infiltrator" level="82"/>'
+            '<Notes>Combo: Viper Strike + Blade Vortex</Notes>'
+            '<Tree><Spec title="Endgame" nodes="101,102,103"/></Tree>'
+            '<Skills><SkillSet title="Main"><Skill mainActiveSkill="1" enabled="true">'
+            '<Gem nameSpec="Viper Strike" enabled="true"/>'
+            '<Gem nameSpec="Deadly Poison" support="true" enabled="true"/>'
+            '</Skill></SkillSet></Skills>'
+            '<Items activeItemSet="1">'
+            '<Item id="1">Rarity: UNIQUE\nShyaba\nTemple Maul\n--------\nAdds 9 to 15 Cold Damage</Item>'
+            '<Item id="2">Rarity: RARE\nStorm Stride\nBound Sandals\n30% increased Movement Speed\n+90 to maximum Life</Item>'
+            '<ItemSet id="1"><Slot name="Weapon 1" itemId="1"/><Slot name="Boots" itemId="2"/></ItemSet>'
+            '</Items>'
+            '</PathOfBuilding>'
+        )
+        pob_code = base64.urlsafe_b64encode(zlib.compress(xml.encode("utf-8"))).decode("ascii")
+        g = parse_pob2_code(pob_code)
+        self.assertEqual(g.class_name, "Shadow")
+        self.assertEqual(g.ascendancy, "Infiltrator")
+        self.assertIn("Shyaba", g.stages[0].unique_items)
+        self.assertEqual(g.stages[0].recommended_gear["weapon"]["name"], "Shyaba")
+        self.assertEqual(g.stages[0].recommended_gear["boots"]["base_type"], "Bound Sandals")
+
+        fake_resp = MagicMock()
+        fake_resp.read.return_value = pob_code.encode("utf-8")
+        fake_resp.__enter__.return_value = fake_resp
+        with patch("urllib.request.urlopen", return_value=fake_resp) as mock_open:
+            g2 = import_pob2_from_input("https://pobb.in/TestBuild99")
+            self.assertIn("https://pobb.in/TestBuild99/raw", mock_open.call_args[0][0].full_url)
+        self.assertEqual(g2.source_url, "https://pobb.in/TestBuild99")
+        self.assertEqual(g2.stages[0].recommended_gear["boots"]["name"], "Storm Stride")
+
+    def test_unique_economy_cache_atlas_presets_and_hideout_hotkey(self) -> None:
+        from poe2_companion.economy_cache import Poe2EconomyCache, parse_poe_ninja_unique_overview_payload
+        from poe2_companion.hotkeys import HIDEOUT_KEY_OPTIONS, HOTKEY_ID_HIDEOUT
+        from poe2_companion.ingame_tools import ATLAS_STRATEGY_PRESETS
+        from poe2_companion.trade_api import Poe2TradeClient
+
+        payload = {
+            "core": {"rates": {"exalted": 350.0, "chaos": 25.0}},
+            "lines": [
+                {"name": "Mageblood", "primaryValue": 2.0, "listingCount": 40, "corrupted": False, "sparkLine": {"totalChange": 5.5}},
+                {"name": "Mageblood", "primaryValue": 1.2, "listingCount": 80, "corrupted": True, "sparkLine": {"totalChange": -3.0}},
+            ],
+        }
+        rates, uqs = parse_poe_ninja_unique_overview_payload(payload, "UniqueAccessories")
+        self.assertEqual(rates["divine"], 350.0)
+        # Prefiere la entrada no-corrupta
+        self.assertEqual(uqs["mageblood"].divine_value, 2.0)
+        self.assertEqual(uqs["mageblood"].exalted_value, 700.0)
+        self.assertEqual(uqs["mageblood"].change_7d_pct, 5.5)
+
+        ec = Poe2EconomyCache(ttl_sec=600.0)
+        ec.store_quotes("TestLg", rates, {}, now_ts=1000.0, unique_quotes=uqs)
+        hit = ec.lookup_instant_unique_price("Mageblood", "TestLg", allow_fetch=False, now_ts=1200.0)
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit.price_label, "2.00 Divine")
+
+        client = Poe2TradeClient()
+        client.economy_cache = ec
+        res = client.search_unique_market("Mageblood", league="TestLg")
+        self.assertEqual(res.query_id, "poe-ninja-unique")
+        self.assertEqual(res.min_price_label, "2.00 Divine")
+        self.assertIn("poe.ninja", res.exchange_rate_note)
+
+        # Con corrupted_filter='true' NO debe devolver el cache genérico
+        with unittest.mock.patch.object(client, "_run_search_and_fetch") as mock_live:
+            mock_live.return_value = res
+            client.search_unique_market("Mageblood", league="TestLg", corrupted_filter="true")
+            mock_live.assert_called_once()
+
+        self.assertGreaterEqual(len(ATLAS_STRATEGY_PRESETS), 6)
+        self.assertIn("F5", HIDEOUT_KEY_OPTIONS)
+        self.assertIsNone(HIDEOUT_KEY_OPTIONS["Desactivado"])
+        self.assertEqual(HOTKEY_ID_HIDEOUT, 9106)
+
+    def test_perfect_item_craft_plan_generator(self) -> None:
+        from poe2_companion.crafting_engine import generate_perfect_item_craft_plan
+
+        plan = generate_perfect_item_craft_plan(
+            base_id="lizardscale_boots",
+            desired_mod_groups=["move_speed", "life_arm", "res_fire", "res_cold", "res_light", "res_chaos"],
+            target_tier=1,
+            include_sockets_quality=True,
+            include_vaal=True,
+        )
+        self.assertEqual(plan.base_id, "lizardscale_boots")
+        self.assertLessEqual(len(plan.selected_prefixes), 3)
+        self.assertLessEqual(len(plan.selected_suffixes), 3)
+        self.assertGreaterEqual(plan.ilvl_required, 65)
+        self.assertGreater(plan.total_est_cost_ex, 0.0)
+        self.assertTrue(len(plan.steps) >= 5)
+        self.assertTrue(len(plan.simulator_steps) >= 3)
+        self.assertTrue(any(st.material_id == "vaal" for st in plan.steps))
+        self.assertIn("move_speed", plan.market_query)
+
+
+class MarketParityFinalFeaturesTests(unittest.TestCase):
+    def test_sparkline_points_and_rare_ilvl_corrupted_filters(self) -> None:
+        from poe2_companion.economy_cache import (
+            Poe2EconomyCache,
+            parse_poe_ninja_exchange_payload,
+            parse_poe_ninja_unique_overview_payload,
+        )
+        from poe2_companion.item_evaluator import parse_detailed_clipboard_item
+        from poe2_companion.trade_api import Poe2TradeClient, TradeSearchResult
+
+        ex_payload = {
+            "core": {"rates": {"exalted": 100.0, "chaos": 10.0}},
+            "items": [{"id": "divine", "name": "Divine Orb"}],
+            "lines": [{"id": "divine", "primaryValue": 1.0, "volumePrimaryValue": 500, "sparkline": {"totalChange": 8.0, "data": [0, 2, 4, 8]}}],
+        }
+        rates, qs = parse_poe_ninja_exchange_payload(ex_payload, "Currency")
+        self.assertEqual(qs["divine orb"].sparkline_points, [0.0, 2.0, 4.0, 8.0])
+
+        uq_payload = {
+            "core": {"rates": {"exalted": 200.0}},
+            "lines": [{"name": "Headhunter", "primaryValue": 10.0, "listingCount": 12, "corrupted": False, "sparkLine": {"totalChange": -2.5, "data": [10, 9, 8, 7.5]}}],
+        }
+        _, uqs = parse_poe_ninja_unique_overview_payload(uq_payload, "UniqueAccessories")
+        self.assertEqual(uqs["headhunter"].sparkline_points, [10.0, 9.0, 8.0, 7.5])
+
+        ec = Poe2EconomyCache(ttl_sec=600.0)
+        ec.store_quotes("LgSp", rates, qs, now_ts=1000.0, unique_quotes=uqs)
+        hit = ec.lookup_instant_unique_price("Headhunter", "LgSp", allow_fetch=False, now_ts=1100.0)
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit.sparkline_points, [10.0, 9.0, 8.0, 7.5])
+
+        boots = parse_detailed_clipboard_item(
+            "Item Class: Boots\nRarity: Rare\nWind Runner\nBound Sandals\n--------\n"
+            "Item Level: 80\n--------\n30% increased Movement Speed\n+90 to maximum Life\n"
+        )
+        assert boots is not None
+        client = Poe2TradeClient()
+        client.stat_ids = {"move_speed": "s.ms", "total_life": "s.life"}
+        captured = {}
+
+        def _fake_fetch(**kwargs):
+            captured["payload"] = kwargs["payload"]
+            return TradeSearchResult(
+                item_query="x", league="L", query_id="q1", total_found=1,
+                trade_url="", min_price_label="1 Ex", median_price_label="1 Ex",
+            )
+
+        with unittest.mock.patch.object(client, "_run_search_and_fetch", side_effect=_fake_fetch):
+            client.search_rare_item_market(
+                boots, league="Standard", slot_family="boots",
+                selected_stat_keys=["move_speed"], min_roll_ratio=0.9,
+                min_ilvl=75, corrupted_filter="false",
+            )
+        flt = captured["payload"]["query"]["filters"]
+        self.assertEqual(flt["type_filters"]["filters"]["ilvl"]["min"], 75)
+        self.assertEqual(flt["misc_filters"]["filters"]["corrupted"]["option"], "false")
+
+    def test_stack_size_and_session_loot_calculation(self) -> None:
+        from poe2_companion.economy_cache import Poe2EconomyCache, InstantPriceQuote
+        from poe2_companion.session_tracker import SessionTracker
+        from poe2_companion.trade_api import Poe2TradeClient, parse_special_or_misc_clipboard_item
+
+        sp = parse_special_or_misc_clipboard_item(
+            "Item Class: Stackable Currency\nRarity: Currency\nExalted Orb\n--------\nStack Size: 12/20\n"
+        )
+        self.assertIsNotNone(sp)
+        assert sp is not None
+        self.assertEqual(sp.stack_size, 12)
+
+        ec = Poe2EconomyCache(ttl_sec=600.0)
+        ec.store_quotes(
+            "LgSt",
+            {"divine": 100.0, "exalted": 1.0},
+            {"chaos orb": InstantPriceQuote("Chaos Orb", "Currency", 5.0, 0.05, 1.0, 50.0, sparkline_points=[1.0, 1.5])},
+            now_ts=1000.0,
+        )
+        sp_c = parse_special_or_misc_clipboard_item(
+            "Item Class: Stackable Currency\nRarity: Currency\nChaos Orb\n--------\nStack Size: 7/20\n"
+        )
+        assert sp_c is not None
+        client = Poe2TradeClient()
+        client.economy_cache = ec
+        res = client.search_special_item_market(sp_c, league="LgSt")
+        self.assertEqual(res.stack_size, 7)
+        self.assertEqual(res.estimated_exalted, 5.0)
+        self.assertEqual(res.sparkline_points, [1.0, 1.5])
+
+        st = SessionTracker(start_ts=1000.0)
+        st.record_loot_drop("Chaos Orb (×7)", res.estimated_exalted * res.stack_size)
+        self.assertEqual(st.manual_loot_exalted, 35.0)
+
+    def test_spanish_to_english_translator_and_trade_integration(self) -> None:
+        from poe2_companion.es_en_translator import (
+            translate_spanish_item_name,
+            translate_spanish_mod_line_to_english,
+        )
+        from poe2_companion.trade_api import match_explicit_mod_line, parse_special_or_misc_clipboard_item
+
+        self.assertEqual(translate_spanish_item_name("Orbe Divino"), "Divine Orb")
+        self.assertEqual(translate_spanish_item_name("Barya de Djinn"), "Djinn Barya")
+        self.assertEqual(translate_spanish_item_name("Gema de habilidad sin cortar (Nivel 14)"), "Uncut Skill Gem (Level 14)")
+        self.assertEqual(translate_spanish_item_name("Piedra de camino (Nivel 15)"), "Waystone (Tier 15)")
+        self.assertEqual(translate_spanish_item_name("Esencia mayor de abrasión"), "Greater Essence of Abrasion")
+        self.assertEqual(translate_spanish_item_name("Presagio de tallado"), "Omen of Whittling")
+        self.assertEqual(translate_spanish_item_name("Shyaba"), "Shyaba")
+
+        self.assertEqual(
+            translate_spanish_mod_line_to_english("+35% a la resistencia al fuego"),
+            "+35% to Fire Resistance",
+        )
+        self.assertEqual(
+            translate_spanish_mod_line_to_english("+2 al nivel de todas las habilidades de hechizos"),
+            "+2 to Level of all Spell Skills",
+        )
+
+        sp_es = parse_special_or_misc_clipboard_item(
+            "Clase de objeto: Monedas de prueba\nRareza: Normal\nBarya de Djinn\n--------\nNivel de área: 75\n"
+        )
+        assert sp_es is not None
+        self.assertEqual(sp_es.kind, "area_level_key")
+        self.assertEqual(sp_es.base_type, "Djinn Barya")
+        self.assertEqual(sp_es.area_level, 75)
+
+        stat_map = {"+#% to fire resistance": "explicit.fire_res"}
+        hit = match_explicit_mod_line("+35% a la resistencia al fuego", stat_map)
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit[0], "explicit.fire_res")
+        self.assertEqual(hit[1], 35.0)
+
+    def test_update_checker_semver_and_github_and_json_feeds(self) -> None:
+        import json
+        from unittest.mock import MagicMock, patch
+        from poe2_companion.update_checker import (
+            check_for_updates,
+            is_newer_version,
+            normalize_update_feed_url,
+            parse_semver,
+        )
+
+        self.assertEqual(parse_semver("v2.1.3"), (2, 1, 3))
+        self.assertTrue(is_newer_version("v2.0.1", "2.0.0"))
+        self.assertFalse(is_newer_version("v2.0.0", "2.0.0"))
+        self.assertEqual(
+            normalize_update_feed_url("owner/poe2-companion"),
+            "https://api.github.com/repos/owner/poe2-companion/releases/latest",
+        )
+        self.assertEqual(
+            normalize_update_feed_url("https://github.com/owner/repo"),
+            "https://api.github.com/repos/owner/repo/releases/latest",
+        )
+
+        gh_body = json.dumps({
+            "tag_name": "v2.2.0",
+            "html_url": "https://github.com/owner/repo/releases/tag/v2.2.0",
+            "body": "Notas de la versión",
+            "assets": [{"name": "PoE2Companion-Windows.zip", "browser_download_url": "https://example.com/PoE2Companion-Windows.zip"}],
+        }).encode("utf-8")
+        fake_resp = MagicMock()
+        fake_resp.read.return_value = gh_body
+        fake_resp.__enter__.return_value = fake_resp
+        with patch("urllib.request.urlopen", return_value=fake_resp):
+            r = check_for_updates("owner/repo", current_version="2.0.0")
+        self.assertTrue(r.ok)
+        self.assertTrue(r.has_update)
+        self.assertEqual(r.latest_version, "2.2.0")
+        self.assertTrue(r.download_url.endswith(".zip"))
+
+        empty_r = check_for_updates("", current_version="2.0.0")
+        self.assertFalse(empty_r.ok)
+
+
+class AutoUpdaterAndGitHubSyncTests(unittest.TestCase):
+    def test_default_repo_and_sha256_and_safe_update_preparation(self) -> None:
+        import hashlib
+        import io
+        import tempfile
+        import zipfile
+        from unittest.mock import patch
+        from poe2_companion.storage import DEFAULT_SETTINGS
+        from poe2_companion.update_checker import (
+            DEFAULT_UPDATE_REPO,
+            UpdateCheckResult,
+            download_and_prepare_update,
+            parse_sha256sums,
+        )
+
+        self.assertEqual(DEFAULT_SETTINGS["update_feed_url"], DEFAULT_UPDATE_REPO)
+        self.assertEqual(DEFAULT_UPDATE_REPO, "Llomla/poe2-companion")
+        self.assertTrue(DEFAULT_SETTINGS["auto_check_updates"])
+
+        # Construir ZIP de prueba en memoria con PoE2Companion/PoE2Companion.exe
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("PoE2Companion/PoE2Companion.exe", b"MZ-FAKE-EXE")
+        zip_bytes = buf.getvalue()
+        good_hash = hashlib.sha256(zip_bytes).hexdigest()
+        sums_txt = f"{good_hash}  PoE2Companion-Windows.zip\n"
+        self.assertEqual(parse_sha256sums(sums_txt, "PoE2Companion-Windows.zip"), good_hash)
+
+        class _FakeResp:
+            def __init__(self, data: bytes) -> None:
+                self._bio = io.BytesIO(data)
+                self.headers = {"Content-Length": str(len(data))}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._bio.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        res = UpdateCheckResult(
+            ok=True,
+            current_version="2.0.0",
+            latest_version="2.0.1",
+            has_update=True,
+            download_url="https://example.com/PoE2Companion-Windows.zip",
+            checksum_url="https://example.com/SHA256SUMS.txt",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            def _fake_open(req, timeout=30.0):
+                url = getattr(req, "full_url", str(req))
+                if "SHA256SUMS.txt" in url:
+                    return _FakeResp(sums_txt.encode("utf-8"))
+                return _FakeResp(zip_bytes)
+
+            with patch("urllib.request.urlopen", side_effect=_fake_open):
+                script_path, src_dir = download_and_prepare_update(
+                    res, install_dir=Path(td) / "inst", temp_root=Path(td) / "stage"
+                )
+            self.assertTrue(script_path.is_file())
+            self.assertTrue((src_dir / "PoE2Companion.exe").is_file())
+            ps_txt = script_path.read_text(encoding="utf-8")
+            self.assertIn("/XD data", ps_txt)
+
+            # Verificar rechazo por SHA-256 inválido
+            def _bad_open(req, timeout=30.0):
+                url = getattr(req, "full_url", str(req))
+                if "SHA256SUMS.txt" in url:
+                    return _FakeResp((("0" * 64) + "  PoE2Companion-Windows.zip\n").encode("utf-8"))
+                return _FakeResp(zip_bytes)
+
+            with patch("urllib.request.urlopen", side_effect=_bad_open):
+                with self.assertRaises(RuntimeError):
+                    download_and_prepare_update(
+                        res, install_dir=Path(td) / "inst2", temp_root=Path(td) / "stage2"
+                    )
+
+            # Verificar rechazo contra ZipSlip
+            evil_buf = io.BytesIO()
+            with zipfile.ZipFile(evil_buf, "w") as zf:
+                zf.writestr("../evil.txt", b"boom")
+            evil_bytes = evil_buf.getvalue()
+            res_no_chk = UpdateCheckResult(
+                ok=True, current_version="2.0.0", latest_version="2.0.1", has_update=True,
+                download_url="https://example.com/PoE2Companion-Windows.zip",
+            )
+            with patch("urllib.request.urlopen", return_value=_FakeResp(evil_bytes)):
+                with self.assertRaises(RuntimeError):
+                    download_and_prepare_update(
+                        res_no_chk, install_dir=Path(td) / "inst3", temp_root=Path(td) / "stage3"
+                    )
+
+    def test_open_source_github_sync_excludes_private_and_build_dirs(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "sync_github_source", ROOT / "scripts" / "sync_github_source.py"
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        collected = mod.collect_open_source_files(ROOT)
+        rels = {rel for rel, _ in collected}
+        self.assertIn("poe2_companion/ui_main.py", rels)
+        self.assertIn("LICENSE", rels)
+        self.assertIn(".gitignore", rels)
+        self.assertIn(".github/workflows/ci.yml", rels)
+        for rel in rels:
+            for bad_prefix in ("data/", "dist/", "build/", "build_seed_data/"):
+                self.assertFalse(rel.startswith(bad_prefix), f"No debe subir {rel}")
+            self.assertFalse(rel.endswith(".zip"))
+            self.assertFalse(rel.endswith(".exe"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,1890 @@
+"""
+Pestaña '👤 Personaje & Sesión' que reúne:
+1. 🛡️ Mi Equipo (Paperdoll visual de las 10 ranuras fijadas con F10 + resistencias + botones a Forja/Mercado).
+2. 📊 Sesión & Mapas (Client.txt: mapas/h, tiempo promedio, muertes y ventas susurradas).
+3. 🎯 Filtro de Loot (.filter oficial de PoE 2 generado para tu build).
+"""
+from __future__ import annotations
+
+import os
+from html import escape as _esc
+from pathlib import Path
+from typing import Callable, Optional
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor, QFont
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QColorDialog,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .gear_advisor import compute_priority_upgrades
+from .icon_manager import IconManager
+from .item_evaluator import EQUIPMENT_SLOT_LABELS
+from .ui_ingame_widgets import Poe2CheatsheetWidget, RegexBuilderWidget, TradeQueueWidget
+from .loot_filter_gen import (
+    FILTER_BEAM_COLORS,
+    FILTER_CATEGORY_LABELS,
+    FILTER_ICON_COLORS,
+    FILTER_ICON_SHAPES,
+    FILTER_ITEM_CLASSES,
+    FILTER_QUICK_BASE_PACKS,
+    FILTER_THEMES,
+    CustomFilterRule,
+    FilterConfig,
+    _rgba_to_hex,
+    detect_poe2_filter_dir,
+    generate_poe2_loot_filter,
+    get_filter_preview_samples,
+    sanitize_legacy_poe2_filter_text,
+    simulate_drop_in_filter,
+    validate_poe2_filter_text,
+)
+from .models import BuildGuide, CharacterState
+from .phase_progress import PhaseProgressReport
+from .session_tracker import SessionTracker
+from .sound_fx import play_sample_sound
+from .storage import load_filter_config, save_filter_config
+from .ui_common_widgets import make_metric_card
+from .ui_text_utils import _clear_layout
+
+
+def _fmt_duration(sec: float) -> str:
+    s = int(max(0, round(sec)))
+    if s >= 3600:
+        return f"{s // 3600}h {(s % 3600) // 60:02d}m"
+    if s >= 60:
+        return f"{s // 60}m {s % 60:02d}s"
+    return f"{s}s"
+
+
+class CharacterHubWidget(QWidget):
+    def __init__(
+        self,
+        session_tracker: SessionTracker,
+        icon_mgr: Optional[IconManager] = None,
+        on_send_slot_to_forge: Optional[Callable[[str, Optional[dict]], None]] = None,
+        on_search_slot_upgrade: Optional[Callable[[str, Optional[dict]], None]] = None,
+        on_toggle_equip_scan: Optional[Callable[[bool], None]] = None,
+        on_paste_equipped_item: Optional[Callable[[str], None]] = None,
+        on_remove_equipped_slot: Optional[Callable[[str], None]] = None,
+        on_clear_all_equipped: Optional[Callable[[], None]] = None,
+        on_reevaluate_equipped: Optional[Callable[[], None]] = None,
+        on_search_priority_upgrade: Optional[Callable[[str, str, Optional[float], str], None]] = None,
+        on_search_unique: Optional[Callable[[str], None]] = None,
+        on_toggle_unique_owned: Optional[Callable[[str, bool], None]] = None,
+        tree_graph: Optional[object] = None,
+        on_focus_tree_node: Optional[Callable[[str], None]] = None,
+        on_copy_feedback: Optional[Callable[[str], None]] = None,
+        on_toggle_auto_f9_loot: Optional[Callable[[bool], None]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.session_tracker = session_tracker
+        self.icon_mgr = icon_mgr
+        self.on_send_slot_to_forge = on_send_slot_to_forge
+        self.on_search_slot_upgrade = on_search_slot_upgrade
+        self.on_toggle_equip_scan = on_toggle_equip_scan
+        self.on_paste_equipped_item = on_paste_equipped_item
+        self.on_remove_equipped_slot = on_remove_equipped_slot
+        self.on_clear_all_equipped = on_clear_all_equipped
+        self.on_reevaluate_equipped = on_reevaluate_equipped
+        self.on_search_priority_upgrade = on_search_priority_upgrade
+        self.on_search_unique = on_search_unique
+        self.on_toggle_unique_owned = on_toggle_unique_owned
+        self.tree_graph = tree_graph
+        self.on_focus_tree_node = on_focus_tree_node
+        self.on_copy_feedback = on_copy_feedback
+        self.on_toggle_auto_f9_loot = on_toggle_auto_f9_loot
+
+        self._equip_scan_active: bool = False
+        self._last_char: Optional[CharacterState] = None
+        self._last_build: Optional[BuildGuide] = None
+        self._last_progress: Optional[PhaseProgressReport] = None
+        self._filter_cfg: FilterConfig = FilterConfig.from_dict(load_filter_config())
+        self._loading_filter_ui: bool = False
+        self._filter_checks: dict[str, QCheckBox] = {}
+        self._selected_custom_rule_idx: int = -1
+        self._pending_filter_sound_id: int = 1
+        self._filter_sound_preview_timer = QTimer(self)
+        self._filter_sound_preview_timer.setSingleShot(True)
+        self._filter_sound_preview_timer.setInterval(140)
+        self._filter_sound_preview_timer.timeout.connect(self._play_pending_filter_sound)
+        self._active_filter_char: str = ""
+        self._filter_save_timer = QTimer(self)
+        self._filter_save_timer.setSingleShot(True)
+        self._filter_save_timer.setInterval(200)
+        self._filter_save_timer.timeout.connect(self._flush_filter_preview_and_save)
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
+
+        self.sub_tabs = QTabWidget()
+        self.sub_tabs.setObjectName("GuideTabs")
+        self.sub_tabs.addTab(self._build_paperdoll_tab(), "🛡️ Mi Equipo")
+        self.sub_tabs.addTab(self._build_session_tab(), "📊 Sesión")
+        self.sub_tabs.addTab(self._build_filter_tab(), "🎯 Filtro")
+        self.trade_queue_widget = TradeQueueWidget(
+            on_copy_feedback=self.on_copy_feedback,
+            on_count_changed=self._on_trade_queue_count_changed,
+        )
+        self.sub_tabs.addTab(self.trade_queue_widget, "💬 Trade (0)")
+        self.regex_builder = RegexBuilderWidget(on_copy_feedback=self.on_copy_feedback)
+        self.sub_tabs.addTab(self.regex_builder, "🔎 Regex")
+        self.cheatsheet = Poe2CheatsheetWidget(
+            tree_graph=self.tree_graph,
+            on_focus_tree_node=self.on_focus_tree_node,
+            on_search_unique=self.on_search_unique,
+        )
+        self.sub_tabs.addTab(self.cheatsheet, "📖 Chuleta")
+        root.addWidget(self.sub_tabs, 1)
+
+    def _on_trade_queue_count_changed(self, count: int) -> None:
+        if hasattr(self, "sub_tabs") and self.sub_tabs.count() >= 4:
+            self.sub_tabs.setTabText(3, f"💬 Trade ({int(count)})")
+
+    def add_trade_whisper(self, data: dict, timestamp: str = "", equiv_exalted: float = 0.0) -> None:
+        if hasattr(self, "trade_queue_widget"):
+            self.trade_queue_widget.add_whisper(data, timestamp=timestamp, equiv_exalted=equiv_exalted)
+
+    def pending_trades_count(self) -> int:
+        return self.trade_queue_widget.pending_count() if hasattr(self, "trade_queue_widget") else 0
+
+    def open_sub_tab(self, index: int) -> None:
+        if hasattr(self, "sub_tabs") and 0 <= index < self.sub_tabs.count():
+            self.sub_tabs.setCurrentIndex(index)
+
+    # ------------------------------------------------------------------
+    # SUB-PESTAÑA 1: PAPERDOLL (10 RANURAS EQUIPADAS CON F10)
+    # ------------------------------------------------------------------
+    def _build_paperdoll_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(10)
+
+        # Resumen de resistencias y pieza más débil
+        summary_card = QFrame()
+        summary_card.setObjectName("MarketHeroCard")
+        sc_lay = QVBoxLayout(summary_card)
+        sc_lay.setContentsMargins(14, 10, 14, 10)
+        sc_lay.setSpacing(6)
+
+        self.lbl_gear_headline = QLabel(
+            "🛡️ <b>Resumen del equipo fijado:</b> activa <b>Escaneo Ctrl+C</b> o pega tus piezas copiadas."
+        )
+        self.lbl_gear_headline.setWordWrap(True)
+        self.lbl_gear_headline.setTextFormat(Qt.TextFormat.RichText)
+        sc_lay.addWidget(self.lbl_gear_headline)
+
+        actions_row = QHBoxLayout()
+        actions_row.setSpacing(8)
+        self.btn_equip_scan = QPushButton("🎯 Escanear Mi Equipo (Ctrl+C)")
+        self.btn_equip_scan.setObjectName("PrimaryBtn")
+        self.btn_equip_scan.setCheckable(True)
+        self.btn_equip_scan.setToolTip(
+            "Modo sin conflictos: en PoE 2 abre tu inventario (I), pon el ratón sobre cada pieza equipada "
+            "y pulsa Ctrl+C. Se fijará automáticamente en su ranura sin abrir el Mercado."
+        )
+        self.btn_equip_scan.clicked.connect(self._on_equip_scan_clicked)
+        actions_row.addWidget(self.btn_equip_scan)
+
+        btn_paste_any = QPushButton("📋 Pegar pieza copiada")
+        btn_paste_any.setToolTip("Fija al instante el objeto de PoE 2 que tengas copiado en el portapapeles (detecta la ranura).")
+        btn_paste_any.clicked.connect(
+            lambda: self.on_paste_equipped_item("") if self.on_paste_equipped_item else None
+        )
+        actions_row.addWidget(btn_paste_any)
+
+        self.btn_reevaluate_gear = QPushButton("🔄 Re-evaluar")
+        self.btn_reevaluate_gear.setToolTip(
+            "Recalcula los puntajes de tu equipo con la build activa y limpia copias duplicadas "
+            "(ej. la misma daga en ambas manos)."
+        )
+        self.btn_reevaluate_gear.clicked.connect(
+            lambda: self.on_reevaluate_equipped() if self.on_reevaluate_equipped else None
+        )
+        actions_row.addWidget(self.btn_reevaluate_gear)
+
+        actions_row.addStretch(1)
+        btn_clear_all = QPushButton("🗑️ Limpiar todo")
+        btn_clear_all.setToolTip("Quita todas las piezas fijadas de este personaje.")
+        btn_clear_all.clicked.connect(
+            lambda: self.on_clear_all_equipped() if self.on_clear_all_equipped else None
+        )
+        actions_row.addWidget(btn_clear_all)
+        sc_lay.addLayout(actions_row)
+
+        self.lbl_equip_scan_banner = QLabel(
+            "🟢 <b>ESCANEO ACTIVO</b> — En PoE 2 abre tu inventario (I), pon el cursor sobre cada pieza equipada "
+            "y pulsa <b>Ctrl+C</b>. Se fija sola aquí sin tocar el Mercado."
+        )
+        self.lbl_equip_scan_banner.setWordWrap(True)
+        self.lbl_equip_scan_banner.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_equip_scan_banner.setStyleSheet(
+            "color:#a7f3d0; background:#0f261b; border:1px solid #34d399; "
+            "border-radius:6px; padding:6px 10px; font-size:11.5px;"
+        )
+        self.lbl_equip_scan_banner.hide()
+        sc_lay.addWidget(self.lbl_equip_scan_banner)
+
+        bars_row = QHBoxLayout()
+        bars_row.setSpacing(10)
+        self._res_bars: dict[str, QProgressBar] = {}
+        for key, label, chunk_col in (
+            ("fire_res", "Fuego", "#ef4444"),
+            ("cold_res", "Frío", "#38bdf8"),
+            ("lightning_res", "Rayo", "#facc15"),
+            ("chaos_res", "Caos", "#a855f7"),
+        ):
+            col_w = QWidget()
+            cl = QVBoxLayout(col_w)
+            cl.setContentsMargins(0, 0, 0, 0)
+            cl.setSpacing(2)
+            lbl = QLabel(f"<span style='color:#cfc6b6;font-size:10.5px;font-weight:700;'>{label} (equipo)</span>")
+            cl.addWidget(lbl)
+            bar = QProgressBar()
+            bar.setRange(0, 75)
+            bar.setValue(0)
+            bar.setFormat("%v% / 75%")
+            bar.setFixedHeight(16)
+            bar.setStyleSheet(
+                f"QProgressBar {{ font-size:10px; }} QProgressBar::chunk {{ background: {chunk_col}; border-radius:4px; }}"
+            )
+            cl.addWidget(bar)
+            self._res_bars[key] = bar
+            bars_row.addWidget(col_w, 1)
+        sc_lay.addLayout(bars_row)
+
+        self.lbl_global_caps_bar = QLabel(
+            "<span style='color:#a9a192;font-size:11px;'>🌐 Totales estimados con penalización de campaña: fija tus piezas para ver tus caps reales.</span>"
+        )
+        self.lbl_global_caps_bar.setWordWrap(True)
+        self.lbl_global_caps_bar.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_global_caps_bar.setStyleSheet(
+            "background:#141724; border:1px solid #2e354a; border-radius:6px; padding:5px 9px; font-size:11px;"
+        )
+        sc_lay.addWidget(self.lbl_global_caps_bar)
+
+        self.phase_uniques_row = QHBoxLayout()
+        self.phase_uniques_row.setSpacing(6)
+        sc_lay.addLayout(self.phase_uniques_row)
+
+        # Franja "Próxima Mejora Prioritaria" con presupuesto en 1 clic
+        prio_hdr = QHBoxLayout()
+        prio_hdr.setSpacing(6)
+        prio_lbl = QLabel("<b style='color:#ffd98a;font-size:11px;'>🎯 Próxima Mejora Prioritaria:</b>")
+        prio_lbl.setTextFormat(Qt.TextFormat.RichText)
+        prio_hdr.addWidget(prio_lbl)
+        prio_hdr.addStretch(1)
+        prio_hdr.addWidget(QLabel("<span style='color:#a9a192;font-size:10.5px;'>Presupuesto:</span>"))
+        self.cmb_prio_budget = QComboBox()
+        self.cmb_prio_budget.addItem("≤ 10 Ex", (10.0, "exalted"))
+        self.cmb_prio_budget.addItem("≤ 25 Ex", (25.0, "exalted"))
+        self.cmb_prio_budget.addItem("≤ 1 Div", (1.0, "divine"))
+        self.cmb_prio_budget.addItem("Sin límite", (None, "exalted"))
+        self.cmb_prio_budget.setFixedWidth(100)
+        self.cmb_prio_budget.currentIndexChanged.connect(
+            lambda _=0: self._refresh_priority_upgrades(self._last_char, self._last_build)
+        )
+        prio_hdr.addWidget(self.cmb_prio_budget)
+        sc_lay.addLayout(prio_hdr)
+
+        self.prio_upgrades_lay = QVBoxLayout()
+        self.prio_upgrades_lay.setContentsMargins(0, 0, 0, 0)
+        self.prio_upgrades_lay.setSpacing(4)
+        sc_lay.addLayout(self.prio_upgrades_lay)
+
+        lay.addWidget(summary_card)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("background: transparent;")
+        self.paperdoll_container = QWidget()
+        self.paperdoll_grid = QGridLayout(self.paperdoll_container)
+        self.paperdoll_grid.setContentsMargins(2, 2, 6, 2)
+        self.paperdoll_grid.setSpacing(9)
+        scroll.setWidget(self.paperdoll_container)
+        lay.addWidget(scroll, 1)
+        return page
+
+    # ------------------------------------------------------------------
+    # SUB-PESTAÑA 2: SESIÓN Y MAPAS (Client.txt)
+    # ------------------------------------------------------------------
+    def _build_session_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(10)
+
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(8)
+        self.lbl_sess_maps = make_metric_card(kpi_row, "Mapas / Zonas", "0", "MetricCard", "#ffd57a")
+        self.lbl_sess_avg = make_metric_card(kpi_row, "Prom. / Mapa", "-", "MetricCardBlue", "#93c5fd")
+        self.lbl_sess_rate = make_metric_card(kpi_row, "Mapas / h", "0.0", "MetricCardGreen", "#6ee7b7")
+        self.lbl_sess_ex_hr = make_metric_card(kpi_row, "💰 Ex / hora", "0.0", "MetricCardGreen", "#4ade80")
+        self.lbl_sess_div_hr = make_metric_card(kpi_row, "✨ Div / hora", "0.00", "MetricCardBlue", "#60a5fa")
+        self.lbl_sess_deaths = make_metric_card(kpi_row, "Muertes", "0", "MetricCard", "#fca5a5")
+        self.lbl_sess_sales = make_metric_card(kpi_row, "Ventas / Drops", "0 (~0 Ex)", "MetricCardGreen", "#86efac")
+        lay.addLayout(kpi_row)
+
+        ctl_row = QHBoxLayout()
+        self.lbl_sess_zone = QLabel("📍 Zona actual: —")
+        self.lbl_sess_zone.setStyleSheet("color:#d6cfc2; font-size:12px;")
+        ctl_row.addWidget(self.lbl_sess_zone, 1)
+        for lbl_d, ex_v, drop_nm in (
+            ("+1 Divine", 100.0, "Drop: 1 Divine Orb"),
+            ("+10 Ex", 10.0, "Drop: 10 Exalted"),
+            ("+1 Ex", 1.0, "Drop: 1 Exalted"),
+        ):
+            bd = QPushButton(lbl_d)
+            bd.setToolTip(f"Registra un drop rápido ({lbl_d}) en la ganancia por hora de esta sesión.")
+            bd.clicked.connect(lambda _=False, nm=drop_nm, val=ex_v: self._record_quick_drop(nm, val))
+            ctl_row.addWidget(bd)
+        btn_reset = QPushButton("🔄 Reiniciar Sesión")
+        btn_reset.clicked.connect(self._reset_session)
+        ctl_row.addWidget(btn_reset)
+        lay.addLayout(ctl_row)
+
+        self.chk_auto_log_f9_loot = QCheckBox(
+            "💰 Auto-sumar drops a Sesión al tasar con F9 (modo WealthyExile — dedupe 5s)"
+        )
+        self.chk_auto_log_f9_loot.toggled.connect(
+            lambda chk: self.on_toggle_auto_f9_loot(bool(chk)) if self.on_toggle_auto_f9_loot else None
+        )
+        lay.addWidget(self.chk_auto_log_f9_loot)
+
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+
+        left_grp = QGroupBox("🗺️ Zonas / Mapas recientes")
+        lg_lay = QVBoxLayout(left_grp)
+        self.tbl_runs = QTableWidget(0, 4)
+        self.tbl_runs.setObjectName("MarketTable")
+        self.tbl_runs.verticalHeader().setVisible(False)
+        self.tbl_runs.setAlternatingRowColors(True)
+        self.tbl_runs.setShowGrid(False)
+        self.tbl_runs.setHorizontalHeaderLabels(["Hora", "Zona / Mapa", "Nv.Área", "Duración"])
+        self.tbl_runs.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.tbl_runs.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        lg_lay.addWidget(self.tbl_runs)
+        split.addWidget(left_grp)
+
+        right_grp = QGroupBox("💰 Ventas susurradas (Trade Whispers)")
+        rg_lay = QVBoxLayout(right_grp)
+        self.tbl_sales = QTableWidget(0, 4)
+        self.tbl_sales.setObjectName("MarketTable")
+        self.tbl_sales.verticalHeader().setVisible(False)
+        self.tbl_sales.setAlternatingRowColors(True)
+        self.tbl_sales.setShowGrid(False)
+        self.tbl_sales.setHorizontalHeaderLabels(["Hora", "Comprador", "Objeto", "Precio"])
+        self.tbl_sales.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.tbl_sales.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        rg_lay.addWidget(self.tbl_sales)
+        split.addWidget(right_grp)
+
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 1)
+        lay.addWidget(split, 1)
+        return page
+
+    # ------------------------------------------------------------------
+    # SUB-PESTAÑA 3: CREADOR INTERACTIVO DE FILTROS DE LOOT (.filter)
+    # ------------------------------------------------------------------
+    def _build_filter_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(8)
+
+        # Barra superior: perfil, tema y acciones en 1 clic
+        bar = QFrame()
+        bar.setObjectName("Card")
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(10, 7, 10, 7)
+        bl.setSpacing(7)
+
+        bl.addWidget(QLabel("<b>Perfil:</b>"))
+        self.cmb_filter_strict = QComboBox()
+        self.cmb_filter_strict.addItem("Campaña (Nv.1-45)", "campaign")
+        self.cmb_filter_strict.addItem("Mapas (T1-T10)", "balanced")
+        self.cmb_filter_strict.addItem("Endgame (T11-T15)", "endgame")
+        self.cmb_filter_strict.addItem("Uber Estricto", "uber")
+        self.cmb_filter_strict.currentIndexChanged.connect(self._on_filter_preset_changed)
+        bl.addWidget(self.cmb_filter_strict)
+
+        bl.addWidget(QLabel("<b>Tema:</b>"))
+        self.cmb_filter_theme = QComboBox()
+        for tid, tdata in FILTER_THEMES.items():
+            self.cmb_filter_theme.addItem(tdata["label"], tid)
+        self.cmb_filter_theme.currentIndexChanged.connect(self._on_filter_control_changed)
+        bl.addWidget(self.cmb_filter_theme)
+
+        bl.addStretch(1)
+        btn_install = QPushButton("⚡ Instalar en PoE 2 (1 Clic)")
+        btn_install.setObjectName("PrimaryBtn")
+        btn_install.setToolTip("Guarda directamente en Documents\\My Games\\Path of Exile 2\\ sin diálogo.")
+        btn_install.clicked.connect(self._install_filter_one_click)
+        bl.addWidget(btn_install)
+
+        btn_save = QPushButton("💾 Guardar como…")
+        btn_save.clicked.connect(self._save_filter_file)
+        bl.addWidget(btn_save)
+
+        btn_copy = QPushButton("📋 Copiar")
+        btn_copy.clicked.connect(self._copy_filter_text)
+        bl.addWidget(btn_copy)
+
+        btn_open_dir = QPushButton("📂 Carpeta")
+        btn_open_dir.setToolTip("Abre la carpeta de filtros de Path of Exile 2")
+        btn_open_dir.clicked.connect(self._open_poe2_filter_dir)
+        bl.addWidget(btn_open_dir)
+        lay.addWidget(bar)
+
+        # Cuerpo principal: izquierda = Checklist y ajustes | derecha = Vista previa visual / código
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_scroll.setStyleSheet("background: transparent;")
+        left_inner = QWidget()
+        ll = QVBoxLayout(left_inner)
+        ll.setContentsMargins(2, 2, 6, 2)
+        ll.setSpacing(8)
+
+        # Umbrales y sonido
+        grp_thr = QGroupBox("⚙️ Umbrales y Sonido")
+        tg = QGridLayout(grp_thr)
+        tg.setHorizontalSpacing(8)
+        tg.setVerticalSpacing(5)
+        tg.addWidget(QLabel("iLvl crafteo ≥"), 0, 0)
+        self.spn_filter_ilvl = QSpinBox()
+        self.spn_filter_ilvl.setRange(1, 84)
+        self.spn_filter_ilvl.valueChanged.connect(self._on_filter_control_changed)
+        tg.addWidget(self.spn_filter_ilvl, 0, 1)
+
+        tg.addWidget(QLabel("Waystone T ≥"), 0, 2)
+        self.spn_filter_ws = QSpinBox()
+        self.spn_filter_ws.setRange(1, 16)
+        self.spn_filter_ws.valueChanged.connect(self._on_filter_control_changed)
+        tg.addWidget(self.spn_filter_ws, 0, 3)
+
+        tg.addWidget(QLabel("Oro mín."), 1, 0)
+        self.spn_filter_gold = QSpinBox()
+        self.spn_filter_gold.setRange(0, 5000)
+        self.spn_filter_gold.setSingleStep(50)
+        self.spn_filter_gold.valueChanged.connect(self._on_filter_control_changed)
+        tg.addWidget(self.spn_filter_gold, 1, 1)
+
+        tg.addWidget(QLabel("Tier Unid ≥"), 1, 2)
+        self.spn_filter_unid = QSpinBox()
+        self.spn_filter_unid.setRange(1, 5)
+        self.spn_filter_unid.valueChanged.connect(self._on_filter_control_changed)
+        tg.addWidget(self.spn_filter_unid, 1, 3)
+
+        self.chk_filter_sounds = QCheckBox("🔊 Sonidos")
+        self.chk_filter_sounds.toggled.connect(self._on_filter_sounds_toggled)
+        tg.addWidget(self.chk_filter_sounds, 2, 0, 1, 1)
+
+        vol_row = QHBoxLayout()
+        vol_row.setSpacing(6)
+        self.sld_filter_vol = QSlider(Qt.Orientation.Horizontal)
+        self.sld_filter_vol.setRange(0, 300)
+        self.sld_filter_vol.valueChanged.connect(self._on_filter_vol_changed)
+        vol_row.addWidget(self.sld_filter_vol, 1)
+        self.lbl_filter_vol = QLabel("250/300")
+        self.lbl_filter_vol.setMinimumWidth(52)
+        self.lbl_filter_vol.setStyleSheet("color:#d4c9b4; font-size:10.5px; font-weight:700;")
+        vol_row.addWidget(self.lbl_filter_vol)
+        self.btn_test_filter_sound = QPushButton("▶")
+        self.btn_test_filter_sound.setFixedWidth(28)
+        self.btn_test_filter_sound.setToolTip("Reproducir sonido de ejemplo al volumen actual")
+        self.btn_test_filter_sound.clicked.connect(self._play_test_filter_sound)
+        vol_row.addWidget(self.btn_test_filter_sound)
+        tg.addLayout(vol_row, 2, 1, 1, 3)
+        ll.addWidget(grp_thr)
+
+        # Checklist de categorías (19 opciones)
+        def _add_checklist_group(title: str, items: list[tuple[str, str]]) -> None:
+            grp = QGroupBox(title)
+            gl = QGridLayout(grp)
+            gl.setHorizontalSpacing(10)
+            gl.setVerticalSpacing(4)
+            for i, (field_name, label) in enumerate(items):
+                cb = QCheckBox(label)
+                cb.toggled.connect(self._on_filter_control_changed)
+                self._filter_checks[field_name] = cb
+                gl.addWidget(cb, i // 2, i % 2)
+            ll.addWidget(grp)
+
+        _add_checklist_group(
+            "🪙 Currency && Crafteo",
+            [
+                ("show_tier_s_currency", "Tier S (Divine, Mirror, Perfect)"),
+                ("show_tier_a_currency", "Tier A (Exalted, Chaos, Esencias)"),
+                ("show_low_currency", "Currency básica (Transm., Aug.)"),
+                ("show_omens", "Presagios (Omens)"),
+                ("show_augments", "Runas && Soul Cores (Augment)"),
+                ("show_gold", "Oro (por pila mínima)"),
+            ],
+        )
+        _add_checklist_group(
+            "🗺️ Endgame, Mapas && Gemas",
+            [
+                ("show_waystones", "Waystones (por Tier)"),
+                ("show_endgame_keys", "Pinnacle Keys, Breach, Logbooks"),
+                ("show_tablets_trials", "Tablets, Trial Coins, Relics"),
+                ("show_uncut_gems", "Gemas Uncut (19–20 en Tier S)"),
+            ],
+        )
+        _add_checklist_group(
+            "🛡️ Equipo, Únicos && Mi Build",
+            [
+                ("show_uniques", "Mostrar Únicos (Naranjas)"),
+                ("highlight_build_uniques", "Destacar Únicos de mi Build"),
+                ("show_chance_bases", "Bases blancas Chance Orb"),
+                ("show_build_craft_bases", "Bases de crafteo de mi Build"),
+                ("show_tiered_rares", "Raros Tier alto (Unid Tier)"),
+                ("show_jewelry_jewels", "Joyería rara, Jewels && Charms"),
+                ("show_endgame_flasks", "Frascos Ultimate (Vida/Maná)"),
+                ("show_salvage_items", "Desguace (Sockets / Calidad)"),
+                ("hide_normal_magic_junk", "Ocultar basura blanca/azul"),
+            ],
+        )
+
+        # Bases personalizadas
+        grp_custom = QGroupBox("⭐ Bases personalizadas (separadas por coma)")
+        cg = QVBoxLayout(grp_custom)
+        cg.setSpacing(4)
+        self.txt_filter_custom_show = QLineEdit()
+        self.txt_filter_custom_show.setPlaceholderText("Destacar siempre: Stellar Amulet, Crescent Dagger...")
+        self.txt_filter_custom_show.editingFinished.connect(self._on_filter_control_changed)
+        cg.addWidget(QLabel("<span style='color:#6ee7b7;font-size:10.5px;'>Destacar siempre:</span>"))
+        cg.addWidget(self.txt_filter_custom_show)
+
+        self.txt_filter_custom_hide = QLineEdit()
+        self.txt_filter_custom_hide.setPlaceholderText("Ocultar siempre: Crude Bow, Driftwood Club...")
+        self.txt_filter_custom_hide.editingFinished.connect(self._on_filter_control_changed)
+        cg.addWidget(QLabel("<span style='color:#fca5a5;font-size:10.5px;'>Ocultar siempre:</span>"))
+        cg.addWidget(self.txt_filter_custom_hide)
+
+        qrow = QHBoxLayout()
+        qrow.setSpacing(5)
+        b_all = QPushButton("✅ Todo")
+        b_all.setStyleSheet("font-size:10.5px; padding:3px 7px;")
+        b_all.clicked.connect(self._filter_check_all)
+        qrow.addWidget(b_all)
+        b_rec = QPushButton("🎯 Recomendado")
+        b_rec.setStyleSheet("font-size:10.5px; padding:3px 7px;")
+        b_rec.clicked.connect(self._on_filter_preset_changed)
+        qrow.addWidget(b_rec)
+        b_imp = QPushButton("📥 Importar reglas…")
+        b_imp.setStyleSheet("font-size:10.5px; padding:3px 7px;")
+        b_imp.clicked.connect(self._import_extra_filter_rules)
+        qrow.addWidget(b_imp)
+        b_clr = QPushButton("🗑️ Extras")
+        b_clr.setStyleSheet("font-size:10.5px; padding:3px 7px;")
+        b_clr.setToolTip("Limpia reglas extra importadas")
+        b_clr.clicked.connect(self._clear_extra_filter_rules)
+        qrow.addWidget(b_clr)
+        cg.addLayout(qrow)
+
+        pack_row = QHBoxLayout()
+        pack_row.setSpacing(4)
+        for pk_id, (pk_lbl, pk_bases) in FILTER_QUICK_BASE_PACKS.items():
+            bp = QPushButton(f"+ {pk_lbl}")
+            bp.setStyleSheet("font-size:10px; padding:2px 6px;")
+            bp.setToolTip(f"Añade: {', '.join(pk_bases[:6])}")
+            bp.clicked.connect(lambda _=False, bs=pk_bases, lbl=pk_lbl: self._append_base_pack(bs, lbl))
+            pack_row.addWidget(bp)
+        cg.addLayout(pack_row)
+        ll.addWidget(grp_custom)
+        ll.addStretch(1)
+
+        left_scroll.setWidget(left_inner)
+
+        self.filter_left_tabs = QTabWidget()
+        self.filter_left_tabs.addTab(left_scroll, "☑️ Checklist")
+        self.filter_left_tabs.addTab(self._build_custom_rules_subtab(), "🧩 Reglas Propias")
+        self.filter_left_tabs.addTab(self._build_category_styles_subtab(), "🎨 Colores")
+        split.addWidget(self.filter_left_tabs)
+
+        # Panel derecho: Vista previa visual (tipo suelo PoE 2) + Código .filter + Probar Drop
+        right_tabs = QTabWidget()
+
+        vis_wrap = QWidget()
+        vw_lay = QVBoxLayout(vis_wrap)
+        vw_lay.setContentsMargins(6, 6, 6, 6)
+        vw_lay.setSpacing(6)
+        self.lbl_filter_validation = QLabel("✅ Sintaxis PoE 2 válida")
+        self.lbl_filter_validation.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_filter_validation.setStyleSheet("color:#6ee7b7; font-size:11px; font-weight:700;")
+        vw_lay.addWidget(self.lbl_filter_validation)
+
+        vis_scroll = QScrollArea()
+        vis_scroll.setObjectName("FilterFloorScroll")
+        vis_scroll.setWidgetResizable(True)
+        vis_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        vis_scroll.setStyleSheet("QScrollArea#FilterFloorScroll { background: #0c0d12; border: 1px solid #352f24; border-radius: 8px; }")
+        vis_inner = QWidget()
+        vis_inner.setStyleSheet("background: #0c0d12;")
+        self.filter_vis_lay = QVBoxLayout(vis_inner)
+        self.filter_vis_lay.setContentsMargins(14, 12, 14, 12)
+        self.filter_vis_lay.setSpacing(7)
+        vis_scroll.setWidget(vis_inner)
+        vw_lay.addWidget(vis_scroll, 1)
+        right_tabs.addTab(vis_wrap, "👁️ Vista Previa Visual")
+
+        self.txt_filter_preview = QPlainTextEdit()
+        self.txt_filter_preview.setReadOnly(True)
+        self.txt_filter_preview.setFont(QFont("Consolas", 9.5))
+        right_tabs.addTab(self.txt_filter_preview, "📄 Código .filter")
+
+        right_tabs.addTab(self._build_drop_simulator_subtab(), "🧪 Probar Drop")
+
+        split.addWidget(right_tabs)
+        split.setStretchFactor(0, 5)
+        split.setStretchFactor(1, 5)
+        split.setSizes([585, 600])
+        lay.addWidget(split, 1)
+
+        self.lbl_filter_status = QLabel(
+            f"Perfil: <b>Global</b> · Carpeta PoE 2: <code>{_esc(str(detect_poe2_filter_dir()))}</code>"
+        )
+        self.lbl_filter_status.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_filter_status.setStyleSheet("color:#a9a192; font-size:11px;")
+        lay.addWidget(self.lbl_filter_status)
+
+        self._apply_filter_config_to_ui()
+        return page
+
+    # ------------------------------------------------------------------
+    # REFRESCO GENERAL
+    # ------------------------------------------------------------------
+    def _on_equip_scan_clicked(self, checked: bool) -> None:
+        self.set_equip_scan_active(bool(checked))
+        if self.on_toggle_equip_scan:
+            self.on_toggle_equip_scan(bool(checked))
+
+    def set_equip_scan_active(self, active: bool) -> None:
+        self._equip_scan_active = bool(active)
+        if hasattr(self, "btn_equip_scan"):
+            self.btn_equip_scan.blockSignals(True)
+            self.btn_equip_scan.setChecked(self._equip_scan_active)
+            self.btn_equip_scan.setText(
+                "⏹️ Terminar Escaneo (Ctrl+C)" if self._equip_scan_active else "🎯 Escanear Mi Equipo (Ctrl+C)"
+            )
+            self.btn_equip_scan.blockSignals(False)
+        if hasattr(self, "lbl_equip_scan_banner"):
+            self.lbl_equip_scan_banner.setVisible(self._equip_scan_active)
+
+    def refresh_view(
+        self,
+        char: Optional[CharacterState],
+        build: Optional[BuildGuide],
+        phase_progress: Optional[PhaseProgressReport] = None,
+    ) -> None:
+        if (
+            phase_progress is None
+            and self._last_progress is not None
+            and char is self._last_char
+            and build is self._last_build
+        ):
+            phase_progress = self._last_progress
+        build_changed = build is not self._last_build
+        new_char_name = (char.name if char else "").strip()
+        char_changed = bool(new_char_name and new_char_name.lower() != self._active_filter_char.lower())
+        if char_changed:
+            self.flush_pending_filter_save()
+            self._active_filter_char = new_char_name
+            self._filter_cfg = FilterConfig.from_dict(load_filter_config(new_char_name))
+            self._apply_filter_config_to_ui()
+            if hasattr(self, "lbl_filter_status"):
+                self.lbl_filter_status.setText(
+                    f"Perfil: <b>{_esc(new_char_name)}</b> · Carpeta PoE 2: <code>{_esc(str(detect_poe2_filter_dir()))}</code>"
+                )
+        self._last_char = char
+        self._last_build = build
+        self._last_progress = phase_progress
+        self._refresh_paperdoll(char)
+        self._refresh_phase_uniques_strip(phase_progress)
+        self._refresh_priority_upgrades(char, build)
+        self._refresh_session()
+        if hasattr(self, "regex_builder"):
+            stage = (
+                build.get_recommended_stage(char.level, char.current_zone, char.current_act)
+                if (build and char)
+                else None
+            )
+            self.regex_builder.set_build_context(build, stage)
+        if build_changed or char_changed or not self.txt_filter_preview.toPlainText().strip():
+            self._regenerate_filter_preview()
+
+    def _refresh_phase_uniques_strip(self, prog: Optional[PhaseProgressReport]) -> None:
+        if not hasattr(self, "phase_uniques_row"):
+            return
+        _clear_layout(self.phase_uniques_row)
+        if not prog:
+            return
+        p_lbl = QLabel(
+            f"<b style='color:#6ee7b7;font-size:11px;'>📊 Avance de fase: {prog.overall_pct}%</b> "
+            f"<span style='color:#a9a192;font-size:10.5px;'>(Gemas {prog.gems_done}/{prog.gems_total} · Únicos {prog.uniques_done}/{prog.uniques_total})</span>"
+        )
+        p_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.phase_uniques_row.addWidget(p_lbl)
+        for u in prog.uniques[:4]:
+            tag = "✅ " if u.owned else ("👑 " if u.boss_exclusive else "🧡 ")
+            btn = QPushButton(f"{tag}{u.name}")
+            btn.setStyleSheet(
+                f"font-size:10.5px; padding:2px 8px; border-color:{'#34d399' if u.owned else ('#eab308' if u.boss_exclusive else '#c26d2a')}; color:{'#a7f3d0' if u.owned else ('#fde68a' if u.boss_exclusive else '#ffb06e')};"
+            )
+            btn.setToolTip(u.drop_tooltip or f"Buscar '{u.name}' en el Mercado (objeto naranja recomendado)")
+            btn.clicked.connect(
+                lambda _=False, un=u.name: self.on_search_unique(un) if self.on_search_unique else None
+            )
+            self.phase_uniques_row.addWidget(btn)
+        self.phase_uniques_row.addStretch(1)
+
+    def _refresh_paperdoll(self, char: Optional[CharacterState]) -> None:
+        _clear_layout(self.paperdoll_grid)
+        equipped = dict(char.equipped_items or {}) if char else {}
+
+        totals = {"fire_res": 0, "cold_res": 0, "lightning_res": 0, "chaos_res": 0, "life": 0, "spirit": 0}
+        scored: list[tuple[str, float]] = []
+        dup_notes: dict[str, str] = {}
+        w1 = equipped.get("weapon")
+        oh = equipped.get("offhand")
+        if w1 and oh and w1.get("fingerprint") and w1.get("fingerprint") == oh.get("fingerprint"):
+            dup_notes["offhand"] = "⚠️ Duplicada con Arma Principal — pulsa ✕ o Re-evaluar"
+        r1 = equipped.get("ring1")
+        r2 = equipped.get("ring2")
+        if r1 and r2 and r1.get("fingerprint") and r1.get("fingerprint") == r2.get("fingerprint"):
+            dup_notes["ring2"] = "⚠️ Duplicado con Anillo 1 — pulsa ✕ o Re-evaluar"
+
+        for idx, (slot_key, slot_label) in enumerate(EQUIPMENT_SLOT_LABELS.items()):
+            entry = equipped.get(slot_key)
+            card = QFrame()
+            if entry:
+                sc = float(entry.get("score", 0.0) or 0.0)
+                scored.append((slot_label, sc))
+                border_col = "#34d399" if sc >= 70 else ("#f59e0b" if sc >= 45 else "#ef4444")
+                card.setStyleSheet(
+                    f".QFrame {{ background:#131622; border:1.5px solid {border_col}; border-radius:9px; }}"
+                )
+                stats = dict(entry.get("stats") or {})
+                def _ival(key: str, alt: str = "") -> int:
+                    raw = stats.get(key, stats.get(alt, 0) if alt else 0)
+                    try:
+                        return int(round(float(raw or 0)))
+                    except (TypeError, ValueError):
+                        return 0
+
+                all_res = _ival("all_ele_res")
+                totals["fire_res"] += _ival("fire_res") + all_res
+                totals["cold_res"] += _ival("cold_res") + all_res
+                totals["lightning_res"] += _ival("lightning_res") + all_res
+                totals["chaos_res"] += _ival("chaos_res")
+                totals["life"] += _ival("life", "life_total")
+                totals["spirit"] += _ival("spirit")
+            else:
+                card.setStyleSheet(
+                    ".QFrame { background:#0f1119; border:1px dashed #353028; border-radius:9px; }"
+                )
+
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(10, 8, 10, 8)
+            cl.setSpacing(5)
+
+            top = QHBoxLayout()
+            lbl_sl = QLabel(f"<b style='color:#d9a05b;font-size:10.5px;'>{_esc(slot_label)}</b>")
+            lbl_sl.setStyleSheet("border:none; background:transparent;")
+            top.addWidget(lbl_sl, 1)
+            if entry:
+                sc = float(entry.get("score", 0.0) or 0.0)
+                sc_col = "#4ade80" if sc >= 70 else ("#fbbf24" if sc >= 45 else "#f87171")
+                lbl_sc = QLabel(f"<b style='color:{sc_col};font-size:11px;'>{sc:.0f}/100</b>")
+                lbl_sc.setStyleSheet("border:none; background:transparent;")
+                top.addWidget(lbl_sc)
+                btn_rm = QPushButton("✕")
+                btn_rm.setFixedSize(22, 20)
+                btn_rm.setToolTip("Quitar esta pieza")
+                btn_rm.setStyleSheet("font-size:10px; font-weight:800; padding:0px;")
+                btn_rm.clicked.connect(
+                    lambda _=False, sk=slot_key: self.on_remove_equipped_slot(sk)
+                    if self.on_remove_equipped_slot
+                    else None
+                )
+                top.addWidget(btn_rm)
+            cl.addLayout(top)
+
+            mid = QHBoxLayout()
+            mid.setSpacing(8)
+            if entry and self.icon_mgr is not None:
+                lic = QLabel()
+                lic.setFixedSize(40, 44)
+                lic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                lic.setStyleSheet("border:none; background:#0b0c12; border-radius:5px;")
+                pm = self.icon_mgr.get_base_item_pixmap(
+                    str(entry.get("base_type") or ""),
+                    item_class=str(entry.get("item_class") or ""),
+                    max_w=36,
+                    max_h=40,
+                )
+                if pm is not None and not pm.isNull():
+                    lic.setPixmap(pm)
+                else:
+                    lic.setText("🛡️")
+                mid.addWidget(lic)
+
+            txt_col = QVBoxLayout()
+            txt_col.setSpacing(2)
+            if entry:
+                nm = str(entry.get("name") or entry.get("base_type") or "?")
+                bt = str(entry.get("base_type") or "")
+                stats_bits = []
+                pdps = float(entry.get("phys_dps", 0) or 0)
+                edps = float(entry.get("ele_dps", 0) or 0)
+                dps = float(entry.get("total_dps", 0) or 0)
+                if pdps > 0:
+                    stats_bits.append(f"pDPS {pdps:.0f}")
+                if edps >= 15:
+                    stats_bits.append(f"eDPS {edps:.0f}")
+                elif dps > 0 and pdps <= 0:
+                    stats_bits.append(f"DPS {dps:.0f}")
+                st_d = dict(entry.get("stats") or {})
+                life_v = int(round(float(st_d.get("life", st_d.get("life_total", 0)) or 0)))
+                spirit_v = int(round(float(st_d.get("spirit", 0) or 0)))
+                ms_v = int(round(float(st_d.get("move_speed", st_d.get("move_speed_pct", 0)) or 0)))
+                ele_res_v = int(round(float(st_d.get("total_ele_res", 0) or 0)))
+                es_flat_v = int(round(float(st_d.get("es_flat", 0) or 0)))
+                rar_v = int(round(float(st_d.get("rarity_mf", 0) or 0)))
+                if life_v > 0:
+                    stats_bits.append(f"+{life_v} Vida")
+                if es_flat_v > 0 and es_v <= 0:
+                    stats_bits.append(f"+{es_flat_v} ES")
+                if spirit_v > 0:
+                    stats_bits.append(f"+{spirit_v} Spirit")
+                if ms_v > 0:
+                    stats_bits.append(f"+{ms_v}% MS")
+                if ele_res_v > 0:
+                    stats_bits.append(f"+{ele_res_v}% Res tot.")
+                if rar_v > 0:
+                    stats_bits.append(f"+{rar_v}% Rarity")
+                arm_v = int(round(float(entry.get("armour", 0) or 0)))
+                eva_v = int(round(float(entry.get("evasion", 0) or 0)))
+                if arm_v > 0:
+                    stats_bits.append(f"Arm {arm_v}")
+                if eva_v > 0:
+                    stats_bits.append(f"Eva {eva_v}")
+                if es_v > 0:
+                    stats_bits.append(f"ES {es_v}")
+                l_nm = QLabel(f"<b style='color:#f3ede0;font-size:12px;'>{_esc(nm[:26])}</b>")
+                l_nm.setStyleSheet("border:none; background:transparent;")
+                txt_col.addWidget(l_nm)
+                l_sub = QLabel(f"<span style='color:#a9a192;font-size:10px;'>{_esc(bt[:28])}</span>")
+                l_sub.setStyleSheet("border:none; background:transparent;")
+                txt_col.addWidget(l_sub)
+                if stats_bits:
+                    l_st = QLabel(f"<span style='color:#93c5fd;font-size:10px;'>{' · '.join(stats_bits[:3])}</span>")
+                    l_st.setStyleSheet("border:none; background:transparent;")
+                    txt_col.addWidget(l_st)
+                if nm.strip().isdigit():
+                    l_ocr_bad = QLabel("<span style='color:#f87171;font-size:9.5px;'>⚠️ Dato OCR inválido — re-escanea con Ctrl+C</span>")
+                    l_ocr_bad.setStyleSheet("border:none; background:transparent;")
+                    txt_col.addWidget(l_ocr_bad)
+                elif not st_d and dps <= 0:
+                    l_warn = QLabel("<span style='color:#fbbf24;font-size:9.5px;'>⚠️ Re-escanea con Ctrl+C para leer sus stats</span>")
+                    l_warn.setStyleSheet("border:none; background:transparent;")
+                    txt_col.addWidget(l_warn)
+                if slot_key in dup_notes:
+                    l_dup = QLabel(f"<span style='color:#fbbf24;font-size:9.5px;'>{dup_notes[slot_key]}</span>")
+                    l_dup.setStyleSheet("border:none; background:transparent;")
+                    l_dup.setWordWrap(True)
+                    txt_col.addWidget(l_dup)
+            else:
+                l_emp = QLabel("<i style='color:#6b7280;font-size:11px;'>Sin fijar — usa Escaneo Ctrl+C o pega aquí</i>")
+                l_emp.setWordWrap(True)
+                l_emp.setStyleSheet("border:none; background:transparent;")
+                txt_col.addWidget(l_emp)
+            mid.addLayout(txt_col, 1)
+            cl.addLayout(mid)
+
+            btns = QHBoxLayout()
+            btns.setSpacing(5)
+            if not entry:
+                b_paste = QPushButton("📋 Pegar aquí")
+                b_paste.setStyleSheet("font-size:10.5px; padding:3px 7px;")
+                b_paste.setToolTip(f"Pega en {slot_label} el objeto de PoE 2 copiado con Ctrl+C.")
+                b_paste.clicked.connect(
+                    lambda _=False, sk=slot_key: self.on_paste_equipped_item(sk)
+                    if self.on_paste_equipped_item
+                    else None
+                )
+                btns.addWidget(b_paste)
+            b_forge = QPushButton("⚒️ Forja")
+            b_forge.setStyleSheet("font-size:10.5px; padding:3px 7px;")
+            b_forge.clicked.connect(
+                lambda _=False, sk=slot_key, ent=entry: self.on_send_slot_to_forge(sk, ent)
+                if self.on_send_slot_to_forge
+                else None
+            )
+            btns.addWidget(b_forge)
+            b_mkt = QPushButton("💰 Mejorar")
+            b_mkt.setStyleSheet("font-size:10.5px; padding:3px 7px;")
+            b_mkt.clicked.connect(
+                lambda _=False, sk=slot_key, ent=entry: self.on_search_slot_upgrade(sk, ent)
+                if self.on_search_slot_upgrade
+                else None
+            )
+            btns.addWidget(b_mkt)
+            cl.addLayout(btns)
+
+            self.paperdoll_grid.addWidget(card, idx // 2, idx % 2)
+
+        for rk, bar in self._res_bars.items():
+            bar.setValue(min(75, totals[rk]))
+
+        if hasattr(self, "lbl_global_caps_bar") and char is not None:
+            from .item_evaluator import compute_character_global_stats
+            gs = compute_character_global_stats(char, char_level=char.level)
+            pen = int(round(gs.get("penalty", 0.0)))
+            def _rc(val: float, lbl: str) -> str:
+                v = int(round(val))
+                col = "#4ade80" if v >= 75 else ("#fbbf24" if v >= 45 else "#f87171")
+                return f"{lbl} <b style='color:{col};'>{v}%</b>"
+            self.lbl_global_caps_bar.setText(
+                f"🌐 <b>Estimado Nv.{char.level}</b> (penal. {pen}%):  "
+                f"{_rc(gs['fire_res'], '🔥 Fuego')} · {_rc(gs['cold_res'], '❄️ Frío')} · "
+                f"{_rc(gs['lightning_res'], '⚡ Rayo')} · <b style='color:#c084fc;'>☠️ Caos {int(round(gs['chaos_res']))}%</b>"
+                f"   |   💪 STR <b>+{int(round(gs['strength']))}</b> · "
+                f"🏹 DEX <b>+{int(round(gs['dexterity']))}</b> · "
+                f"🧠 INT <b>+{int(round(gs['intelligence']))}</b> · "
+                f"✨ Spirit <b>+{int(round(gs['spirit']))}</b>"
+            )
+
+        if scored:
+            weak_slot, weak_sc = min(scored, key=lambda x: x[1])
+            self.lbl_gear_headline.setText(
+                f"🛡️ <b>Equipo de {_esc(char.name if char else '')} ({len(scored)}/10 ranuras):</b> "
+                f"Vida del equipo: <b style='color:#4ade80;'>+{totals['life']}</b> · "
+                f"Spirit: <b style='color:#93c5fd;'>+{totals['spirit']}</b> · "
+                f"Punto más débil: <b style='color:#fbbf24;'>{_esc(weak_slot)} ({weak_sc:.0f}/100)</b>"
+            )
+        else:
+            self.lbl_gear_headline.setText(
+                "🛡️ <b>Equipo fijado:</b> todavía no fijaste piezas. Pulsa <b>🎯 Escanear Mi Equipo (Ctrl+C)</b> y copia cada pieza en PoE 2."
+            )
+        self.paperdoll_grid.activate()
+        self.paperdoll_container.adjustSize()
+        self.paperdoll_container.update()
+
+    def _record_quick_drop(self, label: str, equiv_ex: float) -> None:
+        self.session_tracker.record_loot_drop(label, equiv_ex)
+        try:
+            from .storage import save_session_history
+            save_session_history(self.session_tracker.to_dict())
+        except Exception:
+            pass
+        self._refresh_session()
+
+    def _refresh_session(self) -> None:
+        sm = self.session_tracker.get_summary()
+        self.lbl_sess_maps.setText(str(sm["maps_completed"]))
+        self.lbl_sess_avg.setText(_fmt_duration(sm["avg_map_sec"]) if sm["maps_completed"] else "-")
+        self.lbl_sess_rate.setText(f"{sm['maps_per_hour']:.1f}/h")
+        if hasattr(self, "lbl_sess_ex_hr"):
+            self.lbl_sess_ex_hr.setText(f"{sm['exalted_per_hour']:.1f}")
+        if hasattr(self, "lbl_sess_div_hr"):
+            self.lbl_sess_div_hr.setText(f"{sm['divine_per_hour']:.2f}")
+        self.lbl_sess_deaths.setText(str(sm["deaths"]))
+        self.lbl_sess_sales.setText(f"{sm['sales_count']} (~{sm['sales_total_ex']:.0f} Ex)")
+        alvl_txt = f" (Nv.Área {sm['current_area_level']})" if sm["current_area_level"] else ""
+        self.lbl_sess_zone.setText(
+            f"📍 Zona actual: <b>{_esc(sm['current_zone'] or '—')}</b>{alvl_txt} · "
+            f"Tiempo sesión: {_fmt_duration(sm['elapsed_sec'])}"
+        )
+
+        runs = list(reversed(self.session_tracker.runs[-40:]))
+        self.tbl_runs.setRowCount(len(runs))
+        for r, run in enumerate(runs):
+            self.tbl_runs.setItem(r, 0, QTableWidgetItem(run.timestamp[-8:]))
+            self.tbl_runs.setItem(r, 1, QTableWidgetItem(run.zone))
+            self.tbl_runs.setItem(r, 2, QTableWidgetItem(str(run.area_level or "-")))
+            self.tbl_runs.setItem(r, 3, QTableWidgetItem(_fmt_duration(run.duration_sec)))
+
+        sales = list(reversed(self.session_tracker.sales[-40:]))
+        self.tbl_sales.setRowCount(len(sales))
+        for r, sale in enumerate(sales):
+            self.tbl_sales.setItem(r, 0, QTableWidgetItem(sale.timestamp[-8:]))
+            self.tbl_sales.setItem(r, 1, QTableWidgetItem(sale.buyer))
+            self.tbl_sales.setItem(r, 2, QTableWidgetItem(sale.item))
+            self.tbl_sales.setItem(r, 3, QTableWidgetItem(sale.price_label))
+
+    def _reset_session(self) -> None:
+        self.session_tracker.reset()
+        self._refresh_session()
+
+    def _apply_filter_config_to_ui(self) -> None:
+        self._loading_filter_ui = True
+        try:
+            cfg = self._filter_cfg
+            idx_s = self.cmb_filter_strict.findData(cfg.strictness)
+            if idx_s >= 0:
+                self.cmb_filter_strict.setCurrentIndex(idx_s)
+            idx_t = self.cmb_filter_theme.findData(cfg.color_theme)
+            if idx_t >= 0:
+                self.cmb_filter_theme.setCurrentIndex(idx_t)
+            self.spn_filter_ilvl.setValue(cfg.min_craft_ilvl)
+            self.spn_filter_ws.setValue(cfg.min_waystone_tier)
+            self.spn_filter_gold.setValue(cfg.min_gold_stack)
+            self.spn_filter_unid.setValue(cfg.min_unid_tier)
+            self.chk_filter_sounds.setChecked(cfg.sounds_enabled)
+            self.sld_filter_vol.setValue(cfg.sound_volume)
+            if hasattr(self, "lbl_filter_vol"):
+                self.lbl_filter_vol.setText(f"{cfg.sound_volume}/300" if cfg.sound_volume > 0 else "Silencio")
+            for fname, cb in self._filter_checks.items():
+                cb.setChecked(bool(getattr(cfg, fname, True)))
+            self.txt_filter_custom_show.setText(", ".join(cfg.custom_highlight_bases))
+            self.txt_filter_custom_hide.setText(", ".join(cfg.custom_hide_bases))
+            self._refresh_custom_rules_list()
+            self._load_selected_category_style()
+        finally:
+            self._loading_filter_ui = False
+
+    def _refresh_priority_upgrades(
+        self, char: Optional[CharacterState], build: Optional[BuildGuide]
+    ) -> None:
+        if not hasattr(self, "prio_upgrades_lay"):
+            return
+        _clear_layout(self.prio_upgrades_lay)
+        raw_b = self.cmb_prio_budget.currentData() if hasattr(self, "cmb_prio_budget") else (10.0, "exalted")
+        max_p, cur = raw_b if isinstance(raw_b, tuple) else (10.0, "exalted")
+        budget_ex = int(max_p * 60) if (max_p and cur == "divine") else int(max_p or 50)
+        recs = compute_priority_upgrades(char, build, budget_exalted=budget_ex, limit=3)
+        if not recs:
+            ok_lbl = QLabel("<span style='color:#6ee7b7;font-size:10.5px;'>✅ No se detectan cuellos de botella urgentes en tu equipo fijado.</span>")
+            ok_lbl.setTextFormat(Qt.TextFormat.RichText)
+            self.prio_upgrades_lay.addWidget(ok_lbl)
+            return
+        for rec in recs:
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            col = "#f87171" if rec.urgency >= 88 else ("#fbbf24" if rec.urgency >= 70 else "#93c5fd")
+            lbl = QLabel(
+                f"<b style='color:{col};font-size:10.5px;'>[{_esc(rec.slot_label)}] {_esc(rec.headline)}</b> "
+                f"<span style='color:#b8b0a0;font-size:10px;'>— {_esc(rec.detail[:110])}</span>"
+            )
+            lbl.setWordWrap(True)
+            lbl.setTextFormat(Qt.TextFormat.RichText)
+            row.addWidget(lbl, 1)
+            btn = QPushButton("🌐 Buscar")
+            btn.setStyleSheet("font-size:10px; padding:2px 8px;")
+            btn.setToolTip(f"Busca en Trade2 ({rec.attribute_query})")
+            btn.clicked.connect(
+                lambda _=False, sk=rec.slot_key, aq=rec.attribute_query, mp=max_p, cc=cur: (
+                    self.on_search_priority_upgrade(sk, aq, mp, cc)
+                    if self.on_search_priority_upgrade
+                    else None
+                )
+            )
+            row.addWidget(btn)
+            self.prio_upgrades_lay.addLayout(row)
+
+    def _append_base_pack(self, bases: list[str], label: str) -> None:
+        existing = [x.strip() for x in self.txt_filter_custom_show.text().split(",") if x.strip()]
+        seen = {x.lower() for x in existing}
+        added = 0
+        for b in bases:
+            if b.lower() not in seen:
+                existing.append(b)
+                seen.add(b.lower())
+                added += 1
+        self.txt_filter_custom_show.setText(", ".join(existing))
+        self._on_filter_control_changed()
+        self.lbl_filter_status.setText(f"✅ Pack '{_esc(label)}': +{added} base(s) añadidas a Destacar siempre.")
+
+    def _build_custom_rules_subtab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("background:transparent;")
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(6)
+
+        self.lst_custom_rules = QListWidget()
+        self.lst_custom_rules.setMaximumHeight(120)
+        self.lst_custom_rules.currentRowChanged.connect(self._on_custom_rule_selected)
+        lay.addWidget(self.lst_custom_rules)
+
+        b_row = QHBoxLayout()
+        b_row.setSpacing(4)
+        for text, fn in (
+            ("➕ Nueva", self._add_custom_rule),
+            ("⬆️", lambda: self._move_custom_rule(-1)),
+            ("⬇️", lambda: self._move_custom_rule(1)),
+            ("🗑️ Quitar", self._delete_custom_rule),
+        ):
+            b = QPushButton(text)
+            b.setStyleSheet("font-size:10.5px; padding:3px 7px;")
+            b.clicked.connect(fn)
+            b_row.addWidget(b)
+        b_row.addStretch(1)
+        lay.addLayout(b_row)
+
+        grp = QGroupBox("✏️ Editor de regla seleccionada")
+        gl = QGridLayout(grp)
+        gl.setHorizontalSpacing(6)
+        gl.setVerticalSpacing(5)
+
+        self.chk_cr_enabled = QCheckBox("Activa")
+        self.chk_cr_enabled.setChecked(True)
+        self.chk_cr_enabled.toggled.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.chk_cr_enabled, 0, 0)
+
+        self.cmb_cr_action = QComboBox()
+        self.cmb_cr_action.addItems(["Show", "Hide", "Minimal"])
+        self.cmb_cr_action.currentIndexChanged.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.cmb_cr_action, 0, 1)
+
+        gl.addWidget(QLabel("Nombre:"), 1, 0)
+        self.txt_cr_name = QLineEdit()
+        self.txt_cr_name.editingFinished.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.txt_cr_name, 1, 1, 1, 3)
+
+        gl.addWidget(QLabel("Clase:"), 2, 0)
+        self.cmb_cr_class = QComboBox()
+        for c in FILTER_ITEM_CLASSES:
+            self.cmb_cr_class.addItem(c or "(Cualquiera)", c)
+        self.cmb_cr_class.currentIndexChanged.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.cmb_cr_class, 2, 1, 1, 3)
+
+        gl.addWidget(QLabel("BaseTypes:"), 3, 0)
+        self.txt_cr_bases = QLineEdit()
+        self.txt_cr_bases.setPlaceholderText("Ej.: Midnight Dirk, Ritual Dagger")
+        self.txt_cr_bases.editingFinished.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.txt_cr_bases, 3, 1, 1, 3)
+
+        gl.addWidget(QLabel("Rareza:"), 4, 0)
+        self.cmb_cr_rar_op = QComboBox()
+        self.cmb_cr_rar_op.addItems(["", ">=", "==", "<="])
+        self.cmb_cr_rar_op.currentIndexChanged.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.cmb_cr_rar_op, 4, 1)
+        self.cmb_cr_rar = QComboBox()
+        self.cmb_cr_rar.addItems(["", "Normal", "Magic", "Rare", "Unique"])
+        self.cmb_cr_rar.currentIndexChanged.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.cmb_cr_rar, 4, 2, 1, 2)
+
+        self.spn_cr_ilvl = QSpinBox(); self.spn_cr_ilvl.setRange(0, 100); self.spn_cr_ilvl.valueChanged.connect(self._on_custom_rule_edited)
+        self.spn_cr_sock = QSpinBox(); self.spn_cr_sock.setRange(0, 6); self.spn_cr_sock.valueChanged.connect(self._on_custom_rule_edited)
+        self.spn_cr_qual = QSpinBox(); self.spn_cr_qual.setRange(0, 30); self.spn_cr_qual.valueChanged.connect(self._on_custom_rule_edited)
+        self.spn_cr_ws = QSpinBox(); self.spn_cr_ws.setRange(0, 16); self.spn_cr_ws.valueChanged.connect(self._on_custom_rule_edited)
+        self.spn_cr_stack = QSpinBox(); self.spn_cr_stack.setRange(0, 50000); self.spn_cr_stack.setSingleStep(100); self.spn_cr_stack.valueChanged.connect(self._on_custom_rule_edited)
+        gl.addWidget(QLabel("iLvl ≥"), 5, 0); gl.addWidget(self.spn_cr_ilvl, 5, 1)
+        gl.addWidget(QLabel("Sockets ≥"), 5, 2); gl.addWidget(self.spn_cr_sock, 5, 3)
+        gl.addWidget(QLabel("Calidad ≥"), 6, 0); gl.addWidget(self.spn_cr_qual, 6, 1)
+        gl.addWidget(QLabel("Waystone T ≥"), 6, 2); gl.addWidget(self.spn_cr_ws, 6, 3)
+        gl.addWidget(QLabel("Stack ≥"), 7, 0); gl.addWidget(self.spn_cr_stack, 7, 1)
+
+        gl.addWidget(QLabel("Fuente:"), 7, 2)
+        self.spn_cr_font = QSpinBox(); self.spn_cr_font.setRange(18, 45); self.spn_cr_font.setValue(38); self.spn_cr_font.valueChanged.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.spn_cr_font, 7, 3)
+
+        gl.addWidget(QLabel("Sonido (0–16):"), 8, 0)
+        self.spn_cr_sound = QSpinBox(); self.spn_cr_sound.setRange(0, 16); self.spn_cr_sound.setValue(1); self.spn_cr_sound.valueChanged.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.spn_cr_sound, 8, 1)
+
+        gl.addWidget(QLabel("Rayo:"), 8, 2)
+        self.cmb_cr_beam = QComboBox()
+        for bc in FILTER_BEAM_COLORS:
+            self.cmb_cr_beam.addItem(bc or "(Sin rayo)", bc)
+        self.cmb_cr_beam.currentIndexChanged.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.cmb_cr_beam, 8, 3)
+
+        gl.addWidget(QLabel("Icono:"), 9, 0)
+        self.cmb_cr_ico_col = QComboBox()
+        self.cmb_cr_ico_col.addItem("(Ninguno)", "")
+        for ic in FILTER_ICON_COLORS:
+            self.cmb_cr_ico_col.addItem(ic, ic)
+        self.cmb_cr_ico_col.currentIndexChanged.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.cmb_cr_ico_col, 9, 1)
+        self.cmb_cr_ico_shape = QComboBox()
+        self.cmb_cr_ico_shape.addItems(FILTER_ICON_SHAPES)
+        self.cmb_cr_ico_shape.currentIndexChanged.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.cmb_cr_ico_shape, 9, 2, 1, 2)
+
+        col_row = QHBoxLayout()
+        self.btn_cr_txt_col = QPushButton("Texto")
+        self.btn_cr_brd_col = QPushButton("Borde")
+        self.btn_cr_bg_col = QPushButton("Fondo")
+        self.btn_cr_txt_col.clicked.connect(lambda: self._pick_cr_color("text_hex"))
+        self.btn_cr_brd_col.clicked.connect(lambda: self._pick_cr_color("border_hex"))
+        self.btn_cr_bg_col.clicked.connect(lambda: self._pick_cr_color("bg_hex"))
+        col_row.addWidget(self.btn_cr_txt_col)
+        col_row.addWidget(self.btn_cr_brd_col)
+        col_row.addWidget(self.btn_cr_bg_col)
+        gl.addLayout(col_row, 10, 0, 1, 4)
+
+        lay.addWidget(grp)
+        lay.addStretch(1)
+        scroll.setWidget(inner)
+        return scroll
+
+    def _refresh_custom_rules_list(self) -> None:
+        if not hasattr(self, "lst_custom_rules"):
+            return
+        self.lst_custom_rules.blockSignals(True)
+        self.lst_custom_rules.clear()
+        for r in self._filter_cfg.custom_rules:
+            flag = "🟢" if r.enabled else "⚪"
+            self.lst_custom_rules.addItem(f"{flag} [{r.action}] {r.name}")
+        if self._filter_cfg.custom_rules:
+            sel = max(0, min(len(self._filter_cfg.custom_rules) - 1, self._selected_custom_rule_idx))
+            self._selected_custom_rule_idx = sel
+            self.lst_custom_rules.setCurrentRow(sel)
+        else:
+            self._selected_custom_rule_idx = -1
+        self.lst_custom_rules.blockSignals(False)
+        self._load_custom_rule_to_editor()
+
+    def _on_custom_rule_selected(self, row: int) -> None:
+        self._selected_custom_rule_idx = row
+        self._load_custom_rule_to_editor()
+
+    def _load_custom_rule_to_editor(self) -> None:
+        if not hasattr(self, "txt_cr_name"):
+            return
+        idx = self._selected_custom_rule_idx
+        if not (0 <= idx < len(self._filter_cfg.custom_rules)):
+            return
+        r = self._filter_cfg.custom_rules[idx]
+        prev_loading = self._loading_filter_ui
+        self._loading_filter_ui = True
+        try:
+            self.chk_cr_enabled.setChecked(r.enabled)
+            self.cmb_cr_action.setCurrentText(r.action)
+            self.txt_cr_name.setText(r.name)
+            ic_i = self.cmb_cr_class.findData(r.item_class)
+            self.cmb_cr_class.setCurrentIndex(ic_i if ic_i >= 0 else 0)
+            self.txt_cr_bases.setText(", ".join(r.base_types))
+            self.cmb_cr_rar_op.setCurrentText(r.rarity_op)
+            self.cmb_cr_rar.setCurrentText(r.rarity)
+            self.spn_cr_ilvl.setValue(r.min_ilvl)
+            self.spn_cr_sock.setValue(r.min_sockets)
+            self.spn_cr_qual.setValue(r.min_quality)
+            self.spn_cr_ws.setValue(r.min_waystone_tier)
+            self.spn_cr_stack.setValue(r.min_stack)
+            self.spn_cr_font.setValue(r.font_size)
+            self.spn_cr_sound.setValue(r.sound_id)
+            bi = self.cmb_cr_beam.findData(r.beam_color)
+            self.cmb_cr_beam.setCurrentIndex(bi if bi >= 0 else 0)
+            parts = r.minimap_icon.split()
+            if len(parts) >= 2:
+                self.cmb_cr_ico_col.setCurrentIndex(max(0, self.cmb_cr_ico_col.findData(parts[0])))
+                self.cmb_cr_ico_shape.setCurrentText(parts[1])
+            else:
+                self.cmb_cr_ico_col.setCurrentIndex(0)
+            self._paint_color_btn(self.btn_cr_txt_col, r.text_hex, "Texto")
+            self._paint_color_btn(self.btn_cr_brd_col, r.border_hex, "Borde")
+            self._paint_color_btn(self.btn_cr_bg_col, r.bg_hex, "Fondo")
+        finally:
+            self._loading_filter_ui = prev_loading
+
+    def _paint_color_btn(self, btn: QPushButton, hex_val: str, label: str) -> None:
+        if hex_val:
+            btn.setText(f"{label} ({hex_val})")
+            btn.setStyleSheet(f"border: 2px solid {hex_val}; font-size:10.5px; padding:3px 7px;")
+        else:
+            btn.setText(f"{label} (auto)")
+            btn.setStyleSheet("font-size:10.5px; padding:3px 7px;")
+
+    def _pick_cr_color(self, field_name: str) -> None:
+        idx = self._selected_custom_rule_idx
+        if not (0 <= idx < len(self._filter_cfg.custom_rules)):
+            return
+        r = self._filter_cfg.custom_rules[idx]
+        cur = getattr(r, field_name, "") or "#ffffff"
+        chosen = QColorDialog.getColor(QColor(cur), self, f"Elegir color ({field_name})")
+        if not chosen.isValid():
+            return
+        setattr(r, field_name, chosen.name())
+        self._load_custom_rule_to_editor()
+        save_filter_config(self._filter_cfg.to_dict())
+        self._regenerate_filter_preview()
+
+    def _on_custom_rule_edited(self, *_args) -> None:
+        if self._loading_filter_ui:
+            return
+        idx = self._selected_custom_rule_idx
+        if not (0 <= idx < len(self._filter_cfg.custom_rules)):
+            return
+        r = self._filter_cfg.custom_rules[idx]
+        r.enabled = self.chk_cr_enabled.isChecked()
+        r.action = self.cmb_cr_action.currentText()
+        r.name = self.txt_cr_name.text().strip() or "Regla"
+        r.item_class = str(self.cmb_cr_class.currentData() or "")
+        r.base_types = [x.strip() for x in self.txt_cr_bases.text().split(",") if x.strip()]
+        r.rarity_op = self.cmb_cr_rar_op.currentText()
+        r.rarity = self.cmb_cr_rar.currentText()
+        r.min_ilvl = self.spn_cr_ilvl.value()
+        r.min_sockets = self.spn_cr_sock.value()
+        r.min_quality = self.spn_cr_qual.value()
+        r.min_waystone_tier = self.spn_cr_ws.value()
+        r.min_stack = self.spn_cr_stack.value()
+        r.font_size = self.spn_cr_font.value()
+        prev_snd = r.sound_id
+        r.sound_id = self.spn_cr_sound.value()
+        if r.sound_id != prev_snd and r.sound_id > 0:
+            self._schedule_filter_sound_preview(r.sound_id)
+        r.beam_color = str(self.cmb_cr_beam.currentData() or "")
+        ic = str(self.cmb_cr_ico_col.currentData() or "")
+        r.minimap_icon = f"{ic} {self.cmb_cr_ico_shape.currentText()}" if ic else ""
+        self.lst_custom_rules.item(idx).setText(f"{'🟢' if r.enabled else '⚪'} [{r.action}] {r.name}")
+        save_filter_config(self._filter_cfg.to_dict())
+        self._regenerate_filter_preview()
+
+    def _add_custom_rule(self) -> None:
+        self._filter_cfg.custom_rules.append(
+            CustomFilterRule(name=f"Regla {len(self._filter_cfg.custom_rules) + 1}", base_types=["Midnight Dirk"])
+        )
+        self._selected_custom_rule_idx = len(self._filter_cfg.custom_rules) - 1
+        self._refresh_custom_rules_list()
+        save_filter_config(self._filter_cfg.to_dict())
+        self._regenerate_filter_preview()
+
+    def _delete_custom_rule(self) -> None:
+        idx = self._selected_custom_rule_idx
+        if not (0 <= idx < len(self._filter_cfg.custom_rules)):
+            return
+        self._filter_cfg.custom_rules.pop(idx)
+        self._selected_custom_rule_idx = max(0, idx - 1)
+        self._refresh_custom_rules_list()
+        save_filter_config(self._filter_cfg.to_dict())
+        self._regenerate_filter_preview()
+
+    def _move_custom_rule(self, delta: int) -> None:
+        idx = self._selected_custom_rule_idx
+        new_i = idx + delta
+        if not (0 <= idx < len(self._filter_cfg.custom_rules)) or not (0 <= new_i < len(self._filter_cfg.custom_rules)):
+            return
+        rules = self._filter_cfg.custom_rules
+        rules[idx], rules[new_i] = rules[new_i], rules[idx]
+        self._selected_custom_rule_idx = new_i
+        self._refresh_custom_rules_list()
+        save_filter_config(self._filter_cfg.to_dict())
+        self._regenerate_filter_preview()
+
+    def _build_category_styles_subtab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(8)
+        lay.addWidget(QLabel("Personaliza colores, tamaño, sonido y rayo de cualquier categoría:"))
+        self.cmb_cat_style = QComboBox()
+        for k, lbl in FILTER_CATEGORY_LABELS.items():
+            self.cmb_cat_style.addItem(lbl, k)
+        self.cmb_cat_style.currentIndexChanged.connect(self._load_selected_category_style)
+        lay.addWidget(self.cmb_cat_style)
+
+        grp = QGroupBox("Estilo personalizado")
+        gl = QGridLayout(grp)
+        self.btn_cat_txt = QPushButton("Texto")
+        self.btn_cat_brd = QPushButton("Borde")
+        self.btn_cat_bg = QPushButton("Fondo")
+        self.btn_cat_txt.clicked.connect(lambda: self._pick_cat_color("text_hex"))
+        self.btn_cat_brd.clicked.connect(lambda: self._pick_cat_color("border_hex"))
+        self.btn_cat_bg.clicked.connect(lambda: self._pick_cat_color("bg_hex"))
+        gl.addWidget(self.btn_cat_txt, 0, 0)
+        gl.addWidget(self.btn_cat_brd, 0, 1)
+        gl.addWidget(self.btn_cat_bg, 0, 2)
+
+        gl.addWidget(QLabel("Fuente (0=def.):"), 1, 0)
+        self.spn_cat_font = QSpinBox(); self.spn_cat_font.setRange(0, 45); self.spn_cat_font.valueChanged.connect(self._save_cat_style_fields)
+        gl.addWidget(self.spn_cat_font, 1, 1)
+        gl.addWidget(QLabel("Sonido (-1=def.):"), 2, 0)
+        self.spn_cat_sound = QSpinBox(); self.spn_cat_sound.setRange(-1, 16); self.spn_cat_sound.setValue(-1); self.spn_cat_sound.valueChanged.connect(self._save_cat_style_fields)
+        gl.addWidget(self.spn_cat_sound, 2, 1)
+        gl.addWidget(QLabel("Rayo:"), 3, 0)
+        self.cmb_cat_beam = QComboBox()
+        self.cmb_cat_beam.addItem("(Tema)", None)
+        for bc in FILTER_BEAM_COLORS:
+            self.cmb_cat_beam.addItem(bc or "(Sin rayo)", bc)
+        self.cmb_cat_beam.currentIndexChanged.connect(self._save_cat_style_fields)
+        gl.addWidget(self.cmb_cat_beam, 3, 1, 1, 2)
+        lay.addWidget(grp)
+
+        brow = QHBoxLayout()
+        b_rst1 = QPushButton("↩️ Restaurar categoría")
+        b_rst1.clicked.connect(self._reset_current_cat_style)
+        b_rst_all = QPushButton("↩️ Restaurar todo el tema")
+        b_rst_all.clicked.connect(self._reset_all_cat_styles)
+        brow.addWidget(b_rst1)
+        brow.addWidget(b_rst_all)
+        lay.addLayout(brow)
+        lay.addStretch(1)
+        return page
+
+    def _load_selected_category_style(self, *_args) -> None:
+        if not hasattr(self, "cmb_cat_style"):
+            return
+        cat_k = str(self.cmb_cat_style.currentData() or "tier_s")
+        ov = self._filter_cfg.category_overrides.get(cat_k, {})
+        theme = FILTER_THEMES.get(self._filter_cfg.color_theme, FILTER_THEMES["poe2_classic"])
+        bt, bb, bbg, _beam, _ico = theme[cat_k]
+        prev = self._loading_filter_ui
+        self._loading_filter_ui = True
+        try:
+            self._paint_color_btn(self.btn_cat_txt, str(ov.get("text_hex") or ""), f"Texto {_rgba_to_hex(bt)}")
+            self._paint_color_btn(self.btn_cat_brd, str(ov.get("border_hex") or ""), f"Borde {_rgba_to_hex(bb)}")
+            self._paint_color_btn(self.btn_cat_bg, str(ov.get("bg_hex") or ""), f"Fondo {_rgba_to_hex(bbg)}")
+            self.spn_cat_font.setValue(int(ov.get("font_size") or 0))
+            self.spn_cat_sound.setValue(int(ov.get("sound_id", -1)))
+            if "beam_color" in ov:
+                bi = self.cmb_cat_beam.findData(ov["beam_color"])
+                self.cmb_cat_beam.setCurrentIndex(bi if bi >= 0 else 0)
+            else:
+                self.cmb_cat_beam.setCurrentIndex(0)
+        finally:
+            self._loading_filter_ui = prev
+
+    def _pick_cat_color(self, field_name: str) -> None:
+        cat_k = str(self.cmb_cat_style.currentData() or "tier_s")
+        ov = self._filter_cfg.category_overrides.setdefault(cat_k, {})
+        chosen = QColorDialog.getColor(QColor(str(ov.get(field_name) or "#ffd57a")), self, "Elegir color de categoría")
+        if not chosen.isValid():
+            return
+        ov[field_name] = chosen.name()
+        self._load_selected_category_style()
+        save_filter_config(self._filter_cfg.to_dict())
+        self._regenerate_filter_preview()
+
+    def _save_cat_style_fields(self, *_args) -> None:
+        if self._loading_filter_ui:
+            return
+        cat_k = str(self.cmb_cat_style.currentData() or "tier_s")
+        ov = self._filter_cfg.category_overrides.setdefault(cat_k, {})
+        f_v = self.spn_cat_font.value()
+        if f_v >= 18:
+            ov["font_size"] = f_v
+        else:
+            ov.pop("font_size", None)
+        prev_s_v = ov.get("sound_id", -1)
+        s_v = self.spn_cat_sound.value()
+        if s_v >= 0:
+            ov["sound_id"] = s_v
+            if s_v != prev_s_v and s_v > 0:
+                self._schedule_filter_sound_preview(s_v)
+        else:
+            ov.pop("sound_id", None)
+        beam_v = self.cmb_cat_beam.currentData()
+        if beam_v is not None:
+            ov["beam_color"] = beam_v
+        else:
+            ov.pop("beam_color", None)
+        if not ov:
+            self._filter_cfg.category_overrides.pop(cat_k, None)
+        save_filter_config(self._filter_cfg.to_dict())
+        self._regenerate_filter_preview()
+
+    def _reset_current_cat_style(self) -> None:
+        cat_k = str(self.cmb_cat_style.currentData() or "tier_s")
+        self._filter_cfg.category_overrides.pop(cat_k, None)
+        self._load_selected_category_style()
+        save_filter_config(self._filter_cfg.to_dict())
+        self._regenerate_filter_preview()
+
+    def _reset_all_cat_styles(self) -> None:
+        self._filter_cfg.category_overrides.clear()
+        self._load_selected_category_style()
+        save_filter_config(self._filter_cfg.to_dict())
+        self._regenerate_filter_preview()
+
+    def _build_drop_simulator_subtab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+        lay.addWidget(QLabel("Simula un drop real para comprobar si tu filtro actual lo muestra o lo oculta:"))
+        gl = QGridLayout()
+        self.txt_sim_base = QLineEdit("Midnight Dirk")
+        self.cmb_sim_class = QComboBox()
+        for c in FILTER_ITEM_CLASSES:
+            self.cmb_sim_class.addItem(c or "(Auto)", c)
+        self.cmb_sim_class.setCurrentIndex(max(0, self.cmb_sim_class.findData("Daggers")))
+        self.cmb_sim_rar = QComboBox()
+        self.cmb_sim_rar.addItems(["Normal", "Magic", "Rare", "Unique"])
+        self.cmb_sim_rar.setCurrentText("Rare")
+        self.spn_sim_ilvl = QSpinBox(); self.spn_sim_ilvl.setRange(1, 100); self.spn_sim_ilvl.setValue(78)
+        self.spn_sim_sock = QSpinBox(); self.spn_sim_sock.setRange(0, 6)
+        self.spn_sim_qual = QSpinBox(); self.spn_sim_qual.setRange(0, 30)
+        self.spn_sim_ws = QSpinBox(); self.spn_sim_ws.setRange(0, 16)
+        self.spn_sim_stack = QSpinBox(); self.spn_sim_stack.setRange(1, 50000); self.spn_sim_stack.setValue(1)
+
+        gl.addWidget(QLabel("BaseType:"), 0, 0); gl.addWidget(self.txt_sim_base, 0, 1, 1, 3)
+        gl.addWidget(QLabel("Clase:"), 1, 0); gl.addWidget(self.cmb_sim_class, 1, 1)
+        gl.addWidget(QLabel("Rareza:"), 1, 2); gl.addWidget(self.cmb_sim_rar, 1, 3)
+        gl.addWidget(QLabel("iLvl:"), 2, 0); gl.addWidget(self.spn_sim_ilvl, 2, 1)
+        gl.addWidget(QLabel("Sockets:"), 2, 2); gl.addWidget(self.spn_sim_sock, 2, 3)
+        gl.addWidget(QLabel("Calidad %:"), 3, 0); gl.addWidget(self.spn_sim_qual, 3, 1)
+        gl.addWidget(QLabel("Waystone T:"), 3, 2); gl.addWidget(self.spn_sim_ws, 3, 3)
+        gl.addWidget(QLabel("Stack:"), 4, 0); gl.addWidget(self.spn_sim_stack, 4, 1)
+        lay.addLayout(gl)
+
+        btn_run = QPushButton("🧪 Probar Drop en el Filtro")
+        btn_run.setObjectName("PrimaryBtn")
+        btn_run.clicked.connect(self._run_drop_simulator)
+        lay.addWidget(btn_run)
+
+        self.lbl_sim_result = QLabel("Pulsa 'Probar Drop' para ver el resultado.")
+        self.lbl_sim_result.setWordWrap(True)
+        self.lbl_sim_result.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_sim_result.setStyleSheet(
+            "background:#0c0d12; border:1px solid #352f24; border-radius:8px; padding:12px; color:#d6cfc2;"
+        )
+        lay.addWidget(self.lbl_sim_result)
+        lay.addStretch(1)
+        return page
+
+    def _run_drop_simulator(self) -> None:
+        sim = simulate_drop_in_filter(
+            self.txt_filter_preview.toPlainText(),
+            item_class=str(self.cmb_sim_class.currentData() or ""),
+            base_type=self.txt_sim_base.text().strip(),
+            rarity=self.cmb_sim_rar.currentText(),
+            ilvl=self.spn_sim_ilvl.value(),
+            waystone_tier=self.spn_sim_ws.value(),
+            stack_size=self.spn_sim_stack.value(),
+            sockets=self.spn_sim_sock.value(),
+            quality=self.spn_sim_qual.value(),
+        )
+        tr, tg, tb, _ = sim["text_rgb"]
+        br, bg_, bb, _ = sim["border_rgb"]
+        bgr, bgg, bgb, _ = sim["bg_rgb"]
+        badge = "✅ SE MUESTRA" if sim["action"] != "Hide" else "🚫 OCULTO"
+        extras = []
+        if sim["beam"]:
+            extras.append(f"Beam {sim['beam']}")
+        if sim["icon"]:
+            extras.append(f"Icon {sim['icon']}")
+        if sim["sound"]:
+            extras.append(f"Sound {sim['sound']}")
+        self.lbl_sim_result.setText(
+            f"<b style='font-size:13px;color:{'#4ade80' if sim['action'] != 'Hide' else '#f87171'};'>{badge}</b><br>"
+            f"<span style='color:#93c5fd;font-size:11px;'>Regla: {_esc(sim['rule_comment'])}</span><br><br>"
+            f"<div style='display:inline-block;padding:6px 14px;background:rgb({bgr},{bgg},{bgb});"
+            f"border:2px solid rgb({br},{bg_},{bb});color:rgb({tr},{tg},{tb});font-weight:700;font-size:15px;'>"
+            f"{_esc(self.txt_sim_base.text().strip() or 'Drop')}</div><br>"
+            f"<span style='color:#cfc6b6;font-size:10.5px;'>{' · '.join(extras) or 'Sin efecto/sonido'}</span>"
+        )
+
+    def _read_filter_config_from_ui(self) -> None:
+        cfg = self._filter_cfg
+        cfg.strictness = str(self.cmb_filter_strict.currentData() or "balanced")
+        cfg.color_theme = str(self.cmb_filter_theme.currentData() or "poe2_classic")
+        cfg.min_craft_ilvl = self.spn_filter_ilvl.value()
+        cfg.min_waystone_tier = self.spn_filter_ws.value()
+        cfg.min_gold_stack = self.spn_filter_gold.value()
+        cfg.min_unid_tier = self.spn_filter_unid.value()
+        cfg.sounds_enabled = self.chk_filter_sounds.isChecked()
+        cfg.sound_volume = self.sld_filter_vol.value()
+        for fname, cb in self._filter_checks.items():
+            setattr(cfg, fname, cb.isChecked())
+        cfg.custom_highlight_bases = [x.strip() for x in self.txt_filter_custom_show.text().split(",") if x.strip()]
+        cfg.custom_hide_bases = [x.strip() for x in self.txt_filter_custom_hide.text().split(",") if x.strip()]
+
+    def _on_filter_preset_changed(self, _idx: int = 0) -> None:
+        if self._loading_filter_ui:
+            return
+        preset = str(self.cmb_filter_strict.currentData() or "balanced")
+        self._filter_cfg.apply_preset(preset)
+        self._apply_filter_config_to_ui()
+        save_filter_config(self._filter_cfg.to_dict())
+        self._regenerate_filter_preview()
+
+    def _schedule_filter_sound_preview(self, sound_id: int = 1) -> None:
+        if self._loading_filter_ui:
+            return
+        vol = self.sld_filter_vol.value() if hasattr(self, "sld_filter_vol") else int(self._filter_cfg.sound_volume)
+        if not self.chk_filter_sounds.isChecked() or vol <= 0:
+            return
+        self._pending_filter_sound_id = max(1, min(16, int(sound_id or 1)))
+        self._filter_sound_preview_timer.start()
+
+    def _play_pending_filter_sound(self) -> None:
+        vol = self.sld_filter_vol.value() if hasattr(self, "sld_filter_vol") else int(self._filter_cfg.sound_volume)
+        if vol <= 0 or not self.chk_filter_sounds.isChecked():
+            return
+        play_sample_sound(vol / 300.0, sound_id=self._pending_filter_sound_id, kind="filter")
+
+    def _play_test_filter_sound(self) -> None:
+        vol = self.sld_filter_vol.value() if hasattr(self, "sld_filter_vol") else int(self._filter_cfg.sound_volume)
+        if vol <= 0:
+            self.lbl_filter_status.setText("🔇 Volumen en 0/300 (silencio).")
+            return
+        play_sample_sound(vol / 300.0, sound_id=1, kind="filter")
+
+    def _on_filter_sounds_toggled(self, checked: bool) -> None:
+        if self._loading_filter_ui:
+            return
+        self._on_filter_control_changed()
+        if checked and self.sld_filter_vol.value() > 0:
+            self._schedule_filter_sound_preview(sound_id=1)
+
+    def _on_filter_vol_changed(self, value: int) -> None:
+        if hasattr(self, "lbl_filter_vol"):
+            self.lbl_filter_vol.setText(f"{value}/300" if value > 0 else "Silencio")
+        if self._loading_filter_ui:
+            return
+        self._on_filter_control_changed()
+        if value > 0 and self.chk_filter_sounds.isChecked():
+            self._schedule_filter_sound_preview(sound_id=1)
+
+    def _schedule_filter_save_and_preview(self) -> None:
+        if hasattr(self, "_filter_save_timer"):
+            self._filter_save_timer.start()
+        else:
+            self._flush_filter_preview_and_save()
+
+    def _flush_filter_preview_and_save(self) -> None:
+        save_filter_config(self._filter_cfg.to_dict(), character_name=self._active_filter_char)
+        self._regenerate_filter_preview()
+
+    def flush_pending_filter_save(self) -> None:
+        if hasattr(self, "_filter_save_timer") and self._filter_save_timer.isActive():
+            self._filter_save_timer.stop()
+            save_filter_config(self._filter_cfg.to_dict(), character_name=self._active_filter_char)
+
+    def _on_filter_control_changed(self, *_args) -> None:
+        if self._loading_filter_ui:
+            return
+        self._read_filter_config_from_ui()
+        if hasattr(self, "_load_selected_category_style"):
+            self._load_selected_category_style()
+        self._schedule_filter_save_and_preview()
+
+    def _filter_check_all(self) -> None:
+        self._loading_filter_ui = True
+        try:
+            for fname, cb in self._filter_checks.items():
+                val = (fname != "hide_normal_magic_junk")
+                cb.setChecked(val)
+                setattr(self._filter_cfg, fname, val)
+        finally:
+            self._loading_filter_ui = False
+        save_filter_config(self._filter_cfg.to_dict())
+        self._regenerate_filter_preview()
+
+    def _import_extra_filter_rules(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Importar reglas extra desde otro .filter", str(detect_poe2_filter_dir()), "PoE 2 Filter (*.filter);;Todos (*.*)"
+        )
+        if not path:
+            return
+        try:
+            raw = Path(path).read_text(encoding="utf-8", errors="ignore")
+            raw, cleaned_notes = sanitize_legacy_poe2_filter_text(raw)
+            ok, warns, cnt = validate_poe2_filter_text(raw)
+            self._filter_cfg.extra_raw_rules = raw.strip()[:25000]
+            save_filter_config(self._filter_cfg.to_dict())
+            self._regenerate_filter_preview()
+            clean_msg = f" (Limpiado: {', '.join(cleaned_notes)})" if cleaned_notes else ""
+            self.lbl_filter_status.setText(
+                f"✅ Importadas {cnt} reglas desde <code>{_esc(Path(path).name)}</code>"
+                + clean_msg
+                + (f" ({len(warns)} avisos)." if not ok else ".")
+            )
+        except OSError as exc:
+            QMessageBox.warning(self, "Importar .filter", f"No se pudo leer el archivo:\n{exc}")
+
+    def _clear_extra_filter_rules(self) -> None:
+        self._filter_cfg.extra_raw_rules = ""
+        save_filter_config(self._filter_cfg.to_dict())
+        self._regenerate_filter_preview()
+        self.lbl_filter_status.setText("🗑️ Reglas extra eliminadas.")
+
+    def _regenerate_filter_preview(self) -> None:
+        txt = generate_poe2_loot_filter(self._last_build, config=self._filter_cfg)
+        self.txt_filter_preview.setPlainText(txt)
+        ok, warns, count = validate_poe2_filter_text(txt)
+        if ok:
+            self.lbl_filter_validation.setText(
+                f"✅ Sintaxis PoE 2 válida · <b>{count}</b> reglas activas"
+                + (f" · <span style='color:#93c5fd;'>Extras importados</span>" if self._filter_cfg.extra_raw_rules.strip() else "")
+            )
+            self.lbl_filter_validation.setStyleSheet("color:#6ee7b7; font-size:11px; font-weight:700;")
+        else:
+            self.lbl_filter_validation.setText(
+                f"⚠️ {len(warns)} aviso(s) de sintaxis ({count} reglas): {_esc(warns[0])}"
+            )
+            self.lbl_filter_validation.setStyleSheet("color:#fbbf24; font-size:11px; font-weight:700;")
+        self._render_visual_filter_samples()
+
+    def _render_visual_filter_samples(self) -> None:
+        if not hasattr(self, "filter_vis_lay"):
+            return
+        _clear_layout(self.filter_vis_lay)
+        samples = get_filter_preview_samples(self._filter_cfg, self._last_build)
+        for sp in samples:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            cat = QLabel(f"<span style='color:#9e9688;font-size:10.5px;'>{_esc(sp['category'])}</span>")
+            cat.setFixedWidth(122)
+            cat.setStyleSheet("border: none; background: transparent;")
+            cat.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            row.addWidget(cat)
+
+            plate = QFrame()
+            if sp["visible"]:
+                tr, tg, tb, ta = sp["text_rgb"]
+                br, bg_, bb, ba = sp["border_rgb"]
+                bgr, bgg, bgb, bga = sp["bg_rgb"]
+                fpx = max(11, min(19, int(round(sp["font_size"] * 0.42))))
+                plate.setStyleSheet(
+                    f".QFrame {{ background: rgba({bgr},{bgg},{bgb},{bga}); "
+                    f"border: 1.5px solid rgba({br},{bg_},{bb},{ba}); border-radius: 3px; }}"
+                )
+                pl = QHBoxLayout(plate)
+                pl.setContentsMargins(10, 4, 10, 4)
+                pl.setSpacing(6)
+                txt_lbl = QLabel(_esc(sp["label"]))
+                txt_lbl.setStyleSheet(
+                    f"color: rgba({tr},{tg},{tb},{ta}); font-size:{fpx}px; font-weight:700; border:none; background:transparent;"
+                )
+                pl.addWidget(txt_lbl)
+                row.addWidget(plate)
+
+                if sp["beam"]:
+                    ml = QLabel(f"<span style='color:#cfc6b6;font-size:10px;'>Beam {_esc(sp['beam'])}</span>")
+                    ml.setStyleSheet("border: none; background: transparent;")
+                    row.addWidget(ml)
+                if sp["sound"]:
+                    sid = int(sp.get("sound_id", 1) or 1)
+                    btn_snd = QPushButton("🔊")
+                    btn_snd.setFixedSize(26, 22)
+                    btn_snd.setToolTip(f"Escuchar alerta de ejemplo (Sound {sid})")
+                    btn_snd.setStyleSheet("font-size:10.5px; padding:0px;")
+                    btn_snd.clicked.connect(
+                        lambda _=False, s_id=sid: play_sample_sound(
+                            max(0.0, self._filter_cfg.sound_volume / 300.0),
+                            sound_id=s_id,
+                            kind="filter",
+                        )
+                    )
+                    row.addWidget(btn_snd)
+            else:
+                plate.setStyleSheet(
+                    ".QFrame { background: rgba(18,18,22,140); border: 1px dashed #3b3740; border-radius: 3px; }"
+                )
+                pl = QHBoxLayout(plate)
+                pl.setContentsMargins(10, 3, 10, 3)
+                txt_lbl = QLabel(f"<s style='color:#6b7280;'>{_esc(sp['label'])}</s> <span style='color:#ef4444;font-size:10px;'>[OCULTO]</span>")
+                txt_lbl.setStyleSheet("border:none; background:transparent; font-size:11px;")
+                pl.addWidget(txt_lbl)
+                row.addWidget(plate)
+            row.addStretch(1)
+            self.filter_vis_lay.addLayout(row)
+        self.filter_vis_lay.addStretch(1)
+
+    def _default_filter_path(self) -> Path:
+        target_dir = detect_poe2_filter_dir()
+        bname = (self._last_build.title if self._last_build else "Build")[:24]
+        safe = "".join(c for c in bname if c.isalnum() or c in ("-", "_")).strip() or "Build"
+        return target_dir / f"PoE2Companion_{safe}.filter"
+
+    def _confirm_filter_valid(self, filter_text: str) -> bool:
+        ok, warns, _cnt = validate_poe2_filter_text(filter_text)
+        if ok:
+            return True
+        sample = "\n".join(f"• {w}" for w in warns[:3])
+        if len(warns) > 3:
+            sample += f"\n• ... y {len(warns) - 3} aviso(s) más."
+        ans = QMessageBox.question(
+            self,
+            "Avisos de sintaxis del filtro",
+            f"El filtro tiene avisos que podrían impedir que PoE 2 lo cargue:\n\n{sample}\n\n¿Guardar igualmente?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
+
+    def _install_filter_one_click(self) -> None:
+        self.flush_pending_filter_save()
+        self._regenerate_filter_preview()
+        txt = self.txt_filter_preview.toPlainText()
+        if not self._confirm_filter_valid(txt):
+            return
+        dest = self._default_filter_path()
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(txt, encoding="utf-8")
+            self.lbl_filter_status.setText(
+                f"✅ <b>Instalado en PoE 2:</b> <code>{_esc(str(dest))}</code> — En PoE 2: Opciones → Juego → Recargar filtro."
+            )
+        except OSError as exc:
+            QMessageBox.warning(self, "Instalar filtro", f"No se pudo guardar en {dest}:\n{exc}")
+
+    def _open_poe2_filter_dir(self) -> None:
+        d = detect_poe2_filter_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(d))
+        except Exception:
+            self.lbl_filter_status.setText(f"Carpeta: <code>{_esc(str(d))}</code>")
+
+    def _copy_filter_text(self) -> None:
+        self.flush_pending_filter_save()
+        self._regenerate_filter_preview()
+        if QApplication.instance():
+            QApplication.clipboard().setText(self.txt_filter_preview.toPlainText())
+        self.lbl_filter_status.setText("✅ Filtro copiado al portapapeles.")
+
+    def _save_filter_file(self) -> None:
+        self.flush_pending_filter_save()
+        self._regenerate_filter_preview()
+        txt = self.txt_filter_preview.toPlainText()
+        if not self._confirm_filter_valid(txt):
+            return
+        default_path = self._default_filter_path()
+        default_path.parent.mkdir(parents=True, exist_ok=True)
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Guardar filtro de loot para Path of Exile 2",
+            str(default_path),
+            "PoE 2 Loot Filter (*.filter)",
+        )
+        if not path:
+            return
+        Path(path).write_text(txt, encoding="utf-8")
+        self.lbl_filter_status.setText(f"✅ Guardado en: <code>{_esc(path)}</code> (actívalo en Opciones → Juego en PoE 2).")

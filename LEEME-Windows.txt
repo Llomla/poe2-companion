@@ -1,0 +1,60 @@
+PoE 2 Companion (Windows)
+=========================
+
+Esta app es SOLO para Windows 10/11 (64-bit). No funciona en macOS/Linux/Android/iOS.
+
+Cómo usar (ZIP/EXE)
+-------------------
+1. Descomprime TODO el ZIP en una carpeta normal (por ejemplo Escritorio o Documentos).
+   - No ejecutes el .exe desde dentro del ZIP.
+2. Abre PoE2Companion.exe.
+3. En Path of Exile 2 usa modo "Windowed Fullscreen / Ventana sin bordes" para que el overlay se vea encima.
+
+No necesitas instalar Python.
+
+Qué hace (transparencia)
+------------------------
+- NO lee memoria del juego y NO modifica archivos de Path of Exile 2.
+- Lee Client.txt (log del juego) para detectar personaje/zona/pasivas.
+- Usa portapapeles (Ctrl+C) cuando tú pulsas F9/F10 para evaluar objetos.
+- OCR pasivo opcional: captura local del tooltip en pantalla (Windows.Media.Ocr) cuando el cursor se queda quieto; no envía teclas al juego.
+- Hotkeys globales: F7/F8/F9/F10 y Alt+P (solo cuando PoE2 o la app están en primer plano).
+- Modo Overlay Completo sin Alt-Tab: la app entera (Árbol Pasivo 1:1, Crafteo, Mercado, Personaje, Builds y Ajustes) puede flotar encima de PoE 2 en 3 modos: Minimizado (Mini-HUD), Expandido Flotante (◱) o Pantalla Completa Superpuesta (⛶). Pulsa F7 para ocultar la App Completa (o el Mini-HUD) y volver a abrirla en la misma pestaña y modo; Alt+P alterna entre la App Completa y el Mini-HUD, y Esc o "🎮 Juego" vuelven al juego al instante.
+- Cómo leer la build: en Inicio, la tarjeta "TU BUILD EN 30 SEGUNDOS" responde qué subir, qué combo usar, qué gemas tienes y qué equipo priorizar. Debajo, pestañas por necesidad (Árbol, Gemas, Equipo, Cómo jugar, Decisiones, Mecánicas). En el Overlay (F7), la línea "AHORA" muestra prioridades en orden: 1) atributos que busca la build, 2) objetos/equipamiento, 3) habilidades siguientes. El árbol de pasivas no va en el F7: se abre con el botón del mapa en su visor 1:1 con "Siguiente paso" y "Build Completa".
+- Importación Mobalytics: abre una ventana visible (WebView2) y solo captura cuando tú pulsas el botón. El botón "⚡ Re-sincronizar desde Mobalytics" vuelve a leer la URL; elige "Reemplazar etapas" para actualizar también los nodos del árbol y la ascendencia real (por ejemplo, Assassin → Infiltrator).
+- Mercado/precios: consulta APIs oficiales de PoE2. Busca por ATRIBUTOS, no por nombre/base (ej.: `spirit>=20 spell_gems>=2 all_attr>=10`), igual que el mercado de PoE; el mismo atributo puede aparecer en varios tipos de objeto. Los atributos de tu build activa se priorizan. Al tasar con F9 se guarda el tipo de ranura: un anillo se compara solo con anillos con atributos parecidos. Incluye Watchlist guardada con revisión en lote ("🔄 Revisar") y conversor en vivo Divine/Chaos/Exalted.
+- Crafteo y Reforjas: simulador interactivo 100% offline con iconos reales de PoE 2 (orbes, Greater/Perfect, esencias, presagios con vista previa de Omen of Whittling, runas, catalysts, emociones destiladas y Waystones T15 con alerta de peligro). Permite importar piezas F10, guardar proyectos en disco (data/crafting_projects.json), simular ×50, seguir recetas para tu build y probar Reforjas (3→1) / Desguace.
+- Personaje y Sesión: Paperdoll visual de 10 ranuras con barras de resistencias al 75%, tracker en vivo de mapas/hora/muertes/susurros desde Client.txt, generador de Loot Filter (.filter) personalizado, Cola de Trade con respuestas /whisper en 1 clic, Generador Regex PoE 2 (Waystones/vendedores/build), Chuleta PoE 2 (Instill/Emociones, Trials y Jefes Pinnacle) y códigos portables POE2B1:... para compartir builds en 1 clic.
+- Comodidad In-Game adicional: detector instantáneo de Waystones peligrosas al apuntar con F9/Ctrl+C, Buscador Universal (Ctrl+K), cambio rápido de pestañas (1-7), Barra 1-Línea para farmear (▬), Modo Calco en el Árbol 1:1 (👁️ Calco) y avisos discretos de cambio de fase o bonos de zona sin robar foco.
+
+Requisitos / si algo falla
+--------------------------
+- WebView2 Runtime (Microsoft Edge): necesario para la captura de Mobalytics.
+  Si falta, la app lo avisará y puedes instalarlo desde:
+  https://go.microsoft.com/fwlink/p/?LinkId=2124703
+- OCR pasivo: requiere Windows 10/11 con Windows.Media.Ocr/PowerShell disponible.
+  Si no está disponible, desactívalo; F9/F10 manuales siguen funcionando.
+- Atajos F9/F10/F7/F8: si otra app los usa, la app avisará; cambia la tecla o usa los botones.
+- Client.txt: si no se detecta, selecciónalo en Ajustes.
+- Daño buscado: se detecta de la build; si tu build es híbrida o no se detecta, fíjalo en Ajustes (`Daño buscado (override)`).
+- Anillos: la alerta compara contra los dos anillos que hayas fijado con F10.
+- Inventario por lotes: activa "Modo lote inventario" en el Tasador, abre tu inventario en PoE2 y pulsa F10 (o Ctrl+C) sobre cada objeto para guardarlo. Luego F9 comparará contra ese inventario guardado. El panel muestra la lista guardada. Por seguridad el modo se apaga al cambiar de personaje o tras ~1 min sin PoE2 activo, y mientras esté activo Ctrl+C guarda (no evalúa).
+
+Privacidad
+----------
+- POESESSID es opcional y se guarda cifrado con DPAPI de Windows para tu usuario (no en texto plano).
+- Los datos de builds/personajes/ajustes/proyectos de crafteo se guardan en la carpeta data/ junto a la app (o en %LOCALAPPDATA%\PoE2Companion\data si no hay permisos).
+- No compartas data/, settings.json, crafting_projects.json ni logs: pueden contener datos personales.
+
+Si Windows Defender / SmartScreen avisa
+---------------------------------------
+Puede ser un falso positivo común en apps PyInstaller sin firma digital.
+- Verifica el SHA256 del ZIP/EXE con SHA256SUMS.txt (Get-FileHash).
+- Descarga solo desde la fuente oficial del proyecto.
+- No ejecutes el programa si el hash no coincide.
+- Puedes reportar el falso positivo a Microsoft Security Intelligence.
+
+Soporte rápido
+--------------
+Usa el botón "Diagnóstico del sistema" en Ajustes para ver WebView2/OCR/atajos/Client.txt.
+Los logs de importación (si fallan) quedan en data/logs/.

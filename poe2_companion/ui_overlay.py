@@ -132,6 +132,7 @@ from .item_evaluator import (
     DetailedItem,
     ItemEvaluationReport,
     SlotUpgradeComparison,
+    detect_dont_undersell_warning,
     detect_high_value_mods,
     format_affix_summary_badge,
     format_build_damage_types,
@@ -584,8 +585,10 @@ class UpgradeAlertPopup(QWidget):
             self.lbl_reason.hide()
 
         affix_badge = format_affix_summary_badge(item)
-        if affix_badge:
-            self.lbl_affix_summary.setText(_esc(affix_badge))
+        dont_undersell = detect_dont_undersell_warning(item)
+        affix_parts = [p for p in (affix_badge, dont_undersell) if p]
+        if affix_parts:
+            self.lbl_affix_summary.setText("<br>".join(_esc(p) for p in affix_parts))
             self.lbl_affix_summary.show()
         else:
             self.lbl_affix_summary.hide()
@@ -777,6 +780,9 @@ def classify_f9_verdict(
             return ("✅ MEJORA / MUY BUENO", "#86efac", "#064e3b")
         if getattr(report, "best_alt_fit", None) is not None:
             return ("💡 GUARDAR PARA OTRO PJ", "#93c5fd", "#0c2d48")
+        if ex_hint < 5.0 and getattr(report, "item", None) is not None:
+            if detect_dont_undersell_warning(report.item):
+                return ("💎 NO LO REGALES — Crafteable / T1-T2", "#fde047", "#422006")
     if ex_hint >= 2.0:
         return ("💰 VENDIBLE", "#fcd34d", "#3b2307")
     return ("🗑️ NPC / DESENCANTAR", "#cbd5e1", "#1e293b")
@@ -1085,6 +1091,9 @@ class PriceCheckToastPopup(QWidget):
         affix_badge = format_affix_summary_badge(it)
         if affix_badge:
             parts.append(f"<span style='color:#93c5fd;font-size:10.5px;'>{_esc(affix_badge)}</span>")
+        dont_undersell = detect_dont_undersell_warning(it)
+        if dont_undersell:
+            parts.append(f"<b style='color:#fde047;font-size:10.5px;'>{_esc(dont_undersell)}</b>")
         if report.best_alt_fit:
             bf = report.best_alt_fit
             who = bf.character_name or bf.build_title[:20]
@@ -1390,6 +1399,8 @@ class InGameOverlayWindow(QWidget):
         on_auto_hide_blur_toggled: Optional[Callable[[bool], None]] = None,
         on_reset_all_windows: Optional[Callable[[], None]] = None,
         on_open_slot_in_forge: Optional[Callable[[str], None]] = None,
+        on_craft_perfect_slot: Optional[Callable[[str, dict], None]] = None,
+        on_preset_changed: Optional[Callable[[str], None]] = None,
     ) -> None:
         super().__init__(None)
         self.on_step_stage = on_step_stage
@@ -1417,6 +1428,9 @@ class InGameOverlayWindow(QWidget):
         self.on_auto_hide_blur_toggled = on_auto_hide_blur_toggled
         self.on_reset_all_windows = on_reset_all_windows
         self.on_open_slot_in_forge = on_open_slot_in_forge
+        self.on_craft_perfect_slot = on_craft_perfect_slot
+        self.on_preset_changed = on_preset_changed
+        self._active_preset: str = "campaign"
         self._suppress_size_persist: bool = False
 
         self._drag_offset: Optional[QPoint] = None
@@ -1570,11 +1584,16 @@ class InGameOverlayWindow(QWidget):
         b_st_ho.setToolTip("Ir al Hideout (/hideout)")
         b_st_ho.clicked.connect(self._handle_go_hideout_clicked)
         s_lay.addWidget(b_st_ho)
-        b_st_norm = QPushButton("◫")
+        b_st_norm = QPushButton("📖")
         b_st_norm.setFixedSize(24, 22)
-        b_st_norm.setToolTip("Volver al Mini-HUD Normal")
-        b_st_norm.clicked.connect(lambda: self.set_view_mode("normal"))
+        b_st_norm.setToolTip("Preset Campaña — volver al Mini-HUD completo")
+        b_st_norm.clicked.connect(lambda: self.apply_overlay_preset("campaign"))
         s_lay.addWidget(b_st_norm)
+        b_st_trade = QPushButton("💰")
+        b_st_trade.setFixedSize(24, 22)
+        b_st_trade.setToolTip("Preset Alijo / Trade — ocultar HUD (dejar F9 y susurros)")
+        b_st_trade.clicked.connect(lambda: self.apply_overlay_preset("trade"))
+        s_lay.addWidget(b_st_trade)
         b_st_full = QPushButton("⛶")
         b_st_full.setFixedSize(24, 22)
         b_st_full.setToolTip("Abrir App Completa Superpuesta")
@@ -1641,6 +1660,18 @@ class InGameOverlayWindow(QWidget):
         self.btn_mini_more.setToolTip("Más acciones: App completa, Árbol, Escanear, Esquinas, Bloquear, Opacidad y Apagar")
         self.btn_mini_more.setFixedWidth(26)
         self.mini_more_menu = QMenu(self)
+        self._preset_actions: dict[str, object] = {}
+        for p_key, p_lbl in (
+            ("campaign", "📖 Preset: Campaña (guía completa)"),
+            ("farming", "⚡ Preset: Farmeo (barra 1-línea)"),
+            ("trade", "💰 Preset: Alijo / Trade (solo F9 y susurros)"),
+        ):
+            pa = self.mini_more_menu.addAction(p_lbl)
+            pa.setCheckable(True)
+            pa.setChecked(p_key == self._active_preset)
+            pa.triggered.connect(lambda _=False, pk=p_key: self.apply_overlay_preset(pk))
+            self._preset_actions[p_key] = pa
+        self.mini_more_menu.addSeparator()
         act_full = self.mini_more_menu.addAction("⛶ App Completa Superpuesta (Alt+P)")
         act_full.triggered.connect(self._handle_open_full_app_clicked)
         act_tree = self.mini_more_menu.addAction("🗺️ Árbol Pasivo 1:1")
@@ -2082,6 +2113,11 @@ class InGameOverlayWindow(QWidget):
                 if self.on_open_slot_in_forge
                 else None
             ),
+            on_craft_perfect_slot=(
+                (lambda sk, rec: self.on_craft_perfect_slot(sk, rec))
+                if self.on_craft_perfect_slot
+                else None
+            ),
             on_paste_my_slot=lambda sk: self.on_paste_equipped_item(sk) if self.on_paste_equipped_item else None,
         )
         pd_scroll = QScrollArea()
@@ -2325,6 +2361,34 @@ class InGameOverlayWindow(QWidget):
     @property
     def view_mode(self) -> str:
         return self._view_mode
+
+    def apply_overlay_preset(self, preset: str, emit_callback: bool = True) -> str:
+        p = str(preset or "campaign").strip().lower()
+        if p not in ("campaign", "farming", "trade"):
+            p = "campaign"
+        self._active_preset = p
+        for pk, act in getattr(self, "_preset_actions", {}).items():
+            try:
+                act.setChecked(pk == p)
+            except Exception:
+                pass
+        if p == "campaign":
+            self.apply_section_visibility({
+                "stage_bar": True,
+                "next_passive": True,
+                "tabs_body": True,
+                "farming_strip": True,
+            })
+            self.set_view_mode("normal")
+            self.show()
+        elif p == "farming":
+            self.set_view_mode("strip")
+            self.show()
+        elif p == "trade":
+            self.hide()
+        if emit_callback and self.on_preset_changed is not None:
+            self.on_preset_changed(p)
+        return p
 
     def set_view_mode(self, mode: str) -> None:
         if mode not in ("strip", "compact", "normal", "expanded"):

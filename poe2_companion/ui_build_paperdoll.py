@@ -561,6 +561,8 @@ class _PaperdollSlotTile(QFrame):
             a_mkt = menu.addAction("🔍 Buscar en Mercado")
             a_mkt.triggered.connect(lambda: self.on_action("market", self.slot_key, self._rec))
             if self.slot_key in EQUIPMENT_SLOT_LABELS:
+                a_perf = menu.addAction("✨ Guía para armar este ítem")
+                a_perf.triggered.connect(lambda: self.on_action("perfect_craft", self.slot_key, self._rec))
                 a_forge = menu.addAction("⚒️ Abrir en la Forja")
                 a_forge.triggered.connect(lambda: self.on_action("forge", self.slot_key, self._rec))
                 a_paste = menu.addAction("📋 Pegar mi pieza aquí (Ctrl+C)")
@@ -579,6 +581,7 @@ class BuildGearPaperdollWidget(QWidget):
         on_select_stage: Optional[Callable[[str], None]] = None,
         on_search_slot: Optional[Callable[[str, dict[str, Any]], None]] = None,
         on_open_slot_in_forge: Optional[Callable[[str, Optional[dict]], None]] = None,
+        on_craft_perfect_slot: Optional[Callable[[str, dict[str, Any]], None]] = None,
         on_paste_my_slot: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
@@ -589,6 +592,7 @@ class BuildGearPaperdollWidget(QWidget):
         self.on_select_stage = on_select_stage
         self.on_search_slot = on_search_slot
         self.on_open_slot_in_forge = on_open_slot_in_forge
+        self.on_craft_perfect_slot = on_craft_perfect_slot
         self.on_paste_my_slot = on_paste_my_slot
 
         self._tooltip_win = _PaperdollHoverTooltip()
@@ -700,6 +704,8 @@ class BuildGearPaperdollWidget(QWidget):
     def _on_tile_action(self, action: str, slot_key: str, rec: dict[str, Any]) -> None:
         if action == "market" and self.on_search_slot:
             self.on_search_slot(slot_key, rec)
+        elif action == "perfect_craft" and self.on_craft_perfect_slot:
+            self.on_craft_perfect_slot(slot_key, rec)
         elif action == "forge" and self.on_open_slot_in_forge:
             eq = (self._last_char.equipped_items or {}).get(slot_key) if self._last_char else None
             self.on_open_slot_in_forge(slot_key, eq)

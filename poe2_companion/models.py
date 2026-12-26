@@ -222,6 +222,8 @@ class CharacterState:
     campaign_completed_keys: list[str] = field(default_factory=list)
     owned_gems: list[str] = field(default_factory=list)
     owned_uniques: list[str] = field(default_factory=list)
+    active_spirit_buffs: list[str] = field(default_factory=list)
+    atlas_progress: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -240,6 +242,12 @@ class CharacterState:
             "campaign_completed_keys": [str(x) for x in self.campaign_completed_keys if str(x).strip()][:500],
             "owned_gems": [str(x).strip() for x in self.owned_gems if str(x).strip()][:300],
             "owned_uniques": [str(x).strip() for x in self.owned_uniques if str(x).strip()][:200],
+            "active_spirit_buffs": [str(x).strip() for x in self.active_spirit_buffs if str(x).strip()][:80],
+            "atlas_progress": {
+                str(k).strip(): max(0, int(v))
+                for k, v in (self.atlas_progress or {}).items()
+                if str(k).strip()
+            },
         }
 
     @classmethod
@@ -265,6 +273,16 @@ class CharacterState:
         owned_gems = [str(x).strip() for x in raw_gems if str(x).strip()] if isinstance(raw_gems, list) else []
         raw_uniques = data.get("owned_uniques")
         owned_uniques = [str(x).strip() for x in raw_uniques if str(x).strip()] if isinstance(raw_uniques, list) else []
+        raw_buffs = data.get("active_spirit_buffs")
+        active_buffs = [str(x).strip() for x in raw_buffs if str(x).strip()] if isinstance(raw_buffs, list) else []
+        raw_atlas = data.get("atlas_progress")
+        atlas_prog: dict[str, int] = {}
+        if isinstance(raw_atlas, dict):
+            for ak, av in raw_atlas.items():
+                try:
+                    atlas_prog[str(ak).strip()] = max(0, int(av))
+                except (TypeError, ValueError):
+                    continue
         return cls(
             name=str(data.get("name", "Exiliado")),
             class_or_ascendancy=str(data.get("class_or_ascendancy", "")),
@@ -281,4 +299,6 @@ class CharacterState:
             campaign_completed_keys=campaign[:500],
             owned_gems=owned_gems[:300],
             owned_uniques=owned_uniques[:200],
+            active_spirit_buffs=active_buffs[:80],
+            atlas_progress=atlas_prog,
         )

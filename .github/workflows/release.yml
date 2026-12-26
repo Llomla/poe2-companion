@@ -1,0 +1,49 @@
+name: Build & Release Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -p "test_*.py"
+      - name: Build Windows executable
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean PoE2Companion.spec
+          if (Test-Path "dist\PoE2Companion\data") { Remove-Item "dist\PoE2Companion\data" -Recurse -Force }
+          Compress-Archive -Path "dist\PoE2Companion" -DestinationPath "dist\PoE2Companion-Windows.zip" -Force
+          $hash = (Get-FileHash -Path "dist\PoE2Companion-Windows.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  PoE2Companion-Windows.zip" | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding UTF8 -NoNewline
+      - name: Upload Release Assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "dist\PoE2Companion-Windows.zip" "dist\SHA256SUMS.txt" --clobber
+          } else {
+            gh release create $tag "dist\PoE2Companion-Windows.zip" "dist\SHA256SUMS.txt" --title "PoE 2 Companion $tag" --generate-notes --latest
+          }

@@ -204,6 +204,11 @@ class DetailedItem:
     open_prefixes: int = 0
     open_suffixes: int = 0
     has_advanced_mod_info: bool = False
+    quality: int = 0
+    quality_known: bool = False
+    sockets_total: int = 0
+    sockets_filled: int = 0
+    sockets_known: bool = False
 
     @property
     def is_weapon(self) -> bool:
@@ -348,6 +353,34 @@ def parse_detailed_clipboard_item(clipboard_text: str) -> Optional[DetailedItem]
     if unidentified and len(title_lines) == 1 and rarity == "Unique":
         name = ""
     corrupted = bool(re.search(r"^(?:Corrupted|Corrupto)$", txt, re.IGNORECASE | re.MULTILINE))
+
+    # Calidad y engarces (para detectar mejoras gratis en Mi Equipo)
+    m_qual = re.search(r"^(?:Item\s+)?(?:Quality|Calidad):[ \t]*\+?(\d+)\s*%", txt, re.IGNORECASE | re.MULTILINE)
+    if m_qual:
+        quality = int(m_qual.group(1))
+        quality_known = True
+    else:
+        quality = 0
+        quality_known = bool(
+            not unidentified
+            and len(txt.splitlines()) >= 4
+            and (norm_class in WEAPON_CLASSES or norm_class in ARMOUR_CLASSES)
+        )
+
+    m_sock = re.search(r"^(?:Sockets|Engastes):[ \t]*([^\r\n]+)", txt, re.IGNORECASE | re.MULTILINE)
+    if m_sock:
+        sock_line = m_sock.group(1).strip()
+        sockets_total = len(re.findall(r"\b[SRGBW]\b", sock_line, re.IGNORECASE))
+        sockets_known = True
+    else:
+        sockets_total = 0
+        sockets_known = bool(
+            not unidentified
+            and len(txt.splitlines()) >= 4
+            and (norm_class in WEAPON_CLASSES or norm_class in ARMOUR_CLASSES)
+        )
+    rune_lines_count = len(re.findall(r"\((?:rune|soul core|runa|núcleo de alma)\)", txt, re.IGNORECASE))
+    sockets_filled = min(sockets_total, rune_lines_count) if sockets_total > 0 else 0
 
     # Extraer líneas de modificadores (filtrando línea a línea para no perder mods que compartan bloque con metadatos)
     mod_lines: list[str] = []
@@ -543,6 +576,11 @@ def parse_detailed_clipboard_item(clipboard_text: str) -> Optional[DetailedItem]
         open_prefixes=open_prefixes,
         open_suffixes=open_suffixes,
         has_advanced_mod_info=has_adv_info,
+        quality=quality,
+        quality_known=quality_known,
+        sockets_total=sockets_total,
+        sockets_filled=sockets_filled,
+        sockets_known=sockets_known,
     )
 
 
@@ -1470,6 +1508,91 @@ def detect_high_value_mods(item: DetailedItem) -> list[str]:
     return badges[:4]
 
 
+def detect_dont_undersell_warning(item: DetailedItem) -> str:
+    """Detecta raros con alto potencial de crafteo/venta para no regalarlos."""
+    if item is None or item.unidentified or item.rarity != "Rare":
+        return ""
+    open_p = int(getattr(item, "open_prefixes", 0) or 0)
+    open_s = int(getattr(item, "open_suffixes", 0) or 0)
+    open_total = open_p + open_s
+    if getattr(item, "has_advanced_mod_info", False):
+        seen_slots: set[tuple[str, str, int]] = set()
+        high_t = 0
+        for af in getattr(item, "affixes", []) or []:
+            if af.kind not in ("prefix", "suffix") or af.tier not in (1, 2):
+                continue
+            sig = (af.kind, af.name or af.text, af.tier)
+            if sig in seen_slots:
+                continue
+            seen_slots.add(sig)
+            high_t += 1
+        if (high_t >= 2 and open_total >= 1) or high_t >= 3:
+            slot_bits: list[str] = []
+            if open_p > 0:
+                slot_bits.append(f"{open_p} Prefijo{'s' if open_p > 1 else ''}")
+            if open_s > 0:
+                slot_bits.append(f"{open_s} Sufijo{'s' if open_s > 1 else ''}")
+            open_txt = f" + {' y '.join(slot_bits)} libre" if slot_bits else ""
+            return f"💎 NO LO REGALES: {high_t} mods T1/T2{open_txt} — alto potencial de crafteo/venta"
+        return ""
+
+    hv = detect_high_value_mods(item)
+    if len(hv) >= 2 and open_total >= 1:
+        return "💎 NO LO REGALES: 2+ mods clave + hueco abierto para craftear (pulsa Ctrl+Alt+C para confirmar Tiers)"
+    return ""
+
+
+def detect_free_gear_upgrades(char: Optional[CharacterState]) -> list[dict[str, str]]:
+    """Detecta piezas equipadas no corruptas con <20% de calidad o engarces vacíos/faltantes."""
+    if char is None:
+        return []
+    eq = dict(getattr(char, "equipped_items", {}) or {})
+    alerts: list[dict[str, str]] = []
+    check_slots = ("weapon", "offhand", "helmet", "chest", "gloves", "boots")
+    for slot_key in check_slots:
+        entry = eq.get(slot_key)
+        if not isinstance(entry, dict):
+            continue
+        if bool(entry.get("corrupted", False)):
+            continue
+        slot_lbl = EQUIPMENT_SLOT_LABELS.get(slot_key, slot_key.upper())
+        ic_low = str(entry.get("item_class") or "").lower()
+        if bool(entry.get("quality_known", False)):
+            q_val = int(round(float(entry.get("quality", 0) or 0)))
+            if q_val < 20:
+                if slot_key in ("weapon", "offhand") and any(k in ic_low for k in ("wand", "sceptre", "staff", "focus")):
+                    q_mat = "Arcanist's Etcher"
+                elif slot_key in ("weapon", "offhand") and not any(k in ic_low for k in ("shield", "buckler", "quiver")):
+                    q_mat = "Blacksmith's Whetstone"
+                else:
+                    q_mat = "Armourer's Scrap"
+                alerts.append({
+                    "slot_key": slot_key,
+                    "slot_label": slot_lbl,
+                    "tag": f"{q_val}% Cal.",
+                    "message": f"{slot_lbl}: {q_val}% calidad → aplica {q_mat}",
+                })
+        if bool(entry.get("sockets_known", False)):
+            s_tot = int(round(float(entry.get("sockets_total", 0) or 0)))
+            s_fill = int(round(float(entry.get("sockets_filled", 0) or 0)))
+            if s_tot > s_fill:
+                empty_n = s_tot - s_fill
+                alerts.append({
+                    "slot_key": slot_key,
+                    "slot_label": slot_lbl,
+                    "tag": f"{empty_n} Eng. vacío",
+                    "message": f"{slot_lbl}: {empty_n} engarce(s) vacío(s) → inserta Runa o Soul Core",
+                })
+            elif s_tot == 0 and slot_key in ("weapon", "helmet", "chest", "gloves", "boots"):
+                alerts.append({
+                    "slot_key": slot_key,
+                    "slot_label": slot_lbl,
+                    "tag": "Sin engarces",
+                    "message": f"{slot_lbl}: sin engarces → usa Artificer's Orb para sumar Runas",
+                })
+    return alerts
+
+
 def infer_build_damage_types(build: BuildGuide) -> dict[str, float]:
     """Tipos de daño que la build busca, normalizados entre 0 y 1 (regex pre-compiladas)."""
     raw: dict[str, float] = {key: 0.0 for key in DAMAGE_TYPE_KEYWORDS}
@@ -2104,6 +2227,12 @@ def detailed_item_from_serialized(entry: dict[str, Any]) -> DetailedItem:
         aps=float(entry.get("aps", 0.0) or 0.0),
         weapon_crit=float(entry.get("weapon_crit", 0.0) or 0.0),
         stats_extracted=stats,
+        corrupted=bool(entry.get("corrupted", False)),
+        quality=int(entry.get("quality", 0) or 0),
+        quality_known=bool(entry.get("quality_known", False)),
+        sockets_total=int(entry.get("sockets_total", 0) or 0),
+        sockets_filled=int(entry.get("sockets_filled", 0) or 0),
+        sockets_known=bool(entry.get("sockets_known", False)),
     )
 
 
@@ -2116,6 +2245,12 @@ def serialize_equipped_item(item: DetailedItem, score: float) -> dict[str, Any]:
         "name": item.name,
         "base_type": item.base_type,
         "rarity": item.rarity,
+        "corrupted": bool(item.corrupted),
+        "quality": int(getattr(item, "quality", 0) or 0),
+        "quality_known": bool(getattr(item, "quality_known", False)),
+        "sockets_total": int(getattr(item, "sockets_total", 0) or 0),
+        "sockets_filled": int(getattr(item, "sockets_filled", 0) or 0),
+        "sockets_known": bool(getattr(item, "sockets_known", False)),
         "score": round(float(score), 1),
         "total_dps": item.total_dps,
         "phys_dps": item.phys_dps,

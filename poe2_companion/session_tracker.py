@@ -108,6 +108,19 @@ class SessionTracker:
         )
         self.sales = self.sales[-100:]
 
+    def remove_sale_at(self, index: int) -> Optional[TradeSaleRecord]:
+        if not (0 <= index < len(self.sales)):
+            return None
+        removed = self.sales.pop(index)
+        if removed.buyer == "Drop":
+            self.manual_loot_exalted = max(0.0, round(self.manual_loot_exalted - removed.equiv_exalted, 2))
+        return removed
+
+    def undo_last_sale(self) -> Optional[TradeSaleRecord]:
+        if not self.sales:
+            return None
+        return self.remove_sale_at(len(self.sales) - 1)
+
     def on_area_level(self, area_level: int) -> None:
         if area_level and area_level > 0:
             self.current_area_level = int(area_level)

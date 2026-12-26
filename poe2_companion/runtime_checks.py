@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 CREATE_NO_WINDOW = 0x08000000
@@ -221,3 +222,63 @@ def run_runtime_checks(settings: Optional[dict] = None, hotkey_filter: object = 
     data_dir = str(settings.get("_data_dir", "") or "")
     results.append(check_data_dir(data_dir))
     return results
+
+
+def create_desktop_shortcut(
+    target_path: Path,
+    icon_path: Optional[Path] = None,
+    shortcut_name: str = "PoE 2 Companion",
+    desktop_dir: Optional[Path] = None,
+) -> Path:
+    """Crea un acceso directo .lnk en el Escritorio de Windows sin dependencias externas."""
+    if not is_windows():
+        raise RuntimeError("Los accesos directos .lnk solo están soportados en Windows.")
+    ps = get_powershell_exe()
+    if not ps:
+        raise RuntimeError("No se encontró PowerShell para crear el acceso directo.")
+    tgt = Path(target_path).resolve()
+    if not tgt.exists():
+        raise RuntimeError(f"No se encontró el archivo destino: {tgt}")
+    safe_name = "".join(c for c in (shortcut_name or "PoE 2 Companion") if c not in r'\/:*?"<>|').strip() or "PoE 2 Companion"
+
+    def _ps_quote(s: str) -> str:
+        return "'" + s.replace("'", "''") + "'"
+
+    if desktop_dir is not None:
+        desk_expr = _ps_quote(str(Path(desktop_dir).resolve()))
+    else:
+        desk_expr = "[Environment]::GetFolderPath('Desktop')"
+
+    ico_line = ""
+    if icon_path is not None and Path(icon_path).is_file():
+        ico_line = f"$sc.IconLocation = {_ps_quote(str(Path(icon_path).resolve()))};"
+
+    script = (
+        f"$desk = {desk_expr}; "
+        f"New-Item -ItemType Directory -Force -Path $desk | Out-Null; "
+        f"$lnk = Join-Path $desk {_ps_quote(safe_name + '.lnk')}; "
+        f"$ws = New-Object -ComObject WScript.Shell; "
+        f"$sc = $ws.CreateShortcut($lnk); "
+        f"$sc.TargetPath = {_ps_quote(str(tgt))}; "
+        f"$sc.WorkingDirectory = {_ps_quote(str(tgt.parent))}; "
+        f"$sc.Description = 'PoE 2 Companion — Guía, Árbol, Tasador F9 y Crafteo'; "
+        f"{ico_line} "
+        f"$sc.Save(); "
+        f"Write-Output $lnk"
+    )
+    proc = subprocess.run(
+        [ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        timeout=12.0,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"código {proc.returncode}").strip()
+        raise RuntimeError(f"No se pudo crear el acceso directo: {err}")
+    out_line = next((ln.strip() for ln in reversed((proc.stdout or "").splitlines()) if ln.strip()), "")
+    if not out_line:
+        raise RuntimeError("PowerShell no devolvió la ruta del acceso directo creado.")
+    return Path(out_line)

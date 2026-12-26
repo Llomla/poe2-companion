@@ -392,6 +392,7 @@ class DashboardTabMixin:
             on_select_stage=self._select_stage_by_id,
             on_search_slot=self._search_recommended_slot_in_market,
             on_open_slot_in_forge=self._open_forge_from_paperdoll,
+            on_craft_perfect_slot=self._open_slot_in_perfect_crafter,
             on_paste_my_slot=lambda sk: self._register_clipboard_as_equipped(
                 preferred_slot_key=sk, from_paperdoll=True
             ),

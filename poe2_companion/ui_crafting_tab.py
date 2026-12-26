@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -58,6 +59,7 @@ from .crafting_engine import (
     BuildCraftingPlan,
     CraftedItem,
     CraftingMaterial,
+    ParsedCraftTarget,
     PerfectItemCraftPlan,
     analyze_waystone_danger,
     apply_amulet_instill,
@@ -72,6 +74,7 @@ from .crafting_engine import (
     get_available_mods_for_base,
     get_whittling_target_index,
     new_base_item,
+    parse_item_for_perfect_craft,
     reforge_three_to_one,
     salvage_item_preview,
     simulate_crafting_trials,
@@ -2117,6 +2120,32 @@ class CraftingSimulatorWidget(QWidget):
         btn_preload.setObjectName("PrimaryBtn")
         btn_preload.clicked.connect(self._preload_perfect_mods_from_build)
         cl.addWidget(btn_preload, 3, 0, 1, 3)
+
+        import_row = QHBoxLayout()
+        import_row.setSpacing(6)
+        self.btn_perf_paste = QPushButton("📋 Pegar ítem (Mobalytics / PoE 2)")
+        self.btn_perf_paste.setToolTip(
+            "Pega el texto de un arma/armadura copiado de Mobalytics o con Ctrl+C en PoE 2 para generar su guía exacta de crafteo."
+        )
+        self.btn_perf_paste.clicked.connect(self._open_paste_item_for_perfect_dialog)
+        import_row.addWidget(self.btn_perf_paste, 1)
+
+        self.btn_perf_from_build = QPushButton("📦 Pieza de mi Build ▾")
+        self.btn_perf_from_build.setToolTip(
+            "Elige cualquier ranura recomendada de la etapa activa de tu build para armar su guía paso a paso."
+        )
+        self.btn_perf_from_build.clicked.connect(self._open_build_slot_menu_for_perfect)
+        import_row.addWidget(self.btn_perf_from_build)
+        cl.addLayout(import_row, 4, 0, 1, 3)
+
+        self.lbl_perf_import_note = QLabel("")
+        self.lbl_perf_import_note.setWordWrap(True)
+        self.lbl_perf_import_note.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_perf_import_note.setStyleSheet(
+            "color:#a7f3d0; background:#0f261b; border:1px solid #34d399; border-radius:6px; padding:5px 8px; font-size:10.5px;"
+        )
+        self.lbl_perf_import_note.hide()
+        cl.addWidget(self.lbl_perf_import_note, 5, 0, 1, 3)
         ll.addWidget(cfg)
 
         self._perf_prefix_checks: dict[str, QCheckBox] = {}
@@ -2348,3 +2377,119 @@ class CraftingSimulatorWidget(QWidget):
         if plan is None or self.on_compare_in_market is None:
             return
         self.on_compare_in_market(plan.market_query, f"Ítem perfecto: {plan.base_name}")
+
+    def _open_paste_item_for_perfect_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("📋 Pegar ítem de Mobalytics / PoE 2")
+        dlg.setMinimumSize(460, 320)
+        dl = QVBoxLayout(dlg)
+        dl.setContentsMargins(12, 12, 12, 12)
+        dl.setSpacing(8)
+        info = QLabel(
+            "Copia el bloque del arma/armadura desde <b>Mobalytics</b> (nombre + base + mods) o pulsa "
+            "<b>Ctrl+C</b> sobre un ítem en PoE 2 y pégalo aquí abajo:"
+        )
+        info.setWordWrap(True)
+        info.setTextFormat(Qt.TextFormat.RichText)
+        dl.addWidget(info)
+
+        txt_edit = QPlainTextEdit()
+        txt_edit.setPlaceholderText(
+            "Ej:\nObsidian Dagger\n(100-139)% increased Physical Damage\nAdds 19 to 25 Physical Damage\n"
+            "+2 to Level of all Melee Skills\n22% increased Attack Speed"
+        )
+        clip = (QApplication.clipboard().text() or "").strip() if QApplication.instance() else ""
+        if clip and ("\n" in clip or len(clip) >= 24):
+            txt_edit.setPlainText(clip)
+        dl.addWidget(txt_edit, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        b_cancel = QPushButton("Cancelar")
+        b_cancel.clicked.connect(dlg.reject)
+        btns.addWidget(b_cancel)
+        b_ok = QPushButton("✨ Analizar y armar guía")
+        b_ok.setObjectName("PrimaryBtn")
+        b_ok.clicked.connect(dlg.accept)
+        btns.addWidget(b_ok)
+        dl.addLayout(btns)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            raw = txt_edit.toPlainText().strip()
+            if not raw:
+                return
+            parsed = parse_item_for_perfect_craft(raw)
+            self._apply_parsed_perfect_target(parsed)
+
+    def _open_build_slot_menu_for_perfect(self) -> None:
+        build = self.get_active_build() if self.get_active_build else None
+        char = self.get_active_char() if self.get_active_char else None
+        if build is None:
+            QMessageBox.information(self, "Sin build activa", "Activa o importa una build primero.")
+            return
+        from .item_evaluator import EQUIPMENT_SLOT_LABELS
+        from .ui_build_paperdoll import build_stage_paperdoll_slots
+
+        stage = build.get_recommended_stage(
+            int(char.level if char else 70),
+            str(char.current_zone if char else ""),
+            str(char.current_act if char else ""),
+        )
+        slots = build_stage_paperdoll_slots(build, stage)
+        menu = QMenu(self)
+        for sk, lbl in EQUIPMENT_SLOT_LABELS.items():
+            rec = slots.get(sk)
+            if not rec:
+                continue
+            r_nm = str(rec.get("name") or rec.get("base_type") or lbl)
+            act = menu.addAction(f"{lbl}: {r_nm}")
+            act.triggered.connect(lambda _=False, s_k=sk, r_d=rec: self.load_perfect_item_from_entry(s_k, r_d))
+        menu.exec(QCursor.pos())
+
+    def load_perfect_item_from_entry(self, slot_key: str, rec: dict[str, Any]) -> None:
+        """Carga una pieza recomendada de la build en la pestaña '✨ Armar Ítem Perfecto'."""
+        if self.sub_tabs.count() >= 4:
+            self.sub_tabs.setCurrentIndex(3)
+        parsed = parse_item_for_perfect_craft(rec, slot_hint=slot_key)
+        self._apply_parsed_perfect_target(parsed)
+
+    def _apply_parsed_perfect_target(self, parsed: ParsedCraftTarget) -> None:
+        idx = self.cmb_perf_base.findData(parsed.base_id)
+        if idx >= 0:
+            self.cmb_perf_base.setCurrentIndex(idx)
+        idx_t = self.cmb_perf_tier.findData(parsed.target_tier)
+        if idx_t >= 0:
+            self.cmb_perf_tier.blockSignals(True)
+            self.cmb_perf_tier.setCurrentIndex(idx_t)
+            self.cmb_perf_tier.blockSignals(False)
+
+        for store in (self._perf_prefix_checks, self._perf_suffix_checks):
+            for cb in store.values():
+                cb.blockSignals(True)
+                cb.setChecked(False)
+                cb.blockSignals(False)
+
+        base = ITEM_BASES.get(parsed.base_id) or next(iter(ITEM_BASES.values()))
+        cap = 2 if base.slot_family == "jewel" else 3
+        for grp in parsed.desired_mod_groups:
+            if grp in self._perf_prefix_checks and sum(1 for c in self._perf_prefix_checks.values() if c.isChecked()) < cap:
+                self._perf_prefix_checks[grp].blockSignals(True)
+                self._perf_prefix_checks[grp].setChecked(True)
+                self._perf_prefix_checks[grp].blockSignals(False)
+            elif grp in self._perf_suffix_checks and sum(1 for c in self._perf_suffix_checks.values() if c.isChecked()) < cap:
+                self._perf_suffix_checks[grp].blockSignals(True)
+                self._perf_suffix_checks[grp].setChecked(True)
+                self._perf_suffix_checks[grp].blockSignals(False)
+
+        self.grp_perf_prefixes.setTitle(f"PREFIJOS ({sum(1 for c in self._perf_prefix_checks.values() if c.isChecked())}/{cap})")
+        self.grp_perf_suffixes.setTitle(f"SUFIJOS ({sum(1 for c in self._perf_suffix_checks.values() if c.isChecked())}/{cap})")
+
+        if hasattr(self, "lbl_perf_import_note"):
+            src_txt = {"poe2_clipboard": "Ctrl+C PoE 2", "build_slot": "Tu Build", "mobalytics_text": "Texto Mobalytics"}.get(parsed.source_kind, "Texto")
+            note = f"📋 <b>{_esc(parsed.item_label)}</b> ({src_txt}) → <b>{_esc(parsed.base_name)}</b> · {len(parsed.desired_mod_groups)} mod(s) detectados"
+            if parsed.unmatched_lines:
+                miss = ", ".join(_esc(u[:42]) for u in parsed.unmatched_lines[:2])
+                note += f"<br><span style='color:#fde68a;'>⚠️ Sin equivalente exacto en pool: {miss}</span>"
+            self.lbl_perf_import_note.setText(note)
+            self.lbl_perf_import_note.show()
+        self._rebuild_perfect_plan_preview()

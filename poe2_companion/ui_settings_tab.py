@@ -132,6 +132,7 @@ from .tooltip_ocr_watcher import PassiveTooltipOcrWatcher
 from .runtime_checks import (
     WEBVIEW2_DOWNLOAD_URL,
     check_webview2_runtime,
+    create_desktop_shortcut,
     format_runtime_checks_report,
     run_runtime_checks,
 )
@@ -541,6 +542,10 @@ class SettingsTabMixin:
         btn_bk_wiz = QPushButton("🚀 Abrir Asistente (3 pasos)")
         btn_bk_wiz.clicked.connect(self._open_quick_setup_wizard)
         bk_lay.addWidget(btn_bk_wiz)
+        btn_shortcut = QPushButton("📌 Crear acceso directo en Escritorio")
+        btn_shortcut.setToolTip("Crea un acceso directo .lnk de PoE 2 Companion en tu Escritorio de Windows.")
+        btn_shortcut.clicked.connect(self._create_desktop_shortcut_clicked)
+        bk_lay.addWidget(btn_shortcut)
         bk_lay.addStretch(1)
         lay.addWidget(grp_bk)
 
@@ -578,6 +583,16 @@ class SettingsTabMixin:
         )
         upd_st_row.addWidget(self.btn_open_update_download)
         upd_lay.addRow("Estado:", upd_st_row)
+
+        self.lbl_update_notes = QLabel("")
+        self.lbl_update_notes.setWordWrap(True)
+        self.lbl_update_notes.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_update_notes.setStyleSheet(
+            "background:#131622; border:1px solid #2e354a; border-radius:6px; padding:7px 10px; "
+            "color:#d6cfc2; font-size:11px;"
+        )
+        self.lbl_update_notes.hide()
+        upd_lay.addRow("Novedades:", self.lbl_update_notes)
 
         self.prg_update_download = QProgressBar()
         self.prg_update_download.setRange(0, 100)
@@ -1210,6 +1225,12 @@ class SettingsTabMixin:
                 self.btn_install_update_now.setVisible(bool(res.download_url))
             if hasattr(self, "btn_open_update_download"):
                 self.btn_open_update_download.setVisible(bool(self._last_update_download_url))
+            if hasattr(self, "lbl_update_notes"):
+                if res.release_notes:
+                    self.lbl_update_notes.setText(res.release_notes)
+                    self.lbl_update_notes.show()
+                else:
+                    self.lbl_update_notes.hide()
             if hasattr(self, "update_available_banner"):
                 self.lbl_update_banner_msg.setText(
                     f"🎉 Nueva versión v{res.latest_version} disponible (actual: v{__version__}). Se conserva intacta tu carpeta data/."
@@ -1219,12 +1240,47 @@ class SettingsTabMixin:
             if hasattr(self, "lbl_update_status"):
                 self.lbl_update_status.setText(f"✅ Estás al día (v{__version__}).")
                 self.lbl_update_status.setStyleSheet("color:#86efac; font-size:11px;")
+            if hasattr(self, "lbl_update_notes"):
+                self.lbl_update_notes.hide()
             if hasattr(self, "btn_install_update_now"):
                 self.btn_install_update_now.hide()
             if hasattr(self, "btn_open_update_download"):
                 self.btn_open_update_download.hide()
             if hasattr(self, "update_available_banner"):
                 self.update_available_banner.hide()
+
+    def _create_desktop_shortcut_clicked(self) -> None:
+        if getattr(sys, "frozen", False):
+            target = Path(sys.executable)
+            icon_cand = BASE_DIR / "app_icon.ico"
+        else:
+            dist_exe = BASE_DIR / "dist" / "PoE2Companion" / "PoE2Companion.exe"
+            target = dist_exe if dist_exe.is_file() else (BASE_DIR / "run.py")
+            icon_cand = BASE_DIR / "poe2_companion" / "app_icon.ico"
+        try:
+            lnk_path = create_desktop_shortcut(
+                target_path=target,
+                icon_path=icon_cand if icon_cand.is_file() else None,
+            )
+            self.statusBar().showMessage(f"📌 Acceso directo creado: {lnk_path}", 8000)
+            QMessageBox.information(
+                self,
+                "Acceso directo creado",
+                f"Se creó el acceso directo en tu Escritorio:\n{lnk_path}",
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "No se pudo crear el acceso directo", str(exc))
+
+    def _show_update_release_notes(self) -> None:
+        res: Optional[UpdateCheckResult] = getattr(self, "_last_update_result", None)
+        if res is None:
+            return
+        notes = (res.release_notes or "").strip() or "Esta versión no incluye notas detalladas."
+        QMessageBox.information(
+            self,
+            f"Novedades — v{res.latest_version}",
+            f"Actual: v{__version__} → Nueva: v{res.latest_version}\n\n{notes}\n\nTu carpeta data/ se conservará intacta.",
+        )
 
     def _start_auto_update_install(self) -> None:
         res: Optional[UpdateCheckResult] = getattr(self, "_last_update_result", None)
@@ -1242,6 +1298,19 @@ class SettingsTabMixin:
                 "se abrió la página del release en GitHub.",
             )
             return
+
+        if res.release_notes:
+            ans = QMessageBox.question(
+                self,
+                f"Actualizar a v{res.latest_version}",
+                f"Nueva versión v{res.latest_version} (actual: v{__version__})\n\n"
+                f"{res.release_notes}\n\n"
+                "Tu carpeta data/ se conservará intacta.\n¿Descargar, instalar y reiniciar ahora?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
 
         if hasattr(self, "btn_install_update_now"):
             self.btn_install_update_now.setEnabled(False)

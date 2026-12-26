@@ -5600,6 +5600,7 @@ class AutoUpdaterAndGitHubSyncTests(unittest.TestCase):
         self.assertIn("LICENSE", rels)
         self.assertIn(".gitignore", rels)
         self.assertIn(".github/workflows/ci.yml", rels)
+        self.assertIn(".github/workflows/release.yml", rels)
         allowed_seed = {
             "build_seed_data/poe2_tree_1_0_v3.json",
             "build_seed_data/icon_index.json",
@@ -5615,6 +5616,240 @@ class AutoUpdaterAndGitHubSyncTests(unittest.TestCase):
                 self.assertIn(rel, allowed_seed, f"Solo seed JSON genérico permitido: {rel}")
             self.assertFalse(rel.endswith(".zip"))
             self.assertFalse(rel.endswith(".exe"))
+
+    def test_v21_es_v_paperdoll_regression_and_free_upgrades(self) -> None:
+        from poe2_companion.models import CharacterState
+        from poe2_companion.ui_character_hub import CharacterHubWidget
+        from poe2_companion.session_tracker import SessionTracker
+        from poe2_companion.item_evaluator import parse_detailed_clipboard_item, serialize_equipped_item, detect_free_gear_upgrades
+
+        clip = """Item Class: Boots
+Rarity: Rare
+Vortex Sole
+Bound Sandals
+--------
+Energy Shield: 68
+--------
+Requirements:
+Level: 65
+--------
+Sockets: S
+--------
+Item Level: 70
+--------
+30% increased Movement Speed
++154 to maximum Life
++24 to maximum Energy Shield
++34% to Cold Resistance
+"""
+        det = parse_detailed_clipboard_item(clip)
+        self.assertIsNotNone(det)
+        assert det is not None
+        self.assertTrue(det.quality_known)
+        self.assertEqual(det.quality, 0)
+        self.assertTrue(det.sockets_known)
+        self.assertEqual(det.sockets_total, 1)
+        self.assertEqual(det.sockets_filled, 0)
+
+        ch = CharacterState(name="TestES", level=72)
+        ch.equipped_items["boots"] = serialize_equipped_item(det, 75.0)
+        upgrades = detect_free_gear_upgrades(ch)
+        tags = {u["tag"] for u in upgrades}
+        self.assertIn("0% Cal.", tags)
+        self.assertIn("1 Eng. vacío", tags)
+
+        from PySide6.QtWidgets import QApplication
+        _app = QApplication.instance() or QApplication([])
+        hub = CharacterHubWidget(session_tracker=SessionTracker())
+        try:
+            hub._refresh_paperdoll(ch)
+            self.assertTrue(hasattr(hub, "lbl_free_upgrades_strip"))
+            self.assertIn("0% calidad", hub.lbl_free_upgrades_strip.text())
+        finally:
+            hub.deleteLater()
+
+    def test_v21_parse_item_for_perfect_craft_all_sources(self) -> None:
+        from poe2_companion.crafting_engine import parse_item_for_perfect_craft, generate_perfect_item_craft_plan
+
+        mob_txt = """Obsidian Dagger
+(100-139)% increased Physical Damage
+Adds 20 to 30 Physical Damage
++4 to Level of all Melee Skills
+22% increased Attack Speed
+"""
+        p1 = parse_item_for_perfect_craft(mob_txt)
+        self.assertEqual(p1.base_id, "gothic_dagger")
+        self.assertEqual(p1.source_kind, "mobalytics_text")
+        for grp in ("phys_pct", "flat_phys", "level_melee", "attack_speed"):
+            self.assertIn(grp, p1.desired_mod_groups)
+        plan = generate_perfect_item_craft_plan(p1.base_id, p1.desired_mod_groups, target_tier=p1.target_tier)
+        self.assertGreaterEqual(len(plan.steps), 3)
+
+        slot_dict = {
+            "slot": "boots",
+            "name": "Botas Recomendadas",
+            "base_type": "Dragonscale Boots",
+            "item_class": "Boots",
+            "mods": ["30% increased Movement Speed", "+110 to maximum Life", "+38% to Fire Resistance"],
+        }
+        p2 = parse_item_for_perfect_craft(slot_dict, slot_hint="boots")
+        self.assertEqual(p2.base_id, "lizardscale_boots")
+        self.assertEqual(p2.source_kind, "build_slot")
+        self.assertIn("move_speed", p2.desired_mod_groups)
+        self.assertIn("life_arm", p2.desired_mod_groups)
+        self.assertIn("res_fire", p2.desired_mod_groups)
+
+        poe_txt = """Item Class: Amulets
+Rarity: Rare
+Solar Pendant
+Solar Amulet
+--------
+Item Level: 80
+--------
++14 to Spirit (implicit)
+--------
++45 to Spirit
++3 to Level of all Spell Skills
++22% to Chaos Resistance
+"""
+        p3 = parse_item_for_perfect_craft(poe_txt)
+        self.assertEqual(p3.base_id, "solar_amulet")
+        self.assertEqual(p3.source_kind, "poe2_clipboard")
+        self.assertIn("spirit_amu", p3.desired_mod_groups)
+        self.assertIn("level_all_amu", p3.desired_mod_groups)
+        self.assertIn("res_chaos", p3.desired_mod_groups)
+
+    def test_v21_session_tracker_remove_and_undo(self) -> None:
+        from poe2_companion.session_tracker import SessionTracker
+
+        st = SessionTracker(start_ts=1000.0)
+        st.record_loot_drop("Drop: 10 Ex", 10.0, log_timestamp="10:00:00")
+        st.record_loot_drop("Drop: 1 Divine", 100.0, log_timestamp="10:05:00")
+        self.assertEqual(len(st.sales), 2)
+        self.assertAlmostEqual(st.manual_loot_exalted, 110.0, places=1)
+        removed = st.undo_last_sale()
+        self.assertIsNotNone(removed)
+        self.assertEqual(len(st.sales), 1)
+        self.assertAlmostEqual(st.manual_loot_exalted, 10.0, places=1)
+        st.remove_sale_at(0)
+        self.assertEqual(len(st.sales), 0)
+        self.assertAlmostEqual(st.manual_loot_exalted, 0.0, places=1)
+
+    def test_v21_dont_undersell_warning_and_verdict(self) -> None:
+        from poe2_companion.item_evaluator import (
+            ItemEvaluationReport,
+            detect_dont_undersell_warning,
+            parse_detailed_clipboard_item,
+        )
+        from poe2_companion.ui_overlay import classify_f9_verdict
+
+        adv_txt = """Item Class: Boots
+Rarity: Rare
+Wind Stride
+Dragonscale Boots
+--------
+Item Level: 80
+--------
+{ Prefix Modifier "Cheetah's" (Tier: 1) }
+35% increased Movement Speed
+{ Prefix Modifier "Rapturous" (Tier: 2) }
++95 to maximum Life
+{ Suffix Modifier "of the Tempest" (Tier: 2) }
++34% to Lightning Resistance
+"""
+        det = parse_detailed_clipboard_item(adv_txt)
+        self.assertIsNotNone(det)
+        assert det is not None
+        warn = detect_dont_undersell_warning(det)
+        self.assertIn("NO LO REGALES", warn)
+        rep = ItemEvaluationReport(
+            item=det,
+            active_fit=None,
+            best_alt_fit=None,
+            market_worthy=True,
+            market_reason="T1/T2",
+        )
+        label, _fg, _bg = classify_f9_verdict(None, rep)
+        self.assertIn("NO LO REGALES", label)
+
+    def test_v21_spirit_budget_and_atlas_persistence(self) -> None:
+        from poe2_companion.models import CharacterState
+        from poe2_companion.progression_advisor import compute_spirit_budget
+
+        ch = CharacterState(
+            name="AuraTester",
+            level=70,
+            equipped_items={"amulet": {"stats": {"spirit": 40}}},
+            active_spirit_buffs=["herald_of_ice", "wind_dancer", "ghost_dance"],
+            atlas_progress={"atlas_core": 24, "atlas_breach": 6},
+        )
+        sb = compute_spirit_budget(ch)
+        self.assertEqual(sb["campaign_spirit"], 100)
+        self.assertEqual(sb["gear_spirit"], 40)
+        self.assertEqual(sb["total_spirit"], 140)
+        self.assertEqual(sb["reserved_spirit"], 90)
+        self.assertTrue(sb["ok"])
+        restored = CharacterState.from_dict(ch.to_dict())
+        self.assertEqual(restored.active_spirit_buffs, ["herald_of_ice", "wind_dancer", "ghost_dance"])
+        self.assertEqual(restored.atlas_progress["atlas_core"], 24)
+        self.assertEqual(restored.atlas_progress["atlas_breach"], 6)
+
+    def test_v21_maxroll_and_poeninja_importers(self) -> None:
+        from poe2_companion.mobalytics_importer import (
+            looks_like_maxroll_url,
+            looks_like_poeninja_build_url,
+            parse_maxroll_or_poeninja_html,
+        )
+
+        self.assertTrue(looks_like_maxroll_url("https://maxroll.gg/poe2/build-guides/spark-stormweaver"))
+        self.assertTrue(looks_like_poeninja_build_url("https://poe.ninja/poe2/builds/dawn/character/Test"))
+        self.assertFalse(looks_like_maxroll_url("https://mobalytics.gg/poe-2/builds/demo"))
+
+        html_sample = """<html><head><title>Spark Stormweaver Endgame - Maxroll.gg</title></head>
+        <body><h1>Spark Stormweaver</h1>
+        <h2>Skill Gems</h2><p>Spark: Archmage, Arcane Tempo, Considered Casting</p>
+        <h2>Equipment</h2><p>Prioritize +Spirit, +Spell Damage and Lightning Resistance</p>
+        </body></html>"""
+        g = parse_maxroll_or_poeninja_html(html_sample, "https://maxroll.gg/poe2/build-guides/spark-stormweaver")
+        self.assertEqual(g.import_source, "maxroll")
+        self.assertEqual(g.author, "Maxroll")
+        self.assertIn("Spark Stormweaver", g.title)
+
+    def test_v21_overlay_presets_and_desktop_shortcut(self) -> None:
+        import sys
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.ui_overlay import InGameOverlayWindow
+        from poe2_companion.runtime_checks import create_desktop_shortcut
+
+        _app = QApplication.instance() or QApplication([])
+        seen: list[str] = []
+        ov = InGameOverlayWindow(
+            on_step_stage=lambda _d: None,
+            on_auto_stage=lambda: None,
+            on_mark_bonus_done=lambda _k: None,
+            on_position_changed=lambda _x, _y: None,
+            on_preset_changed=lambda p: seen.append(p),
+        )
+        try:
+            self.assertEqual(ov.apply_overlay_preset("farming"), "farming")
+            self.assertEqual(ov.view_mode, "strip")
+            self.assertEqual(ov.apply_overlay_preset("trade"), "trade")
+            self.assertFalse(ov.isVisible())
+            self.assertEqual(ov.apply_overlay_preset("campaign"), "campaign")
+            self.assertEqual(ov.view_mode, "normal")
+            self.assertEqual(seen, ["farming", "trade", "campaign"])
+        finally:
+            ov.hide()
+            ov.deleteLater()
+
+        if sys.platform.startswith("win"):
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                dummy = td_p / "PoE2Companion.exe"
+                dummy.write_bytes(b"MZ")
+                lnk = create_desktop_shortcut(dummy, shortcut_name="PoE2TestShortcut", desktop_dir=td_p)
+                self.assertTrue(lnk.is_file())
+                self.assertEqual(lnk.suffix.lower(), ".lnk")
 
 
 if __name__ == "__main__":

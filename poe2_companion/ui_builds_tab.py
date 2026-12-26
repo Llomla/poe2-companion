@@ -107,8 +107,11 @@ from .mobalytics_importer import (
     canonical_ascendancy_name,
     export_pob2_code,
     import_pob2_from_input,
+    looks_like_external_build_url,
+    looks_like_maxroll_url,
     looks_like_pob_code,
     looks_like_pobbin_url,
+    looks_like_poeninja_build_url,
     parse_pob2_code,
     parse_clipboard_build,
     summarize_capture_quality,
@@ -209,7 +212,7 @@ class BuildsTabMixin:
 
         self.txt_mobalytics_url = QLineEdit()
         self.txt_mobalytics_url.setPlaceholderText(
-            "Pega link de Mobalytics, pobb.in (ej: https://pobb.in/...) o código PoB 2"
+            "Pega link de Mobalytics, pobb.in, Maxroll, poe.ninja o código PoB 2"
         )
         i_lay.addWidget(self.txt_mobalytics_url, 1)
 
@@ -218,8 +221,8 @@ class BuildsTabMixin:
         self.btn_open_mobalytics.clicked.connect(self._launch_mobalytics_webview_capture)
         i_lay.addWidget(self.btn_open_mobalytics)
 
-        btn_import_pob = QPushButton("📦 pobb.in / PoB 2")
-        btn_import_pob.setToolTip("Importa una build desde URL de pobb.in, poe.ninja/pob, pastebin o código base64 de PoB 2")
+        btn_import_pob = QPushButton("📦 pobb.in / Maxroll / Ninja")
+        btn_import_pob.setToolTip("Importa una build desde pobb.in, Maxroll, poe.ninja, pastebin o código base64 de PoB 2")
         btn_import_pob.clicked.connect(self._import_pobbin_from_input_box)
         i_lay.addWidget(btn_import_pob)
 
@@ -700,22 +703,22 @@ class BuildsTabMixin:
         raw = (self.txt_mobalytics_url.text() or "").strip()
         if not raw and QApplication.instance():
             clip = (QApplication.clipboard().text() or "").strip()
-            if looks_like_pobbin_url(clip) or looks_like_pob_code(clip) or clip.startswith("<PathOfBuilding"):
+            if looks_like_external_build_url(clip) or looks_like_pob_code(clip) or clip.startswith("<PathOfBuilding"):
                 raw = clip
                 self.txt_mobalytics_url.setText(clip)
         if not raw:
             QMessageBox.information(
                 self,
-                "Importar pobb.in / PoB 2",
-                "Pega un enlace de pobb.in (ej: https://pobb.in/AbCd1234), poe.ninja/poe2/pob/... "
+                "Importar pobb.in / Maxroll / poe.ninja",
+                "Pega un enlace de pobb.in, Maxroll (maxroll.gg/poe2/...), poe.ninja (poe.ninja/poe2/builds/...) "
                 "o un código base64 de Path of Building 2 en la barra superior.",
             )
             return
-        if not (looks_like_pobbin_url(raw) or looks_like_pob_code(raw) or raw.startswith("<PathOfBuilding")):
+        if not (looks_like_external_build_url(raw) or looks_like_pob_code(raw) or raw.startswith("<PathOfBuilding")):
             QMessageBox.warning(
                 self,
                 "Formato no reconocido",
-                "Ese texto no parece un link de pobb.in / pastebin / poe.ninja ni un código PoB 2 válido.",
+                "Ese texto no parece un link de pobb.in / Maxroll / poe.ninja / pastebin ni un código PoB 2 válido.",
             )
             return
         self._import_pobbin_or_code_async(raw)
@@ -724,17 +727,25 @@ class BuildsTabMixin:
         bridge = PobImportBridge(self)
         bridge.finished.connect(lambda g, s: self._register_imported_build(g, summary=s))
         bridge.failed.connect(
-            lambda err: QMessageBox.warning(self, "Error importando pobb.in / PoB 2", err)
+            lambda err: QMessageBox.warning(self, "Error importando build externa", err)
         )
         bridge.finished.connect(lambda *_: self._cleanup_bridge(bridge))
         bridge.failed.connect(lambda *_: self._cleanup_bridge(bridge))
         self._active_bridges.append(bridge)
-        self.statusBar().showMessage("⏳ Descargando e importando build de pobb.in / PoB 2...", 8000)
+        if looks_like_maxroll_url(text_or_url):
+            src_lbl = "Maxroll"
+        elif looks_like_poeninja_build_url(text_or_url):
+            src_lbl = "poe.ninja"
+        elif looks_like_pobbin_url(text_or_url):
+            src_lbl = "pobb.in"
+        else:
+            src_lbl = "PoB 2"
+        self.statusBar().showMessage(f"⏳ Descargando e importando build de {src_lbl}...", 8000)
 
         def _worker() -> None:
             try:
                 guide = import_pob2_from_input(text_or_url)
-                summary = f"Importado desde {'pobb.in' if looks_like_pobbin_url(text_or_url) else 'PoB 2'}"
+                summary = f"Importado desde {src_lbl}"
                 if not self._shutting_down:
                     bridge.finished.emit(guide, summary)
             except Exception as exc:
@@ -993,7 +1004,7 @@ class BuildsTabMixin:
 
     def _launch_mobalytics_webview_capture(self) -> None:
         typed = (self.txt_mobalytics_url.text() or "").strip()
-        if typed and (looks_like_pobbin_url(typed) or looks_like_pob_code(typed) or typed.startswith("<PathOfBuilding")):
+        if typed and (looks_like_external_build_url(typed) or looks_like_pob_code(typed) or typed.startswith("<PathOfBuilding")):
             self._import_pobbin_or_code_async(typed)
             return
         if self._capture_proc is not None and self._capture_proc.state() != QProcess.ProcessState.NotRunning:

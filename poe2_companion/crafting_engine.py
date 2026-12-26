@@ -3077,3 +3077,244 @@ def generate_perfect_item_craft_plan(
         simulator_steps=sim_steps,
         market_query=mkt_q,
     )
+
+
+# ==============================================================================
+# 10. PARSER UNIVERSAL: ÍTEM DE MOBALYTICS / PoE 2 CTRL+C / BUILD -> ÍTEM PERFECTO
+# ==============================================================================
+@dataclass
+class ParsedCraftTarget:
+    base_id: str
+    base_name: str
+    item_label: str
+    desired_mod_groups: list[str]
+    target_tier: int
+    unmatched_lines: list[str]
+    source_kind: str  # "mobalytics_text" | "poe2_clipboard" | "build_slot"
+
+
+_SLOT_HINT_TO_BASE_ID: dict[str, str] = {
+    "weapon": "gothic_dagger",
+    "offhand": "gothic_dagger",
+    "helmet": "hunter_hood",
+    "chest": "vaal_cuirass",
+    "body": "vaal_cuirass",
+    "armour": "vaal_cuirass",
+    "gloves": "hunter_hood",
+    "boots": "lizardscale_boots",
+    "ring": "ruby_ring",
+    "ring1": "ruby_ring",
+    "ring2": "ruby_ring",
+    "amulet": "solar_amulet",
+    "belt": "ruby_ring",
+}
+
+_CRAFT_KEYWORD_TO_BASE: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("midnight dirk", "obsidian dagger", "bloodletting dagger", "charged dirk", "hexed blade", "honed dagger", "ritual dagger", "crescent dagger", "dagger", "daga"), "gothic_dagger"),
+    (("ruination maul", "two hand mace", "mace", "maul", "hammer", "sword", "axe", "maza", "espada", "hacha", "spear", "lanza", "flail", "quarterstaff"), "crumbling_maul"),
+    (("gemini bow", "dualstring bow", "bow", "crossbow", "arco", "ballesta"), "dualstring_bow"),
+    (("attuned wand", "wand", "varita"), "attuned_wand"),
+    (("omen sceptre", "sceptre", "cetro", "staff", "bastón", "baston"), "omen_sceptre"),
+    (("vile robe", "silk robe", "energy shield robe", "robe", "vestment", "túnica", "tunica"), "hexer_robe"),
+    (("utzaal cuirass", "cuirass", "plate", "body armour", "chest", "armadura corporal", "pechera", "brigandine", "coat", "vest"), "vaal_cuirass"),
+    (("dragonscale boots", "greaves", "slippers", "sandals", "shoes", "boots", "botas"), "lizardscale_boots"),
+    (("viper cap", "helmet", "hood", "helm", "crown", "circlet", "mask", "casco", "capucha", "gloves", "guantes", "wraps", "gauntlets", "mitts"), "hunter_hood"),
+    (("solar amulet", "amulet", "amuleto"), "solar_amulet"),
+    (("ruby ring", "amethyst ring", "sapphire ring", "topaz ring", "iron ring", "gold ring", "prismatic ring", "ring", "anillo", "belt", "cinturón", "cinturon"), "ruby_ring"),
+)
+
+_CRAFT_MOD_PATTERNS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (re.compile(r"increased\s+physical\s+damage|daño\s+f[ií]sico\s+aumentado", re.I), ("phys_pct",)),
+    (re.compile(r"(?:adds|añade|agrega)\b.*\b(?:physical\s+damage|daño\s+f[ií]sico)", re.I), ("flat_phys", "flat_phys_jew")),
+    (re.compile(r"(?:adds|añade|agrega)\b.*\b(?:fire\s+damage|daño\s+de\s+fuego)", re.I), ("flat_fire_w", "flat_fire_jew")),
+    (re.compile(r"(?:adds|añade|agrega)\b.*\b(?:cold\s+damage|daño\s+de\s+fr[ií]o)", re.I), ("flat_cold_w",)),
+    (re.compile(r"(?:adds|añade|agrega)\b.*\b(?:lightning\s+damage|daño\s+de\s+rayo)", re.I), ("flat_light_w",)),
+    (re.compile(r"accuracy\s+rating|precisi[oó]n", re.I), ("accuracy",)),
+    (re.compile(r"attack\s+speed|velocidad\s+de\s+ataque", re.I), ("attack_speed",)),
+    (re.compile(r"cast\s+speed|velocidad\s+de\s+lanzamiento", re.I), ("cast_speed", "cast_speed_amu")),
+    (re.compile(r"critical\s+hit\s+chance\s+for\s+spells|cr[ií]tico.*hechiz", re.I), ("crit_spell",)),
+    (re.compile(r"critical\s+damage\s+bonus|bonificaci[oó]n\s+de\s+daño\s+cr[ií]tico|daño\s+cr[ií]tico", re.I), ("crit_bonus_w",)),
+    (re.compile(r"critical\s+hit\s+chance|probabilidad\s+de\s+(?:golpe|impacto)\s+cr[ií]tico", re.I), ("crit_chance_w",)),
+    (re.compile(r"level\s+of\s+all\s+melee\s+skills|nivel.*habilidades.*cuerpo\s+a\s+cuerpo", re.I), ("level_melee",)),
+    (re.compile(r"level\s+of\s+all\s+projectile\s+skills|nivel.*habilidades.*proyectil", re.I), ("level_proj",)),
+    (re.compile(r"level\s+of\s+all\s+(?:spell|minion|cold|fire|lightning|chaos)\s+skills|nivel.*habilidades.*hechiz", re.I), ("level_spell", "level_all_amu")),
+    (re.compile(r"spell\s+damage|daño\s+de\s+hechiz", re.I), ("spell_dmg",)),
+    (re.compile(r"extra\s+cold\s+damage|daño\s+de\s+fr[ií]o\s+extra", re.I), ("gain_cold_c",)),
+    (re.compile(r"extra\s+lightning\s+damage|daño\s+de\s+rayo\s+extra", re.I), ("gain_light_c",)),
+    (re.compile(r"extra\s+fire\s+damage|daño\s+de\s+fuego\s+extra", re.I), ("gain_fire_c",)),
+    (re.compile(r"movement\s+speed|velocidad\s+de\s+movimiento", re.I), ("move_speed",)),
+    (re.compile(r"to\s+spirit|a\s+esp[ií]ritu|\bspirit\b", re.I), ("spirit_arm", "spirit_amu")),
+    (re.compile(r"mana\s+regeneration|regeneraci[oó]n\s+de\s+man[aá]", re.I), ("mana_regen_c",)),
+    (re.compile(r"maximum\s+life|vida\s+m[aá]xima", re.I), ("life_arm", "life_jew")),
+    (re.compile(r"maximum\s+mana|man[aá]\s+m[aá]ximo", re.I), ("max_mana_c", "mana_arm", "mana_jew")),
+    (re.compile(r"increased\s+(?:armour|evasion|energy\s+shield)|armadura,\s*evasi[oó]n", re.I), ("def_pct",)),
+    (re.compile(r"to\s+(?:armour|evasion\s+rating|maximum\s+energy\s+shield)|(?:armadura|evasi[oó]n|escudo\s+de\s+energ[ií]a)", re.I), ("def_flat",)),
+    (re.compile(r"fire\s+resistance|resistencia\s+al\s+fuego", re.I), ("res_fire",)),
+    (re.compile(r"cold\s+resistance|resistencia\s+al\s+fr[ií]o", re.I), ("res_cold",)),
+    (re.compile(r"lightning\s+resistance|resistencia\s+al\s+rayo", re.I), ("res_light",)),
+    (re.compile(r"chaos\s+resistance|resistencia\s+al\s+caos", re.I), ("res_chaos",)),
+    (re.compile(r"all\s+elemental\s+resistances|todas\s+las\s+resistencias", re.I), ("res_fire", "res_cold", "res_light")),
+    (re.compile(r"all\s+attributes|todos\s+los\s+atributos", re.I), ("all_attr_amu",)),
+    (re.compile(r"to\s+strength|\bfuerza\b", re.I), ("attr_str",)),
+    (re.compile(r"to\s+dexterity|\bdestreza\b", re.I), ("attr_dex",)),
+    (re.compile(r"to\s+intelligence|\binteligencia\b", re.I), ("attr_int",)),
+    (re.compile(r"rarity\s+of\s+items|rareza\s+de\s+objetos", re.I), ("rarity_low",)),
+    (re.compile(r"regenerate\s+.*\blife\s+per\s+second|regeneraci[oó]n\s+de\s+vida", re.I), ("life_regen_low",)),
+    (re.compile(r"light\s+radius|radio\s+de\s+luz", re.I), ("light_radius_w",)),
+)
+
+
+def _detect_craft_base_id(header_text: str, item_class: str = "", slot_hint: str = "") -> str:
+    blob = f"{header_text}\n{item_class}".lower()
+    for bid, bspec in ITEM_BASES.items():
+        if bspec.slot_family == "waystone":
+            continue
+        if bspec.name.lower() in blob or bspec.id.lower() in blob:
+            return bid
+    for keywords, bid in _CRAFT_KEYWORD_TO_BASE:
+        if any(kw in blob for kw in keywords):
+            return bid
+    sh = (slot_hint or "").strip().lower()
+    if sh in _SLOT_HINT_TO_BASE_ID:
+        return _SLOT_HINT_TO_BASE_ID[sh]
+    return "gothic_dagger"
+
+
+def _strip_craft_mod_noise(line: str) -> str:
+    s = (line or "").strip()
+    s = re.sub(r"^[•\-*·▪►✅🎯⚡+]+\s*", "", s) if not re.match(r"^\+\s*[\d#(]", s) else s
+    s = re.sub(r"\s*\{[^}]*\}\s*", " ", s)
+    s = re.sub(r"\s*\((?:crafted|implicit|enchant|rune|fractured|desecrated|tier\s*\d+|t\d+)\)\s*", " ", s, flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _looks_like_metadata_line(line: str) -> bool:
+    low = (line or "").strip().lower()
+    if not low or low.startswith("---") or low.startswith("==="):
+        return True
+    if low.startswith("{") and low.endswith("}"):
+        return True
+    skip_prefixes = (
+        "item class:", "clase de objeto:", "rarity:", "rareza:", "requires", "requiere",
+        "requirements:", "requisitos:", "level:", "nivel:", "item level:", "nivel de objeto:",
+        "quality:", "calidad:", "sockets:", "engastes:", "armour:", "armadura:", "evasion",
+        "energy shield:", "escudo de energía:", "physical damage:", "daño físico:",
+        "elemental damage:", "cold damage:", "fire damage:", "lightning damage:", "chaos damage:",
+        "critical hit chance:", "attacks per second:", "weapon range:", "reload time:",
+        "block chance:", "str:", "dex:", "int:", "corrupted", "unidentified", "mirrored",
+        "fractured item", "split", "nota:", "note:", "base:", "prioridad", "drop /", "craft /",
+    )
+    return any(low.startswith(p) for p in skip_prefixes)
+
+
+def parse_item_for_perfect_craft(
+    raw_input: str | dict[str, Any],
+    slot_hint: str = "",
+) -> ParsedCraftTarget:
+    """Convierte texto pegado de Mobalytics, Ctrl+C de PoE 2 o una ranura de build en mods de Ítem Perfecto."""
+    source_kind = "mobalytics_text"
+    item_label = ""
+    header_parts: list[str] = []
+    item_class = ""
+    candidate_lines: list[str] = []
+    raw_all_text = ""
+
+    if isinstance(raw_input, dict):
+        source_kind = "build_slot"
+        nm = str(raw_input.get("name") or "").strip()
+        bt = str(raw_input.get("base_type") or "").strip()
+        item_class = str(raw_input.get("item_class") or "").strip()
+        slot_hint = slot_hint or str(raw_input.get("slot") or "").strip()
+        item_label = nm or bt or slot_hint.title() or "Pieza de build"
+        if nm:
+            header_parts.append(nm)
+        if bt:
+            header_parts.append(bt)
+        candidate_lines = [str(m).strip() for m in (raw_input.get("mods") or []) if str(m).strip()]
+        raw_all_text = " ".join(header_parts + candidate_lines)
+    else:
+        txt = str(raw_input or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        raw_all_text = txt
+        if "Item Class:" in txt or "Clase de objeto:" in txt or "Rarity:" in txt or "Rareza:" in txt:
+            source_kind = "poe2_clipboard"
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        for ln in lines:
+            low = ln.lower()
+            if low.startswith(("item class:", "clase de objeto:")):
+                item_class = ln.split(":", 1)[1].strip()
+                header_parts.append(item_class)
+                continue
+            if low.startswith(("rarity:", "rareza:")):
+                continue
+            if _looks_like_metadata_line(ln):
+                continue
+            if not item_label and len(ln) <= 65 and not re.search(r"(?:increased|adds|to maximum|to level|resistance|speed|damage|regenerat)", low):
+                item_label = ln
+                header_parts.append(ln)
+                continue
+            if len(header_parts) < 3 and len(ln) <= 50 and not re.search(r"(?:%|\+\d|adds\s|añade\s|increased|maximum|resistance)", low):
+                header_parts.append(ln)
+                continue
+            if re.search(r"(?:increased|adds|añade|agrega|to\s+|resistance|resistencia|speed|velocidad|damage|daño|level|nivel|life|vida|mana|maná|spirit|espíritu|critical|crítico|strength|dexterity|intelligence|attributes|rarity|rareza|regenerat|accuracy)", low):
+                candidate_lines.append(ln)
+            elif len(ln) >= 6:
+                header_parts.append(ln)
+
+    base_id = _detect_craft_base_id("\n".join(header_parts) or raw_all_text[:240], item_class=item_class, slot_hint=slot_hint)
+    base = ITEM_BASES.get(base_id) or next(iter(ITEM_BASES.values()))
+    mod_by_group: dict[str, ModDef] = {md.group: md for md in MOD_DEFS if base.slot_family in md.families}
+    cap = 2 if base.slot_family == "jewel" else 3
+
+    matched_prefixes: list[str] = []
+    matched_suffixes: list[str] = []
+    unmatched: list[str] = []
+    seen_groups: set[str] = set()
+    t1_hits = 0
+
+    for raw_ln in candidate_lines:
+        clean = _strip_craft_mod_noise(raw_ln)
+        if len(clean) < 4:
+            continue
+        if re.search(r"\b(?:t1|tier\s*1)\b", raw_ln, re.I):
+            t1_hits += 1
+        nums = [int(x) for x in re.findall(r"\d+", clean)]
+        avg_num = (sum(nums[:2]) / 2.0) if (len(nums) >= 2 and ("to" in clean.lower() or "-" in clean)) else (float(nums[0]) if nums else 0.0)
+
+        matched_any = False
+        for pat, candidate_groups in _CRAFT_MOD_PATTERNS:
+            if not pat.search(clean):
+                continue
+            for grp in candidate_groups:
+                md = mod_by_group.get(grp)
+                if md is None:
+                    continue
+                matched_any = True
+                if grp in seen_groups:
+                    continue
+                # Inferir si el valor pegado se acerca a T1
+                if md.tiers and avg_num > 0:
+                    t1_min = md.tiers[0][2]
+                    if avg_num >= t1_min * 0.95:
+                        t1_hits += 1
+                if md.kind == "prefix" and len(matched_prefixes) < cap:
+                    matched_prefixes.append(grp)
+                    seen_groups.add(grp)
+                elif md.kind == "suffix" and len(matched_suffixes) < cap:
+                    matched_suffixes.append(grp)
+                    seen_groups.add(grp)
+            if matched_any:
+                break
+        if not matched_any:
+            unmatched.append(clean)
+
+    target_tier = 1 if (t1_hits >= 1 or re.search(r"\b(?:t1|tier\s*1)\b", raw_all_text, re.I)) else 2
+    return ParsedCraftTarget(
+        base_id=base.id,
+        base_name=base.name,
+        item_label=item_label or base.name,
+        desired_mod_groups=matched_prefixes + matched_suffixes,
+        target_tier=target_tier,
+        unmatched_lines=unmatched[:6],
+        source_kind=source_kind,
+    )

@@ -344,6 +344,37 @@ class MarketTabMixin:
         self.btn_check_wl.clicked.connect(self._check_all_watchlist_queries)
         row3.addWidget(self.btn_check_wl)
 
+        row3.addWidget(QLabel("<span style='color:#9c9488;font-size:10.5px;'>Tope:</span>"))
+        self.spn_wl_budget = QSpinBox()
+        self.spn_wl_budget.setRange(0, 5000)
+        self.spn_wl_budget.setSpecialValueText("Sin tope")
+        self.spn_wl_budget.setSuffix(" Ex")
+        self.spn_wl_budget.setFixedWidth(84)
+        self.spn_wl_budget.setToolTip("Presupuesto máximo en Exalted al guardar una búsqueda en Watchlist (0 = sin alerta).")
+        row3.addWidget(self.spn_wl_budget)
+
+        self.chk_wl_auto = QCheckBox("🔔 Auto")
+        self.chk_wl_auto.setToolTip("Revisa la Watchlist en segundo plano y avisa si aparece una oferta por debajo del tope.")
+        self.chk_wl_auto.setChecked(bool(self.settings.get("watchlist_auto_poll", False)))
+        self.chk_wl_auto.toggled.connect(self._on_watchlist_auto_poll_changed)
+        row3.addWidget(self.chk_wl_auto)
+
+        self.cmb_wl_interval = QComboBox()
+        self.cmb_wl_interval.addItem("5 min", 5)
+        self.cmb_wl_interval.addItem("10 min", 10)
+        cur_wl_min = int(self.settings.get("watchlist_poll_minutes", 5) or 5)
+        idx_wl_m = self.cmb_wl_interval.findData(cur_wl_min)
+        if idx_wl_m >= 0:
+            self.cmb_wl_interval.setCurrentIndex(idx_wl_m)
+        self.cmb_wl_interval.setFixedWidth(68)
+        self.cmb_wl_interval.currentIndexChanged.connect(lambda _=0: self._on_watchlist_auto_poll_changed(self.chk_wl_auto.isChecked()))
+        row3.addWidget(self.cmb_wl_interval)
+
+        self._watchlist_notified_deals: set[tuple[str, str]] = set()
+        self._watchlist_poll_timer = QTimer(self)
+        self._watchlist_poll_timer.timeout.connect(lambda: self._check_all_watchlist_queries(from_auto_poll=True))
+        self._sync_watchlist_poll_timer()
+
         self.watchlist_pills_lay = QHBoxLayout()
         self.watchlist_pills_lay.setSpacing(4)
         row3.addLayout(self.watchlist_pills_lay, 1)
@@ -614,17 +645,45 @@ class MarketTabMixin:
             self.statusBar().showMessage("Escribe primero unos atributos para guardarlos en Watchlist.", 5000)
             return
         wl = list(self.settings.get("market_watchlist") or [])
+        budget = int(self.spn_wl_budget.value()) if hasattr(self, "spn_wl_budget") else 0
+        budgets = dict(self.settings.get("watchlist_budgets") or {})
+        if budget > 0:
+            budgets[q] = budget
+        else:
+            budgets.pop(q, None)
+        self.settings["watchlist_budgets"] = budgets
         if q not in wl:
             wl.append(q)
             self.settings["market_watchlist"] = wl[:6]
-            save_settings(self.settings)
-            self._rebuild_watchlist_pills()
-            self.statusBar().showMessage(f"⭐ Guardado en Watchlist: {q}", 5000)
+        save_settings(self.settings)
+        self._rebuild_watchlist_pills()
+        extra = f" (alerta ≤ {budget} Ex)" if budget > 0 else ""
+        self.statusBar().showMessage(f"⭐ Guardado en Watchlist: {q}{extra}", 5000)
+
+    def _on_watchlist_auto_poll_changed(self, checked: bool) -> None:
+        self.settings["watchlist_auto_poll"] = bool(checked)
+        mins = int(self.cmb_wl_interval.currentData() or 5) if hasattr(self, "cmb_wl_interval") else 5
+        self.settings["watchlist_poll_minutes"] = mins
+        save_settings(self.settings)
+        self._sync_watchlist_poll_timer()
+
+    def _sync_watchlist_poll_timer(self) -> None:
+        if not hasattr(self, "_watchlist_poll_timer"):
+            return
+        enabled = bool(self.settings.get("watchlist_auto_poll", False))
+        mins = max(5, int(self.settings.get("watchlist_poll_minutes", 5) or 5))
+        if enabled:
+            self._watchlist_poll_timer.start(mins * 60 * 1000)
+        else:
+            self._watchlist_poll_timer.stop()
 
 
     def _remove_watchlist_item(self, query: str) -> None:
         wl = [x for x in (self.settings.get("market_watchlist") or []) if x != query]
         self.settings["market_watchlist"] = wl
+        budgets = dict(self.settings.get("watchlist_budgets") or {})
+        budgets.pop(query, None)
+        self.settings["watchlist_budgets"] = budgets
         self._watchlist_prices.pop(query, None)
         save_settings(self.settings)
         self._rebuild_watchlist_pills()
@@ -635,12 +694,13 @@ class MarketTabMixin:
         self._run_manual_market_search()
 
 
-    def _check_all_watchlist_queries(self) -> None:
+    def _check_all_watchlist_queries(self, from_auto_poll: bool = False) -> None:
         if self._watchlist_checking:
             return
         wl = list(self.settings.get("market_watchlist") or [])[:5]
         if not wl:
-            self.statusBar().showMessage("Guarda primero alguna búsqueda en la Watchlist para revisarla.", 4000)
+            if not from_auto_poll:
+                self.statusBar().showMessage("Guarda primero alguna búsqueda en la Watchlist para revisarla.", 4000)
             return
         league = self.settings.get("selected_league", "Conquerors of Wraeclast")
         online_opt = str(self.cmb_online.currentData() or "online") if hasattr(self, "cmb_online") else "online"
@@ -696,6 +756,30 @@ class MarketTabMixin:
     def _on_watchlist_item_checked(self, query: str, badge: str, detail: str) -> None:
         self._watchlist_prices[query] = (badge, detail)
         self._rebuild_watchlist_pills()
+        budgets = dict(self.settings.get("watchlist_budgets") or {})
+        budget_ex = int(budgets.get(query, 0) or 0)
+        if budget_ex > 0 and badge not in ("0 ofertas", "429", "Error"):
+            from .ui_overlay import _parse_price_to_ex_hint
+            min_ex = _parse_price_to_ex_hint(badge)
+            deal_key = (query, badge)
+            if not hasattr(self, "_watchlist_notified_deals"):
+                self._watchlist_notified_deals = set()
+            if 0 < min_ex <= float(budget_ex) and deal_key not in self._watchlist_notified_deals:
+                self._watchlist_notified_deals.add(deal_key)
+                alert_msg = f"⭐ ¡Oferta Watchlist! {query[:36]} a {badge} (≤ {budget_ex} Ex)"
+                self.statusBar().showMessage(alert_msg, 12000)
+                if hasattr(self, "snackbar") and self.snackbar is not None:
+                    self.snackbar.show_message(alert_msg, "success")
+                if hasattr(self, "phase_toast") and self.phase_toast is not None:
+                    try:
+                        self.phase_toast.show_toast("⭐ Oferta Watchlist", alert_msg, duration_ms=9000)
+                    except Exception:
+                        pass
+                if hasattr(self, "_play_app_sound"):
+                    try:
+                        self._play_app_sound("whisper")
+                    except Exception:
+                        pass
 
 
     def _on_watchlist_batch_finished(self, summary: str) -> None:
@@ -717,14 +801,17 @@ class MarketTabMixin:
             self.watchlist_pills_lay.addWidget(lbl)
         for q in wl[:5]:
             short = q if len(q) <= 22 else q[:21] + "…"
+            budgets = dict(self.settings.get("watchlist_budgets") or {})
+            b_ex = int(budgets.get(q, 0) or 0)
+            b_tag = f" ≤{b_ex}Ex" if b_ex > 0 else ""
             price_info = self._watchlist_prices.get(q)
             if price_info:
                 badge, detail = price_info
-                btn_txt = f"🔎 {short} · {badge}"
+                btn_txt = f"🔎 {short}{b_tag} · {badge}"
                 tip = f"Buscar: {q}\n{detail}"
             else:
-                btn_txt = f"🔎 {short}"
-                tip = f"Buscar: {q}"
+                btn_txt = f"🔎 {short}{b_tag}"
+                tip = f"Buscar: {q}" + (f"\nAlerta si baja de {b_ex} Ex" if b_ex > 0 else "")
             btn = QPushButton(btn_txt)
             btn.setObjectName("AttrChipBtn")
             btn.setToolTip(tip)

@@ -170,3 +170,85 @@ def compute_app_health_items(
         except OSError:
             pass
     return items[:3]
+
+
+# ==============================================================================
+# CALCULADORA DE SPIRIT (AURAS / BUFFS) Y PROGRESIÓN DE ATLAS (PoE 2)
+# ==============================================================================
+POE2_SPIRIT_BUFFS: tuple[dict[str, object], ...] = (
+    {"id": "herald_of_ice", "name": "Herald of Ice", "cost": 30, "category": "Herald"},
+    {"id": "herald_of_thunder", "name": "Herald of Thunder", "cost": 30, "category": "Herald"},
+    {"id": "herald_of_ash", "name": "Herald of Ash", "cost": 30, "category": "Herald"},
+    {"id": "herald_of_plague", "name": "Herald of Plague", "cost": 30, "category": "Herald"},
+    {"id": "herald_of_blood", "name": "Herald of Blood", "cost": 30, "category": "Herald"},
+    {"id": "wind_dancer", "name": "Wind Dancer", "cost": 30, "category": "Defensa"},
+    {"id": "ghost_dance", "name": "Ghost Dance", "cost": 30, "category": "Defensa"},
+    {"id": "grim_feast", "name": "Grim Feast", "cost": 30, "category": "Defensa"},
+    {"id": "scavenged_plating", "name": "Scavenged Plating", "cost": 30, "category": "Defensa"},
+    {"id": "barkskin", "name": "Barkskin", "cost": 30, "category": "Defensa"},
+    {"id": "withering_presence", "name": "Withering Presence", "cost": 30, "category": "Ofensiva"},
+    {"id": "berserk", "name": "Berserk", "cost": 30, "category": "Ofensiva"},
+    {"id": "charge_infusion", "name": "Charge Infusion", "cost": 30, "category": "Ofensiva"},
+    {"id": "blasphemy", "name": "Blasphemy (1 Maldición)", "cost": 60, "category": "Meta / Trigger"},
+    {"id": "cast_on_crit", "name": "Cast on Critical", "cost": 100, "category": "Meta / Trigger"},
+    {"id": "cast_on_freeze", "name": "Cast on Freeze", "cost": 60, "category": "Meta / Trigger"},
+    {"id": "cast_on_shock", "name": "Cast on Shock", "cost": 60, "category": "Meta / Trigger"},
+    {"id": "cast_on_ignite", "name": "Cast on Ignite", "cost": 60, "category": "Meta / Trigger"},
+    {"id": "cast_on_minion_death", "name": "Cast on Minion Death", "cost": 60, "category": "Meta / Trigger"},
+    {"id": "archmage", "name": "Archmage", "cost": 100, "category": "Meta / Trigger"},
+    {"id": "blink", "name": "Blink", "cost": 60, "category": "Utilidad"},
+    {"id": "support_clarity", "name": "Clarity (soporte +10)", "cost": 10, "category": "Soporte"},
+    {"id": "support_vitality", "name": "Vitality (soporte +20)", "cost": 20, "category": "Soporte"},
+    {"id": "support_precision", "name": "Precision (soporte +10)", "cost": 10, "category": "Soporte"},
+    {"id": "support_cannibalism", "name": "Cannibalism (soporte +15)", "cost": 15, "category": "Soporte"},
+    {"id": "skeletal_warriors", "name": "Skeletal Warriors (×2)", "cost": 40, "category": "Minions"},
+)
+
+ATLAS_PROGRESSION_TRACKS: tuple[dict[str, object], ...] = (
+    {"id": "atlas_core", "label": "🗺️ Atlas Principal (Mapas / Nexus)", "max": 40, "step": 2, "hint": "Corrupted Nexus y misiones de Doryani"},
+    {"id": "atlas_bosses", "label": "👑 Map Bosses (Pinnacle / Arbiter)", "max": 10, "step": 2, "hint": "Jefes de mapa de Tier alto + Arbiter"},
+    {"id": "atlas_breach", "label": "🟣 Breach (Xesht)", "max": 8, "step": 2, "hint": "4 dificultades de Breachstone"},
+    {"id": "atlas_ritual", "label": "🩸 Ritual (King in the Mists)", "max": 8, "step": 2, "hint": "Audience with the King"},
+    {"id": "atlas_delirium", "label": "🌫️ Delirium (Simulacrum)", "max": 8, "step": 2, "hint": "4 dificultades de Simulacrum"},
+    {"id": "atlas_expedition", "label": "💣 Expedition (Olroth)", "max": 8, "step": 2, "hint": "Logbooks con jefe Olroth"},
+)
+
+
+def compute_spirit_budget(
+    char: Optional[CharacterState],
+    selected_buff_ids: Optional[list[str]] = None,
+) -> dict[str, object]:
+    """Calcula el Spirit total disponible (Campaña + Equipo) vs Spirit reservado por buffs."""
+    lvl = max(1, int(getattr(char, "level", 1) or 1)) if char is not None else 1
+    if lvl >= 55:
+        campaign_spirit = 100
+    elif lvl >= 25:
+        campaign_spirit = 60
+    else:
+        campaign_spirit = 30
+
+    gear_spirit = 0
+    if char is not None:
+        for ent in (char.equipped_items or {}).values():
+            if not isinstance(ent, dict):
+                continue
+            st = dict(ent.get("stats") or {})
+            try:
+                gear_spirit += int(round(float(st.get("spirit", 0) or 0)))
+            except (TypeError, ValueError):
+                pass
+
+    chosen = set(selected_buff_ids if selected_buff_ids is not None else (getattr(char, "active_spirit_buffs", []) or []))
+    buff_costs = {str(b["id"]): int(b["cost"]) for b in POE2_SPIRIT_BUFFS}
+    reserved = sum(buff_costs.get(bid, 0) for bid in chosen)
+    total = campaign_spirit + gear_spirit
+    free = total - reserved
+    return {
+        "campaign_spirit": campaign_spirit,
+        "gear_spirit": gear_spirit,
+        "total_spirit": total,
+        "reserved_spirit": reserved,
+        "free_spirit": free,
+        "deficit": max(0, -free),
+        "ok": free >= 0,
+    }

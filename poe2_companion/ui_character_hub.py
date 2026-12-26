@@ -44,7 +44,8 @@ from PySide6.QtWidgets import (
 
 from .gear_advisor import compute_priority_upgrades
 from .icon_manager import IconManager
-from .item_evaluator import EQUIPMENT_SLOT_LABELS
+from .item_evaluator import EQUIPMENT_SLOT_LABELS, detect_free_gear_upgrades
+from .progression_advisor import ATLAS_PROGRESSION_TRACKS, POE2_SPIRIT_BUFFS, compute_spirit_budget
 from .ui_ingame_widgets import Poe2CheatsheetWidget, RegexBuilderWidget, TradeQueueWidget
 from .loot_filter_gen import (
     FILTER_BEAM_COLORS,
@@ -101,6 +102,7 @@ class CharacterHubWidget(QWidget):
         on_focus_tree_node: Optional[Callable[[str], None]] = None,
         on_copy_feedback: Optional[Callable[[str], None]] = None,
         on_toggle_auto_f9_loot: Optional[Callable[[bool], None]] = None,
+        on_character_state_changed: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -120,8 +122,13 @@ class CharacterHubWidget(QWidget):
         self.on_focus_tree_node = on_focus_tree_node
         self.on_copy_feedback = on_copy_feedback
         self.on_toggle_auto_f9_loot = on_toggle_auto_f9_loot
+        self.on_character_state_changed = on_character_state_changed
 
         self._equip_scan_active: bool = False
+        self._spirit_checks: dict[str, QCheckBox] = {}
+        self._atlas_spinboxes: dict[str, QSpinBox] = {}
+        self._atlas_bars: dict[str, QProgressBar] = {}
+        self._loading_spirit_atlas_ui: bool = False
         self._last_char: Optional[CharacterState] = None
         self._last_build: Optional[BuildGuide] = None
         self._last_progress: Optional[PhaseProgressReport] = None
@@ -164,6 +171,7 @@ class CharacterHubWidget(QWidget):
             on_search_unique=self.on_search_unique,
         )
         self.sub_tabs.addTab(self.cheatsheet, "📖 Chuleta")
+        self.sub_tabs.addTab(self._build_spirit_atlas_tab(), "✨ Spirit && Atlas")
         root.addWidget(self.sub_tabs, 1)
 
     def _on_trade_queue_count_changed(self, count: int) -> None:
@@ -293,6 +301,15 @@ class CharacterHubWidget(QWidget):
         )
         sc_lay.addWidget(self.lbl_global_caps_bar)
 
+        self.lbl_free_upgrades_strip = QLabel("")
+        self.lbl_free_upgrades_strip.setWordWrap(True)
+        self.lbl_free_upgrades_strip.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_free_upgrades_strip.setStyleSheet(
+            "color:#fde68a; background:#2b2110; border:1px solid #d97706; border-radius:6px; padding:5px 9px; font-size:10.5px;"
+        )
+        self.lbl_free_upgrades_strip.hide()
+        sc_lay.addWidget(self.lbl_free_upgrades_strip)
+
         self.phase_uniques_row = QHBoxLayout()
         self.phase_uniques_row.setSpacing(6)
         sc_lay.addLayout(self.phase_uniques_row)
@@ -369,10 +386,36 @@ class CharacterHubWidget(QWidget):
             bd.setToolTip(f"Registra un drop rápido ({lbl_d}) en la ganancia por hora de esta sesión.")
             bd.clicked.connect(lambda _=False, nm=drop_nm, val=ex_v: self._record_quick_drop(nm, val))
             ctl_row.addWidget(bd)
+        btn_undo_drop = QPushButton("↩️ Deshacer")
+        btn_undo_drop.setToolTip("Elimina el último drop o venta registrada en esta sesión.")
+        btn_undo_drop.clicked.connect(self._undo_last_session_sale)
+        ctl_row.addWidget(btn_undo_drop)
         btn_reset = QPushButton("🔄 Reiniciar Sesión")
         btn_reset.clicked.connect(self._reset_session)
         ctl_row.addWidget(btn_reset)
         lay.addLayout(ctl_row)
+
+        goal_row = QHBoxLayout()
+        goal_row.setSpacing(8)
+        goal_row.addWidget(QLabel("<span style='color:#d6cfc2;font-size:11px;'>🎯 Meta horaria:</span>"))
+        self.spn_sess_goal_ex = QSpinBox()
+        self.spn_sess_goal_ex.setRange(10, 5000)
+        self.spn_sess_goal_ex.setSingleStep(10)
+        self.spn_sess_goal_ex.setValue(100)
+        self.spn_sess_goal_ex.setSuffix(" Ex/h")
+        self.spn_sess_goal_ex.setFixedWidth(92)
+        self.spn_sess_goal_ex.valueChanged.connect(lambda _=0: self._refresh_session())
+        goal_row.addWidget(self.spn_sess_goal_ex)
+        self.prg_sess_hourly = QProgressBar()
+        self.prg_sess_hourly.setRange(0, 100)
+        self.prg_sess_hourly.setValue(0)
+        self.prg_sess_hourly.setFormat("0 / 100 Ex/h (0%)")
+        self.prg_sess_hourly.setFixedHeight(18)
+        self.prg_sess_hourly.setStyleSheet(
+            "QProgressBar { font-size:10.5px; } QProgressBar::chunk { background: #34d399; border-radius:4px; }"
+        )
+        goal_row.addWidget(self.prg_sess_hourly, 1)
+        lay.addLayout(goal_row)
 
         self.chk_auto_log_f9_loot = QCheckBox(
             "💰 Auto-sumar drops a Sesión al tasar con F9 (modo WealthyExile — dedupe 5s)"
@@ -398,15 +441,16 @@ class CharacterHubWidget(QWidget):
         lg_lay.addWidget(self.tbl_runs)
         split.addWidget(left_grp)
 
-        right_grp = QGroupBox("💰 Ventas susurradas (Trade Whispers)")
+        right_grp = QGroupBox("💰 Ventas y Drops de la sesión")
         rg_lay = QVBoxLayout(right_grp)
-        self.tbl_sales = QTableWidget(0, 4)
+        self.tbl_sales = QTableWidget(0, 5)
         self.tbl_sales.setObjectName("MarketTable")
         self.tbl_sales.verticalHeader().setVisible(False)
         self.tbl_sales.setAlternatingRowColors(True)
         self.tbl_sales.setShowGrid(False)
-        self.tbl_sales.setHorizontalHeaderLabels(["Hora", "Comprador", "Objeto", "Precio"])
+        self.tbl_sales.setHorizontalHeaderLabels(["Hora", "Tipo / Comprador", "Objeto / Drop", "Precio", ""])
         self.tbl_sales.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.tbl_sales.setColumnWidth(4, 34)
         self.tbl_sales.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         rg_lay.addWidget(self.tbl_sales)
         split.addWidget(right_grp)
@@ -738,6 +782,7 @@ class CharacterHubWidget(QWidget):
         self._last_build = build
         self._last_progress = phase_progress
         self._refresh_paperdoll(char)
+        self._refresh_spirit_atlas(char)
         self._refresh_phase_uniques_strip(phase_progress)
         self._refresh_priority_upgrades(char, build)
         self._refresh_session()
@@ -791,6 +836,11 @@ class CharacterHubWidget(QWidget):
         r2 = equipped.get("ring2")
         if r1 and r2 and r1.get("fingerprint") and r1.get("fingerprint") == r2.get("fingerprint"):
             dup_notes["ring2"] = "⚠️ Duplicado con Anillo 1 — pulsa ✕ o Re-evaluar"
+
+        free_upgrades = detect_free_gear_upgrades(char)
+        free_by_slot: dict[str, list[str]] = {}
+        for fu in free_upgrades:
+            free_by_slot.setdefault(fu["slot_key"], []).append(fu["tag"])
 
         for idx, (slot_key, slot_label) in enumerate(EQUIPMENT_SLOT_LABELS.items()):
             entry = equipped.get(slot_key)
@@ -883,6 +933,9 @@ class CharacterHubWidget(QWidget):
                 elif dps > 0 and pdps <= 0:
                     stats_bits.append(f"DPS {dps:.0f}")
                 st_d = dict(entry.get("stats") or {})
+                arm_v = int(round(float(entry.get("armour", 0) or 0)))
+                eva_v = int(round(float(entry.get("evasion", 0) or 0)))
+                es_v = int(round(float(entry.get("energy_shield", 0) or 0)))
                 life_v = int(round(float(st_d.get("life", st_d.get("life_total", 0)) or 0)))
                 spirit_v = int(round(float(st_d.get("spirit", 0) or 0)))
                 ms_v = int(round(float(st_d.get("move_speed", st_d.get("move_speed_pct", 0)) or 0)))
@@ -901,8 +954,6 @@ class CharacterHubWidget(QWidget):
                     stats_bits.append(f"+{ele_res_v}% Res tot.")
                 if rar_v > 0:
                     stats_bits.append(f"+{rar_v}% Rarity")
-                arm_v = int(round(float(entry.get("armour", 0) or 0)))
-                eva_v = int(round(float(entry.get("evasion", 0) or 0)))
                 if arm_v > 0:
                     stats_bits.append(f"Arm {arm_v}")
                 if eva_v > 0:
@@ -932,6 +983,13 @@ class CharacterHubWidget(QWidget):
                     l_dup.setStyleSheet("border:none; background:transparent;")
                     l_dup.setWordWrap(True)
                     txt_col.addWidget(l_dup)
+                if slot_key in free_by_slot:
+                    l_fu = QLabel(
+                        f"<span style='color:#fde68a;font-size:9.5px;font-weight:700;'>⚡ Gratis: {_esc(' · '.join(free_by_slot[slot_key]))}</span>"
+                    )
+                    l_fu.setStyleSheet("border:none; background:transparent;")
+                    l_fu.setWordWrap(True)
+                    txt_col.addWidget(l_fu)
             else:
                 l_emp = QLabel("<i style='color:#6b7280;font-size:11px;'>Sin fijar — usa Escaneo Ctrl+C o pega aquí</i>")
                 l_emp.setWordWrap(True)
@@ -990,8 +1048,17 @@ class CharacterHubWidget(QWidget):
                 f"   |   💪 STR <b>+{int(round(gs['strength']))}</b> · "
                 f"🏹 DEX <b>+{int(round(gs['dexterity']))}</b> · "
                 f"🧠 INT <b>+{int(round(gs['intelligence']))}</b> · "
-                f"✨ Spirit <b>+{int(round(gs['spirit']))}</b>"
+                f"✨ Spirit <b>+{int(round(gs['spirit']))}</b>{self._spirit_inline_suffix(char)}"
             )
+
+        if hasattr(self, "lbl_free_upgrades_strip"):
+            if free_upgrades:
+                fu_txt = " · ".join(_esc(fu["message"]) for fu in free_upgrades[:4])
+                more = f" (+{len(free_upgrades) - 4} más)" if len(free_upgrades) > 4 else ""
+                self.lbl_free_upgrades_strip.setText(f"⚡ <b>Mejoras GRATIS detectadas:</b> {fu_txt}{more}")
+                self.lbl_free_upgrades_strip.show()
+            else:
+                self.lbl_free_upgrades_strip.hide()
 
         if scored:
             weak_slot, weak_sc = min(scored, key=lambda x: x[1])
@@ -1043,13 +1110,258 @@ class CharacterHubWidget(QWidget):
             self.tbl_runs.setItem(r, 2, QTableWidgetItem(str(run.area_level or "-")))
             self.tbl_runs.setItem(r, 3, QTableWidgetItem(_fmt_duration(run.duration_sec)))
 
-        sales = list(reversed(self.session_tracker.sales[-40:]))
+        if hasattr(self, "prg_sess_hourly") and hasattr(self, "spn_sess_goal_ex"):
+            goal_ex = max(1, int(self.spn_sess_goal_ex.value()))
+            cur_ex_hr = float(sm.get("exalted_per_hour", 0.0) or 0.0)
+            pct = min(100, int(round((cur_ex_hr / goal_ex) * 100.0)))
+            self.prg_sess_hourly.setValue(pct)
+            self.prg_sess_hourly.setFormat(f"{cur_ex_hr:.1f} / {goal_ex} Ex/h ({pct}%)")
+
+        sales_all = self.session_tracker.sales
+        sales_slice_start = max(0, len(sales_all) - 40)
+        sales = list(reversed(list(enumerate(sales_all[sales_slice_start:], start=sales_slice_start))))
         self.tbl_sales.setRowCount(len(sales))
-        for r, sale in enumerate(sales):
+        for r, (real_idx, sale) in enumerate(sales):
             self.tbl_sales.setItem(r, 0, QTableWidgetItem(sale.timestamp[-8:]))
             self.tbl_sales.setItem(r, 1, QTableWidgetItem(sale.buyer))
             self.tbl_sales.setItem(r, 2, QTableWidgetItem(sale.item))
             self.tbl_sales.setItem(r, 3, QTableWidgetItem(sale.price_label))
+            btn_rm = QPushButton("✕")
+            btn_rm.setFixedSize(24, 20)
+            btn_rm.setToolTip("Quitar este drop/venta de la sesión")
+            btn_rm.setStyleSheet("font-size:10px; padding:0px; font-weight:800;")
+            btn_rm.clicked.connect(lambda _=False, ri=real_idx: self._remove_session_sale(ri))
+            self.tbl_sales.setCellWidget(r, 4, btn_rm)
+
+    def _remove_session_sale(self, real_index: int) -> None:
+        self.session_tracker.remove_sale_at(real_index)
+        try:
+            from .storage import save_session_history
+            save_session_history(self.session_tracker.to_dict())
+        except Exception:
+            pass
+        self._refresh_session()
+
+    def _undo_last_session_sale(self) -> None:
+        removed = self.session_tracker.undo_last_sale()
+        if removed is not None:
+            try:
+                from .storage import save_session_history
+                save_session_history(self.session_tracker.to_dict())
+            except Exception:
+                pass
+            self._refresh_session()
+
+    # ------------------------------------------------------------------
+    # SUB-PESTAÑA: ✨ SPIRIT & ATLAS (Calculadora + Checklist por PJ)
+    # ------------------------------------------------------------------
+    def _spirit_inline_suffix(self, char: Optional[CharacterState]) -> str:
+        if char is None or not (char.active_spirit_buffs or []):
+            return ""
+        sb = compute_spirit_budget(char)
+        col = "#4ade80" if sb["ok"] else "#f87171"
+        return f" · <b style='color:{col};'>Auras {sb['reserved_spirit']}/{sb['total_spirit']}</b>"
+
+    def _build_spirit_atlas_tab(self) -> QWidget:
+        page = QWidget()
+        root = QHBoxLayout(page)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(10)
+
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+
+        # Panel Izquierdo: Calculadora de Spirit
+        grp_sp = QGroupBox("✨ Calculadora de Spirit (Auras / Buffs)")
+        sp_lay = QVBoxLayout(grp_sp)
+        sp_lay.setSpacing(8)
+        self.lbl_spirit_summary = QLabel("Selecciona un personaje para calcular tu Spirit.")
+        self.lbl_spirit_summary.setWordWrap(True)
+        self.lbl_spirit_summary.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_spirit_summary.setStyleSheet(
+            "background:#141724; border:1px solid #353c52; border-radius:7px; padding:8px 10px; font-size:11.5px;"
+        )
+        sp_lay.addWidget(self.lbl_spirit_summary)
+
+        self.prg_spirit = QProgressBar()
+        self.prg_spirit.setRange(0, 100)
+        self.prg_spirit.setValue(0)
+        self.prg_spirit.setFixedHeight(18)
+        sp_lay.addWidget(self.prg_spirit)
+
+        sp_scroll = QScrollArea()
+        sp_scroll.setWidgetResizable(True)
+        sp_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        sp_scroll.setStyleSheet("background:transparent;")
+        sp_inner = QWidget()
+        sp_grid = QGridLayout(sp_inner)
+        sp_grid.setContentsMargins(2, 2, 4, 2)
+        sp_grid.setSpacing(5)
+        for i, buff in enumerate(POE2_SPIRIT_BUFFS):
+            bid = str(buff["id"])
+            cb = QCheckBox(f"{buff['name']} ({buff['cost']})")
+            cb.setToolTip(f"Categoría: {buff['category']} · Reserva {buff['cost']} Spirit")
+            cb.setStyleSheet("font-size:11px;")
+            cb.toggled.connect(lambda _=False: self._on_spirit_buffs_changed())
+            self._spirit_checks[bid] = cb
+            sp_grid.addWidget(cb, i // 2, i % 2)
+        sp_scroll.setWidget(sp_inner)
+        sp_lay.addWidget(sp_scroll, 1)
+        split.addWidget(grp_sp)
+
+        # Panel Derecho: Checklist de Progresión de Atlas & Jefes
+        grp_at = QGroupBox("🗺️ Checklist de Progresión de Atlas & Jefes")
+        at_lay = QVBoxLayout(grp_at)
+        at_lay.setSpacing(8)
+        self.lbl_atlas_total = QLabel("<b>Total Atlas: 0 / 82 puntos</b>")
+        self.lbl_atlas_total.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_atlas_total.setStyleSheet(
+            "background:#141724; border:1px solid #353c52; border-radius:7px; padding:8px 10px; font-size:12px;"
+        )
+        at_lay.addWidget(self.lbl_atlas_total)
+
+        self.prg_atlas_total = QProgressBar()
+        self.prg_atlas_total.setRange(0, sum(int(t["max"]) for t in ATLAS_PROGRESSION_TRACKS))
+        self.prg_atlas_total.setValue(0)
+        self.prg_atlas_total.setFixedHeight(18)
+        at_lay.addWidget(self.prg_atlas_total)
+
+        for track in ATLAS_PROGRESSION_TRACKS:
+            tid = str(track["id"])
+            tmax = int(track["max"])
+            tstep = int(track["step"])
+            row_f = QFrame()
+            row_f.setStyleSheet(".QFrame { background:#131622; border:1px solid #2e354a; border-radius:7px; }")
+            rl = QVBoxLayout(row_f)
+            rl.setContentsMargins(10, 7, 10, 7)
+            rl.setSpacing(4)
+
+            top = QHBoxLayout()
+            lbl_t = QLabel(f"<b>{_esc(str(track['label']))}</b> <span style='color:#9ca3af;font-size:10px;'>— {_esc(str(track['hint']))}</span>")
+            lbl_t.setTextFormat(Qt.TextFormat.RichText)
+            lbl_t.setWordWrap(True)
+            lbl_t.setStyleSheet("border:none; background:transparent;")
+            top.addWidget(lbl_t, 1)
+
+            b_dec = QPushButton(f"-{tstep}")
+            b_dec.setFixedWidth(34)
+            b_dec.clicked.connect(lambda _=False, k=tid, d=-tstep, mx=tmax: self._step_atlas_track(k, d, mx))
+            top.addWidget(b_dec)
+
+            spn = QSpinBox()
+            spn.setRange(0, tmax)
+            spn.setSuffix(f" / {tmax}")
+            spn.setFixedWidth(78)
+            spn.valueChanged.connect(lambda val, k=tid: self._on_atlas_track_changed(k, int(val)))
+            self._atlas_spinboxes[tid] = spn
+            top.addWidget(spn)
+
+            b_inc = QPushButton(f"+{tstep}")
+            b_inc.setFixedWidth(34)
+            b_inc.clicked.connect(lambda _=False, k=tid, d=tstep, mx=tmax: self._step_atlas_track(k, d, mx))
+            top.addWidget(b_inc)
+            rl.addLayout(top)
+
+            bar = QProgressBar()
+            bar.setRange(0, tmax)
+            bar.setValue(0)
+            bar.setFixedHeight(10)
+            bar.setTextVisible(False)
+            bar.setStyleSheet("QProgressBar::chunk { background:#eab308; border-radius:4px; }")
+            self._atlas_bars[tid] = bar
+            rl.addWidget(bar)
+            at_lay.addWidget(row_f)
+
+        at_lay.addStretch(1)
+        split.addWidget(grp_at)
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 1)
+        root.addWidget(split, 1)
+        return page
+
+    def _refresh_spirit_atlas(self, char: Optional[CharacterState]) -> None:
+        if not hasattr(self, "lbl_spirit_summary"):
+            return
+        self._loading_spirit_atlas_ui = True
+        try:
+            active_buffs = set(char.active_spirit_buffs or []) if char else set()
+            for bid, cb in self._spirit_checks.items():
+                cb.setChecked(bid in active_buffs)
+            self._update_spirit_budget_ui(char)
+
+            ap = dict(char.atlas_progress or {}) if char else {}
+            total_pts = 0
+            total_max = 0
+            for track in ATLAS_PROGRESSION_TRACKS:
+                tid = str(track["id"])
+                tmax = int(track["max"])
+                val = max(0, min(tmax, int(ap.get(tid, 0) or 0)))
+                total_pts += val
+                total_max += tmax
+                if tid in self._atlas_spinboxes:
+                    self._atlas_spinboxes[tid].setValue(val)
+                if tid in self._atlas_bars:
+                    self._atlas_bars[tid].setValue(val)
+            self.prg_atlas_total.setMaximum(max(1, total_max))
+            self.prg_atlas_total.setValue(total_pts)
+            pct = int(round((total_pts / max(1, total_max)) * 100.0))
+            self.lbl_atlas_total.setText(f"<b>Total Atlas ({_esc(char.name if char else '—')}): {total_pts} / {total_max} puntos ({pct}%)</b>")
+        finally:
+            self._loading_spirit_atlas_ui = False
+
+    def _update_spirit_budget_ui(self, char: Optional[CharacterState]) -> None:
+        if not hasattr(self, "lbl_spirit_summary"):
+            return
+        selected = [bid for bid, cb in self._spirit_checks.items() if cb.isChecked()]
+        sb = compute_spirit_budget(char, selected)
+        tot = int(sb["total_spirit"])
+        res = int(sb["reserved_spirit"])
+        free = int(sb["free_spirit"])
+        col = "#4ade80" if sb["ok"] else "#f87171"
+        state_txt = f"Libre: <b style='color:{col};'>+{free}</b>" if sb["ok"] else f"<b style='color:#f87171;'>⚠️ Faltan {sb['deficit']} de Spirit</b>"
+        self.lbl_spirit_summary.setText(
+            f"Campaña: <b>{sb['campaign_spirit']}</b> + Equipo: <b>+{sb['gear_spirit']}</b> = "
+            f"<b style='color:#93c5fd;'>{tot} Spirit</b> · Reservado: <b>{res}</b> · {state_txt}"
+        )
+        self.prg_spirit.setMaximum(max(1, tot, res))
+        self.prg_spirit.setValue(res)
+        self.prg_spirit.setFormat(f"{res} / {tot} Spirit")
+        self.prg_spirit.setStyleSheet(
+            f"QProgressBar {{ font-size:10.5px; }} QProgressBar::chunk {{ background:{'#34d399' if sb['ok'] else '#ef4444'}; border-radius:4px; }}"
+        )
+
+    def _on_spirit_buffs_changed(self) -> None:
+        if self._loading_spirit_atlas_ui:
+            return
+        char = self._last_char
+        if char is not None:
+            char.active_spirit_buffs = [bid for bid, cb in self._spirit_checks.items() if cb.isChecked()]
+            if self.on_character_state_changed:
+                self.on_character_state_changed()
+        self._update_spirit_budget_ui(char)
+
+    def _step_atlas_track(self, track_id: str, delta: int, max_val: int) -> None:
+        spn = self._atlas_spinboxes.get(track_id)
+        if spn is not None:
+            spn.setValue(max(0, min(max_val, spn.value() + delta)))
+
+    def _on_atlas_track_changed(self, track_id: str, value: int) -> None:
+        if self._loading_spirit_atlas_ui:
+            return
+        char = self._last_char
+        if char is not None:
+            ap = dict(char.atlas_progress or {})
+            ap[track_id] = max(0, int(value))
+            char.atlas_progress = ap
+            if self.on_character_state_changed:
+                self.on_character_state_changed()
+        if track_id in self._atlas_bars:
+            self._atlas_bars[track_id].setValue(value)
+        total_pts = sum(spn.value() for spn in self._atlas_spinboxes.values())
+        total_max = sum(int(t["max"]) for t in ATLAS_PROGRESSION_TRACKS)
+        pct = int(round((total_pts / max(1, total_max)) * 100.0))
+        self.prg_atlas_total.setValue(total_pts)
+        self.lbl_atlas_total.setText(f"<b>Total Atlas ({_esc(char.name if char else '—')}): {total_pts} / {total_max} puntos ({pct}%)</b>")
 
     def _reset_session(self) -> None:
         self.session_tracker.reset()

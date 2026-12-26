@@ -108,7 +108,7 @@ def check_for_updates(
         release_url = str(data.get("html_url") or data.get("url") or "").strip()
         download_url = str(data.get("download_url") or "").strip()
         checksum_url = str(data.get("checksum_url") or "").strip()
-        notes = str(data.get("body") or data.get("notes") or "").strip()[:500]
+        notes = str(data.get("body") or data.get("notes") or "").strip()[:1500]
         for asset in data.get("assets") or []:
             if not isinstance(asset, dict):
                 continue

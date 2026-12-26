@@ -329,6 +329,14 @@ _POBBIN_URL_RE = re.compile(
     r"^(?:https?://)?(?:www\.)?(?:pobb\.in/[A-Za-z0-9_-]{4,}|poe\.ninja/(?:poe2/)?pob/[A-Za-z0-9_-]{4,}|pastebin\.com/(?:raw/)?[A-Za-z0-9_-]{4,})(?:[/?#].*)?$",
     re.IGNORECASE,
 )
+_MAXROLL_URL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?maxroll\.gg/poe2/(?:build-guides|planner|pob)/[^\s]+$",
+    re.IGNORECASE,
+)
+_POENINJA_BUILD_URL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?poe\.ninja/(?:poe2/)?builds/[^\s]+$",
+    re.IGNORECASE,
+)
 
 
 def looks_like_pobbin_url(text: str) -> bool:
@@ -336,6 +344,123 @@ def looks_like_pobbin_url(text: str) -> bool:
     if not s or " " in s or "\n" in s:
         return False
     return bool(_POBBIN_URL_RE.match(s))
+
+
+def looks_like_maxroll_url(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or " " in s or "\n" in s:
+        return False
+    return bool(_MAXROLL_URL_RE.match(s))
+
+
+def looks_like_poeninja_build_url(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or " " in s or "\n" in s:
+        return False
+    return bool(_POENINJA_BUILD_URL_RE.match(s))
+
+
+def looks_like_external_build_url(text: str) -> bool:
+    return looks_like_pobbin_url(text) or looks_like_maxroll_url(text) or looks_like_poeninja_build_url(text)
+
+
+def parse_maxroll_or_poeninja_html(html: str, source_url: str = "") -> BuildGuide:
+    """Parsea HTML de Maxroll o poe.ninja en un BuildGuide (sin requerir red)."""
+    raw_html = str(html or "")
+    is_ninja = "poe.ninja" in (source_url or "").lower()
+    src_name = "poe.ninja" if is_ninja else "Maxroll"
+    src_tag = "poeninja" if is_ninja else "maxroll"
+
+    # Si el HTML embebe un código PoB 2, usarlo directamente (máxima fidelidad)
+    m_pob = re.search(r"\b(eN[A-Za-z0-9_\-+/=]{60,})\b", raw_html)
+    if m_pob:
+        try:
+            g = parse_pob2_code(m_pob.group(1), source_url=source_url)
+            g.author = g.author or src_name
+            g.import_source = src_tag
+            return g
+        except Exception:
+            pass
+
+    title = ""
+    m_title = re.search(r"<title[^>]*>(.*?)</title>", raw_html, re.IGNORECASE | re.DOTALL)
+    if m_title:
+        title = re.sub(r"\s+", " ", m_title.group(1)).strip()
+        title = re.sub(r"\s*[-|–]\s*(?:Maxroll\.gg|Maxroll|poe\.ninja).*$", "", title, flags=re.IGNORECASE).strip()
+
+    extra_lines: list[str] = []
+    m_next = re.search(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', raw_html, re.IGNORECASE | re.DOTALL)
+    if m_next:
+        try:
+            nd = json.loads(m_next.group(1))
+            if isinstance(nd, dict):
+                def _walk_strings(obj: Any, depth: int = 0) -> None:
+                    if depth > 6 or len(extra_lines) >= 160:
+                        return
+                    if isinstance(obj, str):
+                        s = obj.strip()
+                        if 3 <= len(s) <= 120 and not s.startswith(("http", "{", "[")):
+                            extra_lines.append(s)
+                    elif isinstance(obj, dict):
+                        for k, v in obj.items():
+                            if str(k).lower() in ("name", "title", "class", "ascendancy", "skills", "activeskills", "items", "uniques", "summary", "notes"):
+                                _walk_strings(v, depth + 1)
+                            elif depth < 3 and isinstance(v, (dict, list)):
+                                _walk_strings(v, depth + 1)
+                    elif isinstance(obj, list):
+                        for el in obj[:40]:
+                            _walk_strings(el, depth + 1)
+                _walk_strings(nd)
+        except Exception:
+            pass
+
+    cleaned_html = re.sub(r"<(?:script|style|noscript|svg)[^>]*>.*?</(?:script|style|noscript|svg)>", "\n", raw_html, flags=re.IGNORECASE | re.DOTALL)
+    cleaned_html = re.sub(r"<(?:br|p|div|li|h[1-6]|tr)[^>]*>", "\n", cleaned_html, flags=re.IGNORECASE)
+    text_only = re.sub(r"<[^>]+>", " ", cleaned_html)
+    import html as _html_mod
+    text_only = _html_mod.unescape(text_only)
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in text_only.splitlines() if ln.strip()]
+    if extra_lines:
+        lines = extra_lines + lines
+
+    guide = _parse_structured_text_lines(lines, title=title, source_url=source_url)
+    guide.author = src_name
+    guide.import_source = src_tag
+    if not guide.title or guide.title == "Build Importada de Mobalytics":
+        guide.title = title or f"Build Importada de {src_name}"
+    return guide
+
+
+def fetch_maxroll_or_poeninja_build(url: str, timeout: float = 12.0) -> BuildGuide:
+    norm_url = (url or "").strip()
+    if not norm_url.lower().startswith(("http://", "https://")):
+        norm_url = "https://" + norm_url
+    req = urllib.request.Request(
+        norm_url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="ignore")
+    except Exception as exc:
+        raise ValueError(
+            f"No se pudo descargar la página ({exc}).\n"
+            "Consejo: abre la guía en tu navegador, copia el texto (Ctrl+A, Ctrl+C) y usa '📋 Pegar PoB 2 / Texto Web'."
+        ) from exc
+
+    low = body[:4000].lower()
+    if "just a moment..." in low or "cf-challenge" in low or "enable javascript and cookies" in low:
+        raise ValueError(
+            "La web está protegida por verificación anti-bot.\n"
+            "Consejo: ábrela en tu navegador, copia el texto (Ctrl+A, Ctrl+C) y usa '📋 Pegar PoB 2 / Texto Web'."
+        )
+    return parse_maxroll_or_poeninja_html(body, source_url=norm_url)
 
 
 def fetch_pobbin_code(url: str, timeout: float = 10.0) -> str:
@@ -390,6 +515,8 @@ def fetch_pobbin_code(url: str, timeout: float = 10.0) -> str:
 
 def import_pob2_from_input(text_or_url: str) -> BuildGuide:
     s = (text_or_url or "").strip()
+    if looks_like_maxroll_url(s) or looks_like_poeninja_build_url(s):
+        return fetch_maxroll_or_poeninja_build(s)
     if looks_like_pobbin_url(s):
         norm_url = s if s.lower().startswith(("http://", "https://")) else ("https://" + s)
         code = fetch_pobbin_code(norm_url)

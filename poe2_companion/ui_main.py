@@ -453,6 +453,8 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             on_auto_hide_blur_toggled=self._on_overlay_auto_hide_blur_toggled,
             on_reset_all_windows=self._reset_all_window_geometries,
             on_open_slot_in_forge=self._open_forge_from_paperdoll,
+            on_craft_perfect_slot=self._open_slot_in_perfect_crafter,
+            on_preset_changed=self._on_overlay_preset_changed,
         )
         ov_op = float(self.settings.get("overlay_opacity", 0.90))
         self.overlay.setWindowOpacity(ov_op)
@@ -1083,6 +1085,9 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         self.lbl_update_banner_msg = QLabel("🎉 Nueva versión disponible.")
         self.lbl_update_banner_msg.setStyleSheet("color:#a7f3d0; font-size:12px; font-weight:700; border:none;")
         ub_lay.addWidget(self.lbl_update_banner_msg, 1)
+        self.btn_update_banner_notes = QPushButton("📋 Novedades")
+        self.btn_update_banner_notes.clicked.connect(self._show_update_release_notes)
+        ub_lay.addWidget(self.btn_update_banner_notes)
         self.btn_update_banner_go = QPushButton("⚡ Actualizar y reiniciar")
         self.btn_update_banner_go.setObjectName("SuccessBtn")
         self.btn_update_banner_go.clicked.connect(self._start_auto_update_install)
@@ -1135,6 +1140,7 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             on_focus_tree_node=self._focus_passive_node_by_label,
             on_copy_feedback=lambda msg: self.statusBar().showMessage(msg, 6000),
             on_toggle_auto_f9_loot=self._on_toggle_auto_f9_loot,
+            on_character_state_changed=lambda: save_characters(self.characters),
         )
         if hasattr(self.character_hub, "chk_auto_log_f9_loot"):
             self.character_hub.chk_auto_log_f9_loot.blockSignals(True)
@@ -1707,6 +1713,24 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
     def _open_forge_from_paperdoll(self, slot_key: str, entry: Optional[dict]) -> None:
         self.tabs.setCurrentIndex(TAB_CRAFTING)
         self.crafting_tab.load_slot_or_equipped(slot_key, entry)
+
+    def _open_slot_in_perfect_crafter(self, slot_key: str, rec: dict) -> None:
+        self.tabs.setCurrentIndex(TAB_CRAFTING)
+        if hasattr(self, "crafting_tab"):
+            self.crafting_tab.load_perfect_item_from_entry(slot_key, rec)
+
+    def _on_overlay_preset_changed(self, preset: str) -> None:
+        self.settings["overlay_preset"] = str(preset or "campaign")
+        save_settings(self.settings)
+        lbl = {
+            "campaign": "Campaña (guía completa)",
+            "farming": "Farmeo (barra 1-línea)",
+            "trade": "Alijo / Trade (solo F9 y susurros)",
+        }.get(preset, preset)
+        msg = f"🎚️ Preset de Overlay: {lbl}"
+        self.statusBar().showMessage(msg, 5000)
+        if hasattr(self, "snackbar") and self.snackbar is not None:
+            self.snackbar.show_message(msg, "info")
 
     def _search_upgrade_from_paperdoll(self, slot_key: str, entry: Optional[dict]) -> None:
         self.tabs.setCurrentIndex(TAB_MARKET)

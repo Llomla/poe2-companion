@@ -396,6 +396,7 @@ class DashboardTabMixin:
             on_paste_my_slot=lambda sk: self._register_clipboard_as_equipped(
                 preferred_slot_key=sk, from_paperdoll=True
             ),
+            on_open_unique_guide=self._open_unique_hunting_guide,
         )
         gear_tab_wrap = QWidget()
         gtw_lay = QVBoxLayout(gear_tab_wrap)
@@ -812,6 +813,14 @@ class DashboardTabMixin:
                     d_lbl.setWordWrap(True)
                     d_lbl.setStyleSheet("border:none; background:transparent;")
                     ul.addWidget(d_lbl)
+                btn_how = QPushButton("🎯 Cómo sacar")
+                btn_how.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+                btn_how.setStyleSheet(
+                    "QPushButton { background:#231b12; color:#fde68a; border:1px solid #6b4c24; border-radius:4px; font-size:10px; padding:2px 6px; }"
+                    "QPushButton:hover { background:#332617; }"
+                )
+                btn_how.clicked.connect(lambda _=False, n=uname: self._open_unique_hunting_guide(n))
+                ul.addWidget(btn_how)
                 u_grid.addWidget(u_card, idx_u // 2, idx_u % 2)
             self.gear_cards_lay.addLayout(u_grid)
 

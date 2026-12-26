@@ -44,6 +44,23 @@ _DATA_DIR_READY: bool = False
 _LAST_DPAPI_PAIR: tuple[str, str] = ("", "")
 
 
+def _is_valid_tree_json(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        if path.stat().st_size < 100_000:
+            return False
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return (
+            isinstance(data, dict)
+            and data.get("version") == "1_0_v3"
+            and bool(data.get("nodes"))
+            and bool(data.get("sprites"))
+        )
+    except Exception:
+        return False
+
+
 def ensure_data_dir() -> None:
     global _DATA_DIR_READY
     if _DATA_DIR_READY and DATA_DIR.is_dir():
@@ -52,21 +69,36 @@ def ensure_data_dir() -> None:
     if getattr(sys, "frozen", False):
         seed_dir = Path(getattr(sys, "_MEIPASS", BASE_DIR)) / "seed_data"
         if seed_dir.is_dir():
-            for fname in ("poe2_tree_1_0_v3.json", "icon_index.json", "trade_catalog_cache.json", "uniques_db.json"):
+            tree_src = seed_dir / "poe2_tree_1_0_v3.json"
+            tree_dst = DATA_DIR / "poe2_tree_1_0_v3.json"
+            if tree_src.is_file() and not _is_valid_tree_json(tree_dst):
+                try:
+                    shutil.copy2(tree_src, tree_dst)
+                except OSError:
+                    pass
+            for fname in ("icon_index.json", "trade_catalog_cache.json", "uniques_db.json"):
                 src = seed_dir / fname
                 dst = DATA_DIR / fname
-                if src.is_file() and not dst.is_file():
+                if src.is_file() and (not dst.is_file() or dst.stat().st_size < 10):
                     try:
                         shutil.copy2(src, dst)
                     except OSError:
                         pass
             src_assets = seed_dir / "assets"
             dst_assets = DATA_DIR / "assets"
-            if src_assets.is_dir() and not dst_assets.is_dir():
-                try:
-                    shutil.copytree(src_assets, dst_assets, dirs_exist_ok=True)
-                except OSError:
-                    pass
+            if src_assets.is_dir():
+                for src_fp in src_assets.rglob("*"):
+                    if not src_fp.is_file():
+                        continue
+                    rel = src_fp.relative_to(src_assets)
+                    dst_fp = dst_assets / rel
+                    try:
+                        needs_copy = (not dst_fp.is_file()) or (dst_fp.stat().st_size < 100)
+                        if needs_copy:
+                            dst_fp.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(src_fp, dst_fp)
+                    except OSError:
+                        pass
     _DATA_DIR_READY = True
 
 

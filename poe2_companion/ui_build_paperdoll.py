@@ -560,6 +560,9 @@ class _PaperdollSlotTile(QFrame):
             menu = QMenu(self)
             a_mkt = menu.addAction("🔍 Buscar en Mercado")
             a_mkt.triggered.connect(lambda: self.on_action("market", self.slot_key, self._rec))
+            if str(self._rec.get("rarity") or "").lower().startswith("uniq"):
+                a_hunt = menu.addAction("🎯 Cómo conseguir / Probabilidades")
+                a_hunt.triggered.connect(lambda: self.on_action("unique_guide", self.slot_key, self._rec))
             if self.slot_key in EQUIPMENT_SLOT_LABELS:
                 a_perf = menu.addAction("✨ Guía para armar este ítem")
                 a_perf.triggered.connect(lambda: self.on_action("perfect_craft", self.slot_key, self._rec))
@@ -583,6 +586,7 @@ class BuildGearPaperdollWidget(QWidget):
         on_open_slot_in_forge: Optional[Callable[[str, Optional[dict]], None]] = None,
         on_craft_perfect_slot: Optional[Callable[[str, dict[str, Any]], None]] = None,
         on_paste_my_slot: Optional[Callable[[str], None]] = None,
+        on_open_unique_guide: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -594,6 +598,7 @@ class BuildGearPaperdollWidget(QWidget):
         self.on_open_slot_in_forge = on_open_slot_in_forge
         self.on_craft_perfect_slot = on_craft_perfect_slot
         self.on_paste_my_slot = on_paste_my_slot
+        self.on_open_unique_guide = on_open_unique_guide
 
         self._tooltip_win = _PaperdollHoverTooltip()
         self.destroyed.connect(lambda *_: self._cleanup_tooltip())
@@ -704,6 +709,10 @@ class BuildGearPaperdollWidget(QWidget):
     def _on_tile_action(self, action: str, slot_key: str, rec: dict[str, Any]) -> None:
         if action == "market" and self.on_search_slot:
             self.on_search_slot(slot_key, rec)
+        elif action == "unique_guide" and self.on_open_unique_guide:
+            nm = str(rec.get("name") or "").strip()
+            if nm:
+                self.on_open_unique_guide(nm)
         elif action == "perfect_craft" and self.on_craft_perfect_slot:
             self.on_craft_perfect_slot(slot_key, rec)
         elif action == "forge" and self.on_open_slot_in_forge:

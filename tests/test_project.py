@@ -5606,14 +5606,28 @@ class AutoUpdaterAndGitHubSyncTests(unittest.TestCase):
             "build_seed_data/icon_index.json",
             "build_seed_data/uniques_db.json",
             "build_seed_data/trade_catalog_cache.json",
+            "build_seed_data/assets/tree/background-druid.webp",
+            "build_seed_data/assets/tree/background-duelist.webp",
+            "build_seed_data/assets/tree/background-huntress.webp",
+            "build_seed_data/assets/tree/background-mercenary.webp",
+            "build_seed_data/assets/tree/background-monk.webp",
+            "build_seed_data/assets/tree/background-ranger.webp",
+            "build_seed_data/assets/tree/background-shadow.webp",
+            "build_seed_data/assets/tree/background-sorceress.webp",
+            "build_seed_data/assets/tree/background-warrior.webp",
+            "build_seed_data/assets/tree/background-witch.webp",
+            "build_seed_data/assets/tree/frame.webp",
+            "build_seed_data/assets/tree/group-background.webp",
+            "build_seed_data/assets/tree/mastery-effect-active.webp",
+            "build_seed_data/assets/tree/skills.webp",
         }
         for rel in allowed_seed:
             self.assertIn(rel, rels)
         for rel in rels:
-            for bad_prefix in ("data/", "dist/", "build/", "build_seed_data/assets/"):
+            for bad_prefix in ("data/", "dist/", "build/", "build_seed_data/assets/icons/"):
                 self.assertFalse(rel.startswith(bad_prefix), f"No debe subir {rel}")
             if rel.startswith("build_seed_data/"):
-                self.assertIn(rel, allowed_seed, f"Solo seed JSON genérico permitido: {rel}")
+                self.assertIn(rel, allowed_seed, f"Solo seed genérico permitido: {rel}")
             self.assertFalse(rel.endswith(".zip"))
             self.assertFalse(rel.endswith(".exe"))
 
@@ -6007,6 +6021,7 @@ Item Level: 80
             for stmt in fn.body:
                 _check(stmt, set())
 
+        dup_static: list[str] = []
         for p in sorted(pkg_dir.glob("*.py")):
             src = p.read_text(encoding="utf-8-sig")
             tree = ast.parse(src, filename=str(p))
@@ -6018,6 +6033,9 @@ Item Level: 80
                     for item in node.body:
                         if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                             decs = [ast.unparse(d) for d in item.decorator_list]
+                            sm_cnt = sum(1 for d in decs if d == "staticmethod" or d.endswith(".staticmethod"))
+                            if sm_cnt > 1:
+                                dup_static.append(f"{p.name}:{item.lineno} {node.name}.{item.name} ({sm_cnt}x @staticmethod)")
                             if not any(d in ("staticmethod", "classmethod") or d.endswith(".staticmethod") for d in decs):
                                 args = [a.arg for a in item.args.args]
                                 if not args or args[0] not in ("self", "cls"):
@@ -6025,6 +6043,7 @@ Item Level: 80
                             _walk_func(p.name, item, mod_defs)
 
         self.assertEqual(missing_self, [], "Métodos de clase sin self/cls/@staticmethod:\n" + "\n".join(missing_self))
+        self.assertEqual(dup_static, [], "Decoradores @staticmethod duplicados:\n" + "\n".join(dup_static))
         self.assertEqual(undef_names, [], "Posibles NameError detectados:\n" + "\n".join(undef_names))
 
     def test_v212_updater_local_staging_extraction_progress_throttle_and_log(self) -> None:
@@ -6098,6 +6117,164 @@ Item Level: 80
             # 5) robocopy excluye data y _update_staging
             ps_txt = script_path.read_text(encoding="utf-8")
             self.assertIn("/XD data _update_staging", ps_txt)
+
+    def test_v213_ensure_data_dir_repairs_missing_tree_sprites_and_corrupt_tree_json(self) -> None:
+        import json
+        import sys
+        import tempfile
+        from unittest.mock import patch
+        import poe2_companion.storage as st
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            data_dir = base / "data"
+            meipass = base / "meipass"
+            seed_dir = meipass / "seed_data"
+            (seed_dir / "assets" / "tree").mkdir(parents=True)
+            # Simular carpeta data/assets ya existente (sin tree/) y JSON corrupto
+            (data_dir / "assets" / "icons").mkdir(parents=True)
+            (data_dir / "poe2_tree_1_0_v3.json").write_text("{corrupt", encoding="utf-8")
+
+            valid_tree_payload = {
+                "version": "1_0_v3",
+                "nodes": {str(i): {"id": i, "name": f"N{i}"} for i in range(10)},
+                "sprites": {"skills": {"k": [0, 0, 10, 10]}},
+                "pad": "x" * 110_000,
+            }
+            (seed_dir / "poe2_tree_1_0_v3.json").write_text(
+                json.dumps(valid_tree_payload), encoding="utf-8"
+            )
+            fake_webp = b"RIFF" + b"\x00" * 512
+            (seed_dir / "assets" / "tree" / "skills.webp").write_bytes(fake_webp)
+            (seed_dir / "assets" / "tree" / "frame.webp").write_bytes(fake_webp)
+            # Archivo existente truncado también debe repararse
+            (data_dir / "assets" / "tree").mkdir(parents=True, exist_ok=True)
+            (data_dir / "assets" / "tree" / "frame.webp").write_bytes(b"bad")
+
+            with (
+                patch.object(st, "DATA_DIR", data_dir),
+                patch.object(st, "_DATA_DIR_READY", False),
+                patch.object(sys, "frozen", True, create=True),
+                patch.object(sys, "_MEIPASS", str(meipass), create=True),
+            ):
+                st.ensure_data_dir()
+
+            self.assertTrue(st._is_valid_tree_json(data_dir / "poe2_tree_1_0_v3.json"))
+            self.assertEqual((data_dir / "assets" / "tree" / "skills.webp").read_bytes(), fake_webp)
+            self.assertEqual((data_dir / "assets" / "tree" / "frame.webp").read_bytes(), fake_webp)
+
+    def test_v213_compute_next_steps_path_follows_explicit_build_route(self) -> None:
+        from poe2_companion.tree_data import PassiveNode, PassiveTreeGraph, _SimpleGraph
+
+        tg = PassiveTreeGraph()
+        tg.loaded = True
+        tg.graph = _SimpleGraph()
+        # Grafo en diamante: start(1) -> atajo(99) -> fin(4) (longitud 2)
+        # vs ruta explícita de la build: start(1) -> 2 -> 3 -> fin(4) (longitud 3)
+        for nid in (1, 2, 3, 4, 99):
+            tg.nodes[nid] = PassiveNode(node_id=nid, string_id=f"n{nid}", name=f"N{nid}", x=float(nid), y=0.0)
+            tg.graph.add_node(nid)
+        for u, v in ((1, 2), (2, 3), (3, 4), (1, 99), (99, 4)):
+            tg.graph.add_edge(u, v)
+        tg.class_start_nodes["shadow"] = 1
+
+        steps = tg.compute_next_steps_path(
+            allocated_ids={1},
+            target_ids=[2, 3, 4],
+            class_name="Shadow",
+        )
+        self.assertEqual(steps, [2, 3, 4])
+        self.assertNotIn(99, steps)
+
+        # Fallback: si target está desconectado de frontier (falta nodo intermedio 2), conecta igual
+        steps_fb = tg.compute_next_steps_path(
+            allocated_ids={1},
+            target_ids=[4],
+            class_name="Shadow",
+        )
+        self.assertEqual(steps_fb, [99, 4])
+
+    def test_v213_crafting_hover_no_active_omens_crash_and_paperdoll_forge_callable(self) -> None:
+        import inspect
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.ui_crafting_tab import CraftingSimulatorWidget
+        from poe2_companion.ui_main import MainWindow
+
+        _app = QApplication.instance() or QApplication([])
+        # MainWindow._open_forge_from_paperdoll debe ser un método normal (no staticmethod)
+        raw_desc = MainWindow.__dict__["_open_forge_from_paperdoll"]
+        self.assertFalse(isinstance(raw_desc, staticmethod))
+        self.assertIn("self", inspect.signature(MainWindow._open_forge_from_paperdoll).parameters)
+
+        w = CraftingSimulatorWidget(
+            get_active_build=lambda: None,
+            get_active_char=lambda: None,
+            icon_mgr=None,
+        )
+        try:
+            w._on_material_hovered("chaos")
+            w._on_material_hovered("omen_whittling")
+            w._on_material_unhovered()
+            w._on_material_clicked("omen_whittling")
+            w._on_material_hovered("chaos")
+            w._on_material_unhovered()
+        finally:
+            w.close()
+            w.deleteLater()
+
+    def test_v213_unique_hunting_guide_analysis_and_ui(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.uniques_db import build_unique_hunting_guide, get_unique_db
+        from poe2_companion.ui_crafting_tab import CraftingSimulatorWidget
+
+        _app = QApplication.instance() or QApplication([])
+        udb = get_unique_db()
+
+        # 1) Boss-only (Sine Aequo — The Arbiter of Ash)
+        g_boss = build_unique_hunting_guide("Sine Aequo", db=udb)
+        self.assertTrue(g_boss["found"])
+        self.assertTrue(g_boss["boss_exclusive"])
+        self.assertFalse(g_boss["chanceable"])
+        self.assertEqual(g_boss["chance_status"], "no")
+        self.assertIsNotNone(g_boss["boss_howto"])
+        self.assertGreaterEqual(len(g_boss["boss_howto"]["steps"]), 3)
+
+        # 2) Frasco no chanceable (Lavianga's Spirits)
+        g_flask = build_unique_hunting_guide("Lavianga's Spirits", db=udb)
+        self.assertTrue(g_flask["found"])
+        self.assertFalse(g_flask["chanceable"])
+        self.assertEqual(g_flask["chance_status"], "no")
+
+        # 3) T0 Chase con base compartida (Mageblood -> Utility Belt)
+        g_mb = build_unique_hunting_guide("Mageblood", db=udb)
+        self.assertTrue(g_mb["found"])
+        self.assertTrue(g_mb["chanceable"])
+        self.assertTrue(g_mb["rarity_tier"].startswith("T0"))
+        self.assertEqual(g_mb["chance_status"], "warn")
+        self.assertGreaterEqual(len(g_mb["shared_base_uniques"]), 1)
+
+        # 4) Global único exclusivo de su base (Belmund's Bane -> Winged Dagger)
+        g_bb = build_unique_hunting_guide("Belmund's Bane", db=udb)
+        self.assertTrue(g_bb["found"])
+        self.assertTrue(g_bb["chanceable"])
+        self.assertEqual(g_bb["base_type"], "Winged Dagger")
+        self.assertEqual(g_bb["chance_status"], "ok")
+
+        # 5) UI en offscreen Qt
+        w = CraftingSimulatorWidget(
+            get_active_build=lambda: None,
+            get_active_char=lambda: None,
+            icon_mgr=None,
+        )
+        try:
+            w.open_unique_hunting_guide("Belmund's Bane")
+            self.assertEqual(w.sub_tabs.currentIndex(), w.sub_tabs.count() - 1)
+            self.assertEqual(w._current_hunt_unique_name, "Belmund's Bane")
+            w.open_unique_hunting_guide("Sine Aequo")
+            self.assertEqual(w._current_hunt_unique_name, "Sine Aequo")
+        finally:
+            w.close()
+            w.deleteLater()
 
 
 if __name__ == "__main__":

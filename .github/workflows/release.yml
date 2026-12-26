@@ -31,6 +31,11 @@ jobs:
         run: |
           pyinstaller --noconfirm --clean PoE2Companion.spec
           if (Test-Path "dist\PoE2Companion\data") { Remove-Item "dist\PoE2Companion\data" -Recurse -Force }
+          $skillsA = Test-Path "dist\PoE2Companion\_internal\seed_data\assets\tree\skills.webp"
+          $skillsB = Test-Path "dist\PoE2Companion\seed_data\assets\tree\skills.webp"
+          if (-not ($skillsA -or $skillsB)) {
+            throw "Falta seed_data/assets/tree/skills.webp en el build empaquetado"
+          }
           Compress-Archive -Path "dist\PoE2Companion" -DestinationPath "dist\PoE2Companion-Windows.zip" -Force
           $hash = (Get-FileHash -Path "dist\PoE2Companion-Windows.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  PoE2Companion-Windows.zip" | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding UTF8 -NoNewline
@@ -41,9 +46,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "dist\PoE2Companion-Windows.zip" "dist\SHA256SUMS.txt" --clobber
+          $relJson = gh release view $tag --json assets 2>$null
+          if ($LASTEXITCODE -eq 0 -and $relJson) {
+            $rel = $relJson | ConvertFrom-Json
+            $hasZip = @($rel.assets | Where-Object { $_.name -eq "PoE2Companion-Windows.zip" }).Count -gt 0
+            if ($hasZip) {
+              Write-Host "Release $tag ya contiene PoE2Companion-Windows.zip; no se sobrescribe."
+            } else {
+              gh release upload $tag "dist\PoE2Companion-Windows.zip" "dist\SHA256SUMS.txt"
+            }
           } else {
             gh release create $tag "dist\PoE2Companion-Windows.zip" "dist\SHA256SUMS.txt" --title "PoE 2 Companion $tag" --generate-notes --latest
           }

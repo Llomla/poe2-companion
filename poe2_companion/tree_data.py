@@ -27,6 +27,10 @@ TREE_ASSETS_BASE_URL = (
     "https://raw.githubusercontent.com/PathOfBuildingCommunity/"
     "PathOfBuilding-PoE2/dev/src/TreeData/1_0"
 )
+TREE_ASSETS_FALLBACK_URLS: tuple[str, ...] = (
+    "https://raw.githubusercontent.com/Llomla/poe2-companion/main/build_seed_data/assets/tree",
+    TREE_ASSETS_BASE_URL,
+)
 TREE_JSON_CACHE = DATA_DIR / "poe2_tree_1_0_v3.json"
 TREE_SPRITES_DIR = DATA_DIR / "assets" / "tree"
 
@@ -811,9 +815,15 @@ class PassiveTreeGraph:
         steps_set: set[int] = set()
 
         remaining_set = set(remaining)
-        # En cada iteración conectamos el objetivo pendiente más cercano a nuestra frontera actual (BFS multi-origen exacto)
+        # En cada iteración seguimos primero estrictamente los nodos de la build; solo si están
+        # desconectados de la frontera hacemos fallback a BFS general para unir el salto.
         while remaining_set:
-            best_path = _bfs_nearest_target(self.graph, frontier, remaining_set)
+            allowed = frontier | remaining_set
+            best_path = _bfs_nearest_target(
+                self.graph, frontier, remaining_set, allowed_nodes=allowed
+            )
+            if best_path is None:
+                best_path = _bfs_nearest_target(self.graph, frontier, remaining_set)
             if best_path is None:
                 break
             best_target = best_path[-1]
@@ -869,7 +879,12 @@ class PassiveTreeGraph:
 
         remaining_set = set(remaining)
         while remaining_set:
-            best_path = _bfs_nearest_target(self.graph, frontier, remaining_set)
+            allowed = frontier | remaining_set
+            best_path = _bfs_nearest_target(
+                self.graph, frontier, remaining_set, allowed_nodes=allowed
+            )
+            if best_path is None:
+                best_path = _bfs_nearest_target(self.graph, frontier, remaining_set)
             if best_path is None:
                 break
             best_target = best_path[-1]

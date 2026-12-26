@@ -38,6 +38,20 @@ SEED_ALLOW_FILES: tuple[str, ...] = (
     "build_seed_data/icon_index.json",
     "build_seed_data/uniques_db.json",
     "build_seed_data/trade_catalog_cache.json",
+    "build_seed_data/assets/tree/background-druid.webp",
+    "build_seed_data/assets/tree/background-duelist.webp",
+    "build_seed_data/assets/tree/background-huntress.webp",
+    "build_seed_data/assets/tree/background-mercenary.webp",
+    "build_seed_data/assets/tree/background-monk.webp",
+    "build_seed_data/assets/tree/background-ranger.webp",
+    "build_seed_data/assets/tree/background-shadow.webp",
+    "build_seed_data/assets/tree/background-sorceress.webp",
+    "build_seed_data/assets/tree/background-warrior.webp",
+    "build_seed_data/assets/tree/background-witch.webp",
+    "build_seed_data/assets/tree/frame.webp",
+    "build_seed_data/assets/tree/group-background.webp",
+    "build_seed_data/assets/tree/mastery-effect-active.webp",
+    "build_seed_data/assets/tree/skills.webp",
 )
 SEED_ALLOW_SET = set(SEED_ALLOW_FILES)
 

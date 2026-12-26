@@ -79,7 +79,17 @@ try {
   $suspects = $z.Entries | Where-Object { $_.FullName -match '(^|/)data/|settings\.json|builds\.json|characters\.json|crafting_projects\.json|session_history\.json|filter_config\.json|economy_cache\.json|crash_error\.log|\.log$' } | Select-Object -ExpandProperty FullName
   Write-Host "ZIP_ENTRIES=$($z.Entries.Count)"
   if ($suspects) { throw "ZIP contiene archivos sensibles:`n$($suspects -join "`n")" }
-  Write-Host 'HIGIENE ZIP OK'
+  $entryNames = @($z.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+  foreach ($reqSuffix in @(
+    'seed_data/poe2_tree_1_0_v3.json',
+    'seed_data/assets/tree/skills.webp',
+    'seed_data/assets/tree/frame.webp',
+    'seed_data/assets/tree/group-background.webp'
+  )) {
+    $foundReq = $entryNames | Where-Object { $_.EndsWith($reqSuffix, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+    if (-not $foundReq) { throw "ZIP incompleto: falta $reqSuffix" }
+  }
+  Write-Host 'HIGIENE ZIP OK (sprites del árbol verificados)'
 } finally {
   $z.Dispose()
 }

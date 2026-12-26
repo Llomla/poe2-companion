@@ -1119,6 +1119,9 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             icon_mgr=self.icon_mgr,
             on_compare_in_market=self._compare_crafted_item_in_market,
             get_damage_override=lambda: self._damage_types_for_current_build(self._get_active_build()),
+            on_search_unique=lambda u: self._search_market_from_overlay("unique", u, open_tab=True),
+            on_add_watchlist=self._add_unique_to_watchlist,
+            get_unique_price_ex=self._get_cached_unique_price_ex,
         )
         self.tabs.addTab(self.crafting_tab, "⚒️ Crafteo && Reforjas")
         self.character_hub = CharacterHubWidget(
@@ -1695,16 +1698,6 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         return " · ".join(parts)
 
 
-    @staticmethod
-
-
-    @staticmethod
-
-    @staticmethod
-
-    @staticmethod
-
-
     # --------------------------------------------------------------------------
     # EVALUADOR MULTI-BUILD + MERCADO (F9)
     # --------------------------------------------------------------------------
@@ -1718,6 +1711,36 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         self.tabs.setCurrentIndex(TAB_CRAFTING)
         if hasattr(self, "crafting_tab"):
             self.crafting_tab.load_perfect_item_from_entry(slot_key, rec)
+
+    def _open_unique_hunting_guide(self, unique_name: str) -> None:
+        self.tabs.setCurrentIndex(TAB_CRAFTING)
+        if hasattr(self, "crafting_tab"):
+            self.crafting_tab.open_unique_hunting_guide(unique_name)
+
+    def _get_cached_unique_price_ex(self, unique_name: str) -> Optional[float]:
+        try:
+            lg = str(self.settings.get("selected_league") or "Standard")
+            q = self.trade_client.economy_cache.lookup_instant_unique_price(
+                unique_name, lg, allow_fetch=False
+            )
+            if q is not None and q.exalted_value > 0:
+                return float(q.exalted_value)
+        except Exception:
+            pass
+        return None
+
+    def _add_unique_to_watchlist(self, unique_name: str) -> None:
+        nm = (unique_name or "").strip()
+        if not nm:
+            return
+        wl = list(self.settings.get("market_watchlist") or [])
+        if nm not in wl:
+            wl.append(nm)
+            self.settings["market_watchlist"] = wl[:6]
+            save_settings(self.settings)
+            if hasattr(self, "_rebuild_watchlist_pills"):
+                self._rebuild_watchlist_pills()
+        self.statusBar().showMessage(f"📌 Único añadido a Watchlist: {nm}", 5000)
 
     def _on_overlay_preset_changed(self, preset: str) -> None:
         self.settings["overlay_preset"] = str(preset or "campaign")

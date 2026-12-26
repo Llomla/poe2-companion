@@ -35,7 +35,7 @@ from PySide6.QtGui import (
 )
 
 from .storage import DATA_DIR, ensure_data_dir
-from .tree_data import TREE_ASSETS_BASE_URL, TREE_SPRITES_DIR, PassiveTreeGraph
+from .tree_data import TREE_ASSETS_BASE_URL, TREE_ASSETS_FALLBACK_URLS, TREE_SPRITES_DIR, PassiveTreeGraph
 
 ICONS_CACHE_DIR = DATA_DIR / "assets" / "icons"
 ICON_INDEX_FILE = DATA_DIR / "icon_index.json"
@@ -211,22 +211,29 @@ class IconManager(QObject):
         changed = False
         tree_changed = False
 
-        # A. Hojas WebP oficiales del Árbol Pasivo 1.0
+        # A. Hojas WebP oficiales del Árbol Pasivo 1.0 (repo propio + fallback PoB2)
         for sheet in CORE_TREE_SHEETS:
             if getattr(self, "_shutting_down", False):
                 return
             dest = TREE_SPRITES_DIR / sheet
             if not dest.is_file() or dest.stat().st_size < 100:
-                try:
-                    raw = _fetch_bytes(f"{TREE_ASSETS_BASE_URL}/{sheet}", timeout=22)
-                    if len(raw) > 100:
-                        tmp = dest.with_suffix(dest.suffix + ".tmp")
-                        tmp.write_bytes(raw)
-                        tmp.replace(dest)
-                        changed = True
-                        tree_changed = True
-                except Exception:
-                    pass
+                for base_url in TREE_ASSETS_FALLBACK_URLS:
+                    try:
+                        raw = _fetch_bytes(f"{base_url.rstrip('/')}/{sheet}", timeout=22)
+                        if len(raw) > 100:
+                            tmp = dest.with_suffix(dest.suffix + ".tmp")
+                            tmp.write_bytes(raw)
+                            tmp.replace(dest)
+                            changed = True
+                            tree_changed = True
+                            break
+                    except Exception:
+                        continue
+
+        if tree_changed:
+            with self._lock:
+                self._sheet_pixmaps.clear()
+                self._cropped_cache.clear()
 
         # B. Índice de iconos 4K de Gemas Activas, Soportes y Únicos desde PoE2DB
         if not self.skills_index or not self.supports_index or not self.uniques_index:

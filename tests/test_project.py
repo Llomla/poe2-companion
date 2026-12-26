@@ -6867,6 +6867,61 @@ Item Level: 80
         ):
             self.assertIn(token, src)
 
+    def test_v231_resistance_calibration_bars_and_watchlist_shortcut(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.gear_advisor import compute_priority_upgrades
+        from poe2_companion.item_evaluator import compute_character_global_stats
+        from poe2_companion.models import CharacterState
+        from poe2_companion.session_tracker import SessionTracker
+        from poe2_companion.ui_character_hub import CharacterHubWidget
+
+        ch = CharacterState(
+            name="ShomlaTest",
+            level=85,
+            equipped_items={
+                "ring1": {"name": "R1", "stats": {"fire_res": 116.0, "cold_res": 78.0, "lightning_res": 68.0, "chaos_res": 14.0}},
+            },
+        )
+        gs0 = compute_character_global_stats(ch)
+        self.assertEqual(gs0["fire_res"], 56.0)
+        self.assertEqual(gs0["cold_res"], 18.0)
+        self.assertEqual(gs0["lightning_res"], 8.0)
+        self.assertEqual(gs0["chaos_res"], 14.0)
+        self.assertEqual(gs0["calibrated"], 0.0)
+
+        ch.extra_resistances = {"fire_res": 15, "cold_res": 20, "lightning_res": 20}
+        rt = CharacterState.from_dict(ch.to_dict())
+        self.assertEqual(rt.extra_resistances, {"fire_res": 15, "cold_res": 20, "lightning_res": 20})
+
+        gs1 = compute_character_global_stats(rt)
+        self.assertEqual(gs1["fire_res"], 71.0)
+        self.assertEqual(gs1["cold_res"], 38.0)
+        self.assertEqual(gs1["lightning_res"], 28.0)
+        self.assertEqual(gs1["chaos_res"], 14.0)
+        self.assertEqual(gs1["calibrated"], 1.0)
+
+        recs = compute_priority_upgrades(rt, None, limit=5)
+        self.assertTrue(any("28%/75%" in r.headline for r in recs), f"Recs inesperadas: {[r.headline for r in recs]}")
+
+        _app = QApplication.instance() or QApplication([])
+        called_wl: list[bool] = []
+        hub = CharacterHubWidget(
+            session_tracker=SessionTracker(),
+            on_open_watchlist=lambda: called_wl.append(True),
+        )
+        try:
+            self.assertTrue(hasattr(hub, "btn_calibrate_res"))
+            hub._refresh_paperdoll(rt)
+            self.assertEqual(hub._res_bars["fire_res"].value(), 71)
+            self.assertEqual(hub._res_bars["fire_res"].text(), "71% / 75%")
+            self.assertEqual(hub._res_bars["cold_res"].text(), "38% / 75%")
+            self.assertEqual(hub._res_bars["lightning_res"].text(), "28% / 75%")
+            self.assertEqual(hub._res_bars["chaos_res"].text(), "14% / 75%")
+            self.assertIn("Calibrado", hub.lbl_global_caps_bar.text())
+        finally:
+            hub.close()
+            hub.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main()

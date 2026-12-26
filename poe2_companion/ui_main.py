@@ -1164,6 +1164,7 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             on_copy_feedback=lambda msg: self.statusBar().showMessage(msg, 6000),
             on_toggle_auto_f9_loot=self._on_toggle_auto_f9_loot,
             on_character_state_changed=lambda: save_characters(self.characters),
+            on_open_watchlist=self._open_market_watchlist_focus,
         )
         if hasattr(self.character_hub, "chk_auto_log_f9_loot"):
             self.character_hub.chk_auto_log_f9_loot.blockSignals(True)
@@ -1738,9 +1739,21 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
                 spec = SpecialMarketItem(kind="currency_or_misc", name=q, base_type=q, rarity="Currency")
                 self._execute_market_search(special_item=spec, from_hotkey=not open_tab, append_eval=False)
             else:
+                if hasattr(self, "txt_item_name_search"):
+                    self.txt_item_name_search.setText(q)
                 self._execute_market_search(item_name=q, from_hotkey=not open_tab, append_eval=False)
         else:
             self._execute_market_search(attribute_query=q, from_hotkey=not open_tab, append_eval=False)
+
+    def _open_market_watchlist_focus(self) -> None:
+        self._open_main_at_tab(TAB_MARKET)
+        if hasattr(self, "txt_item_name_search"):
+            self.txt_item_name_search.setFocus()
+            self.txt_item_name_search.selectAll()
+        self.statusBar().showMessage(
+            "🟠 Escribe el nombre del objeto único (o pulsa '📌 De mi Build') y dale a '⭐ Guardar en Watchlist'.",
+            7000,
+        )
 
     def _format_equip_scan_checklist(self, char: CharacterState) -> str:
         short_names = {
@@ -1797,7 +1810,7 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         wl = list(self.settings.get("market_watchlist") or [])
         if entry not in wl and nm not in wl:
             wl.append(entry)
-            self.settings["market_watchlist"] = wl[:6]
+            self.settings["market_watchlist"] = wl[:8]
             save_settings(self.settings)
             if hasattr(self, "_rebuild_watchlist_pills"):
                 self._rebuild_watchlist_pills()

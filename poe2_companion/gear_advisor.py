@@ -73,8 +73,13 @@ def compute_priority_upgrades(
     res_cap = 75 if lvl >= 45 else 50
     res_penalty = _res_penalty_for_level(lvl)
     raw_res_totals = _sum_equipped_res(equipped)
+    extra_res = getattr(char, "extra_resistances", None) or {}
     res_totals = {
-        rk: (raw_res_totals[rk] - res_penalty if rk in ("fire_res", "cold_res", "lightning_res") else raw_res_totals[rk])
+        rk: (
+            raw_res_totals[rk]
+            - (res_penalty if rk in ("fire_res", "cold_res", "lightning_res") else 0)
+            + int(extra_res.get(rk, 0) or 0)
+        )
         for rk in raw_res_totals
     }
 

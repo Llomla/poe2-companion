@@ -18,7 +18,9 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QComboBox,
+    QDialog,
     QFileDialog,
+    QFormLayout,
     QFrame,
     QGridLayout,
     QGroupBox,
@@ -103,6 +105,7 @@ class CharacterHubWidget(QWidget):
         on_copy_feedback: Optional[Callable[[str], None]] = None,
         on_toggle_auto_f9_loot: Optional[Callable[[bool], None]] = None,
         on_character_state_changed: Optional[Callable[[], None]] = None,
+        on_open_watchlist: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -123,6 +126,7 @@ class CharacterHubWidget(QWidget):
         self.on_copy_feedback = on_copy_feedback
         self.on_toggle_auto_f9_loot = on_toggle_auto_f9_loot
         self.on_character_state_changed = on_character_state_changed
+        self.on_open_watchlist = on_open_watchlist
 
         self._equip_scan_active: bool = False
         self._spirit_checks: dict[str, QCheckBox] = {}
@@ -241,6 +245,14 @@ class CharacterHubWidget(QWidget):
         )
         actions_row.addWidget(self.btn_reevaluate_gear)
 
+        self.btn_calibrate_res = QPushButton("⚙️ Calibrar Res.")
+        self.btn_calibrate_res.setToolTip(
+            "Ingresa tus 4 resistencias reales de PoE 2 (tecla C) para sumar automáticamente "
+            "bonos de campaña, árbol de pasivas y joyas."
+        )
+        self.btn_calibrate_res.clicked.connect(self._calibrate_resistances_dialog)
+        actions_row.addWidget(self.btn_calibrate_res)
+
         actions_row.addStretch(1)
         btn_clear_all = QPushButton("🗑️ Limpiar todo")
         btn_clear_all.setToolTip("Quita todas las piezas fijadas de este personaje.")
@@ -266,6 +278,7 @@ class CharacterHubWidget(QWidget):
         bars_row = QHBoxLayout()
         bars_row.setSpacing(10)
         self._res_bars: dict[str, QProgressBar] = {}
+        self._res_bar_labels: dict[str, QLabel] = {}
         for key, label, chunk_col in (
             ("fire_res", "Fuego", "#ef4444"),
             ("cold_res", "Frío", "#38bdf8"),
@@ -276,8 +289,9 @@ class CharacterHubWidget(QWidget):
             cl = QVBoxLayout(col_w)
             cl.setContentsMargins(0, 0, 0, 0)
             cl.setSpacing(2)
-            lbl = QLabel(f"<span style='color:#cfc6b6;font-size:10.5px;font-weight:700;'>{label} (equipo)</span>")
+            lbl = QLabel(f"<span style='color:#cfc6b6;font-size:10.5px;font-weight:700;'>{label} (real est.)</span>")
             cl.addWidget(lbl)
+            self._res_bar_labels[key] = lbl
             bar = QProgressBar()
             bar.setRange(0, 75)
             bar.setValue(0)
@@ -814,11 +828,24 @@ class CharacterHubWidget(QWidget):
             btn.setStyleSheet(
                 f"font-size:10.5px; padding:2px 8px; border-color:{'#34d399' if u.owned else ('#eab308' if u.boss_exclusive else '#c26d2a')}; color:{'#a7f3d0' if u.owned else ('#fde68a' if u.boss_exclusive else '#ffb06e')};"
             )
-            btn.setToolTip(u.drop_tooltip or f"Buscar '{u.name}' en el Mercado (objeto naranja recomendado)")
+            btn.setToolTip(
+                (u.drop_tooltip + "\n\n" if u.drop_tooltip else "")
+                + f"Clic: abre '{u.name}' en Mercado (F9) listo para buscar o guardar en ⭐ Watchlist."
+            )
             btn.clicked.connect(
                 lambda _=False, un=u.name: self.on_search_unique(un) if self.on_search_unique else None
             )
             self.phase_uniques_row.addWidget(btn)
+        if self.on_open_watchlist is not None:
+            btn_wl = QPushButton("⭐ Watchlist (Mercado)")
+            btn_wl.setStyleSheet(
+                "font-size:10.5px; padding:2px 9px; border-color:#d97706; color:#fde68a; font-weight:700;"
+            )
+            btn_wl.setToolTip(
+                "Ir al buscador de Objetos / Únicos y a la Watchlist automática en la pestaña Mercado (F9)."
+            )
+            btn_wl.clicked.connect(lambda: self.on_open_watchlist() if self.on_open_watchlist else None)
+            self.phase_uniques_row.addWidget(btn_wl)
         self.phase_uniques_row.addStretch(1)
 
     def _refresh_paperdoll(self, char: Optional[CharacterState]) -> None:
@@ -1030,21 +1057,52 @@ class CharacterHubWidget(QWidget):
 
             self.paperdoll_grid.addWidget(card, idx // 2, idx % 2)
 
+        from .item_evaluator import compute_character_global_stats
+        gs = compute_character_global_stats(char, char_level=char.level) if char is not None else None
+        is_cal = bool(gs is not None and gs.get("calibrated", 0.0) > 0.0)
+        pen = int(round(gs.get("penalty", 0.0))) if gs is not None else 0
+        extra_res = (getattr(char, "extra_resistances", None) or {}) if char is not None else {}
+        res_labels_map = {
+            "fire_res": "Fuego",
+            "cold_res": "Frío",
+            "lightning_res": "Rayo",
+            "chaos_res": "Caos",
+        }
         for rk, bar in self._res_bars.items():
-            bar.setValue(min(75, totals[rk]))
+            eff = int(round(gs[rk])) if gs is not None else 0
+            bar.setValue(max(0, min(75, eff)))
+            bar.setFormat(f"{eff}% / 75%")
+            lbl_w = getattr(self, "_res_bar_labels", {}).get(rk)
+            if lbl_w is not None:
+                mode_tag = "calibrado" if is_cal else "real est."
+                lbl_w.setText(
+                    f"<span style='color:#cfc6b6;font-size:10.5px;font-weight:700;'>"
+                    f"{res_labels_map[rk]} ({mode_tag})</span>"
+                )
+            if gs is not None:
+                raw_v = int(round(gs.get(f"raw_{rk}", 0.0)))
+                ex_v = int(extra_res.get(rk, 0) or 0)
+                pen_txt = f"{pen}%" if rk != "chaos_res" else "0%"
+                bar.setToolTip(
+                    f"Equipo bruto: {raw_v:+d}% · Penalización Nv.{char.level}: {pen_txt} · "
+                    f"Campaña/Árbol/Joyas: {ex_v:+d}% → Real: {eff}%"
+                )
 
-        if hasattr(self, "lbl_global_caps_bar") and char is not None:
-            from .item_evaluator import compute_character_global_stats
-            gs = compute_character_global_stats(char, char_level=char.level)
-            pen = int(round(gs.get("penalty", 0.0)))
+        if hasattr(self, "lbl_global_caps_bar") and char is not None and gs is not None:
             def _rc(val: float, lbl: str) -> str:
                 v = int(round(val))
                 col = "#4ade80" if v >= 75 else ("#fbbf24" if v >= 45 else "#f87171")
                 return f"{lbl} <b style='color:{col};'>{v}%</b>"
+            cal_badge = (
+                " <span style='color:#4ade80;'>✅ Calibrado</span>"
+                if is_cal
+                else " <span style='color:#9c9488;'>(usa '⚙️ Calibrar Res.' para sumar campaña/árbol)</span>"
+            )
             self.lbl_global_caps_bar.setText(
-                f"🌐 <b>Estimado Nv.{char.level}</b> (penal. {pen}%):  "
+                f"🌐 <b>Real Nv.{char.level}</b> (penal. {pen}%):  "
                 f"{_rc(gs['fire_res'], '🔥 Fuego')} · {_rc(gs['cold_res'], '❄️ Frío')} · "
                 f"{_rc(gs['lightning_res'], '⚡ Rayo')} · <b style='color:#c084fc;'>☠️ Caos {int(round(gs['chaos_res']))}%</b>"
+                f"{cal_badge}"
                 f"   |   💪 STR <b>+{int(round(gs['strength']))}</b> · "
                 f"🏹 DEX <b>+{int(round(gs['dexterity']))}</b> · "
                 f"🧠 INT <b>+{int(round(gs['intelligence']))}</b> · "
@@ -1075,6 +1133,86 @@ class CharacterHubWidget(QWidget):
         self.paperdoll_grid.activate()
         self.paperdoll_container.adjustSize()
         self.paperdoll_container.update()
+
+    def _calibrate_resistances_dialog(self) -> None:
+        char = self._last_char
+        if char is None:
+            return
+        from .item_evaluator import compute_character_global_stats
+        gs = compute_character_global_stats(char, char_level=char.level)
+        pen = int(round(gs.get("penalty", 0.0)))
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Calibrar Resistencias — {char.name}")
+        dlg.setMinimumWidth(380)
+        vlay = QVBoxLayout(dlg)
+        vlay.setContentsMargins(16, 14, 16, 14)
+        vlay.setSpacing(10)
+
+        hint = QLabel(
+            "Abre tu hoja de personaje en PoE 2 (tecla <b>C</b>) e ingresa tus 4 resistencias actuales.<br>"
+            "<span style='color:#a9a192;font-size:11px;'>La app guardará automáticamente la diferencia "
+            "(bonos de campaña, árbol de pasivas y joyas) y actualizará las barras y alertas al cambiar equipo.</span>"
+        )
+        hint.setWordWrap(True)
+        hint.setTextFormat(Qt.TextFormat.RichText)
+        vlay.addWidget(hint)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        spins: dict[str, QSpinBox] = {}
+        for rk, lbl_txt in (
+            ("fire_res", "🔥 Fuego (%)"),
+            ("cold_res", "❄️ Frío (%)"),
+            ("lightning_res", "⚡ Rayo (%)"),
+            ("chaos_res", "☠️ Caos (%)"),
+        ):
+            sp = QSpinBox()
+            sp.setRange(-60, 200)
+            sp.setSuffix(" %")
+            sp.setValue(int(round(gs.get(rk, 0.0))))
+            spins[rk] = sp
+            form.addRow(lbl_txt, sp)
+        vlay.addLayout(form)
+
+        brow = QHBoxLayout()
+        btn_reset = QPushButton("Resetear a 0")
+        btn_save = QPushButton("Guardar calibración")
+        btn_save.setObjectName("PrimaryBtn")
+        btn_cancel = QPushButton("Cancelar")
+
+        def _apply(reset: bool = False) -> None:
+            if reset:
+                char.extra_resistances = {}
+            else:
+                new_extra: dict[str, int] = {}
+                for rk, sp in spins.items():
+                    raw_eq = float(gs.get(f"raw_{rk}", 0.0))
+                    base_no_extra = raw_eq + (pen if rk != "chaos_res" else 0)
+                    diff = int(sp.value() - round(base_no_extra))
+                    if diff != 0:
+                        new_extra[rk] = diff
+                char.extra_resistances = new_extra
+            if self.on_character_state_changed is not None:
+                self.on_character_state_changed()
+            self.refresh(char, self._last_build, self._last_progress)
+            if self.on_copy_feedback is not None:
+                self.on_copy_feedback(
+                    "Resistencias reseteadas a cálculo automático."
+                    if reset
+                    else "✅ Resistencias calibradas con PoE 2."
+                )
+            dlg.accept()
+
+        btn_reset.clicked.connect(lambda: _apply(reset=True))
+        btn_save.clicked.connect(lambda: _apply(reset=False))
+        btn_cancel.clicked.connect(dlg.reject)
+        brow.addWidget(btn_reset)
+        brow.addStretch(1)
+        brow.addWidget(btn_cancel)
+        brow.addWidget(btn_save)
+        vlay.addLayout(brow)
+        dlg.exec()
 
     def _record_quick_drop(self, label: str, equiv_ex: float) -> None:
         self.session_tracker.record_loot_drop(label, equiv_ex)

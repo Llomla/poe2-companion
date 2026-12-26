@@ -746,6 +746,10 @@ def compute_character_global_stats(
         "cold_res": penalty,
         "lightning_res": penalty,
         "chaos_res": 0.0,
+        "raw_fire_res": 0.0,
+        "raw_cold_res": 0.0,
+        "raw_lightning_res": 0.0,
+        "raw_chaos_res": 0.0,
         "life": 0.0,
         "es": 0.0,
         "spirit": 0.0,
@@ -754,6 +758,7 @@ def compute_character_global_stats(
         "intelligence": 0.0,
         "equipped_count": 0.0,
         "penalty": penalty,
+        "calibrated": 0.0,
     }
     eq = dict(getattr(char, "equipped_items", {}) or {})
     if slot_override is not None:
@@ -769,6 +774,23 @@ def compute_character_global_stats(
             st["es_flat"] = 0.0
         _accumulate_stats_into(totals, st)
         totals["es"] += hdr_es
+    totals["raw_fire_res"] = totals["fire_res"] - penalty
+    totals["raw_cold_res"] = totals["cold_res"] - penalty
+    totals["raw_lightning_res"] = totals["lightning_res"] - penalty
+    totals["raw_chaos_res"] = totals["chaos_res"]
+    extra_res = getattr(char, "extra_resistances", None) or {}
+    if isinstance(extra_res, dict):
+        has_cal = False
+        for rk in ("fire_res", "cold_res", "lightning_res", "chaos_res"):
+            try:
+                ev = float(extra_res.get(rk, 0) or 0)
+            except (TypeError, ValueError):
+                ev = 0.0
+            if ev != 0.0:
+                totals[rk] += ev
+                has_cal = True
+        if has_cal:
+            totals["calibrated"] = 1.0
     return totals
 
 

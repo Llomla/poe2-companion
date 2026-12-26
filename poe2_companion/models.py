@@ -224,6 +224,7 @@ class CharacterState:
     owned_uniques: list[str] = field(default_factory=list)
     active_spirit_buffs: list[str] = field(default_factory=list)
     atlas_progress: dict[str, int] = field(default_factory=dict)
+    extra_resistances: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -247,6 +248,11 @@ class CharacterState:
                 str(k).strip(): max(0, int(v))
                 for k, v in (self.atlas_progress or {}).items()
                 if str(k).strip()
+            },
+            "extra_resistances": {
+                str(k): int(v)
+                for k, v in (self.extra_resistances or {}).items()
+                if str(k) in ("fire_res", "cold_res", "lightning_res", "chaos_res") and int(v) != 0
             },
         }
 
@@ -283,6 +289,17 @@ class CharacterState:
                     atlas_prog[str(ak).strip()] = max(0, int(av))
                 except (TypeError, ValueError):
                     continue
+        raw_extra_res = data.get("extra_resistances")
+        extra_res: dict[str, int] = {}
+        if isinstance(raw_extra_res, dict):
+            for rk in ("fire_res", "cold_res", "lightning_res", "chaos_res"):
+                if rk in raw_extra_res:
+                    try:
+                        rv = int(raw_extra_res[rk])
+                        if rv != 0:
+                            extra_res[rk] = rv
+                    except (TypeError, ValueError):
+                        continue
         return cls(
             name=str(data.get("name", "Exiliado")),
             class_or_ascendancy=str(data.get("class_or_ascendancy", "")),
@@ -301,4 +318,5 @@ class CharacterState:
             owned_uniques=owned_uniques[:200],
             active_spirit_buffs=active_buffs[:80],
             atlas_progress=atlas_prog,
+            extra_resistances=extra_res,
         )

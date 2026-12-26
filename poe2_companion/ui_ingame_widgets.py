@@ -12,8 +12,8 @@ from __future__ import annotations
 from html import escape as _esc
 from typing import Any, Callable, Optional
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCursor, QGuiApplication
+from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtGui import QCursor, QGuiApplication, QMouseEvent
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -197,12 +197,18 @@ class WaystoneAlertPopup(QWidget):
         self,
         on_copy_feedback: Optional[Callable[[str], None]] = None,
         on_price_check: Optional[Callable[[int], None]] = None,
+        on_position_changed: Optional[Callable[[int, int], None]] = None,
     ) -> None:
         super().__init__(None)
         self._on_copy_feedback = on_copy_feedback
         self._on_price_check = on_price_check
+        self.on_position_changed = on_position_changed
+        self._saved_pos: Optional[tuple[int, int]] = None
+        self._drag_offset: Optional[QPoint] = None
+        self._did_drag: bool = False
         self._last_regex = ""
         self._last_tier = 0
+        self.setWindowTitle("PoE 2 Companion — Waystone")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -312,13 +318,46 @@ class WaystoneAlertPopup(QWidget):
         self.lbl_body.setText("".join(lines))
         self.adjustSize()
 
-        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
-        if screen is not None:
-            sg = screen.availableGeometry()
-            self.move(sg.right() - self.width() - 28, sg.bottom() - self.height() - 56)
+        if self._saved_pos is not None:
+            px, py = self._saved_pos
+            screen = QGuiApplication.screenAt(QPoint(px + max(10, self.width() // 2), py + 20)) or QGuiApplication.primaryScreen()
+            if screen is not None:
+                sg = screen.availableGeometry()
+                px = max(sg.left() + 8, min(px, sg.right() - max(80, self.width()) - 8))
+                py = max(sg.top() + 8, min(py, sg.bottom() - max(60, self.height()) - 8))
+            self.move(px, py)
+        else:
+            screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+            if screen is not None:
+                sg = screen.availableGeometry()
+                self.move(sg.right() - self.width() - 28, sg.bottom() - self.height() - 56)
         self.show()
         self.raise_()
         self._hide_timer.start(20_000)
+
+    def set_saved_position(self, pos: Optional[tuple[int, int]]) -> None:
+        self._saved_pos = (int(pos[0]), int(pos[1])) if pos is not None else None
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._did_drag = False
+            event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self._did_drag = True
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._did_drag:
+            self._saved_pos = (self.x(), self.y())
+            if self.on_position_changed is not None:
+                self.on_position_changed(self.x(), self.y())
+        self._did_drag = False
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
 
     def _copy_regex(self) -> None:
         if not self._last_regex:

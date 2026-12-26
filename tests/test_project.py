@@ -6529,6 +6529,79 @@ Item Level: 80
         self.assertEqual(out.median_price_label, "~3 Chaos")
         self.assertEqual(out.sparkline_points, [1.0, 2.0, 3.0])
 
+    def test_v216_popup_close_x_saved_positions_and_f9_ocr_suppression(self) -> None:
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.item_evaluator import DetailedItem
+        from poe2_companion.ui_ingame_widgets import WaystoneAlertPopup
+        from poe2_companion.ui_main import MainWindow
+        from poe2_companion.ui_overlay import PriceCheckToastPopup, TradeWhisperPopup, UpgradeAlertPopup
+
+        _app = QApplication.instance() or QApplication([])
+        saved_coords: list[tuple[str, int, int]] = []
+
+        up = UpgradeAlertPopup(
+            on_confirm_equip=lambda *_: None,
+            on_ignore_item=lambda *_: None,
+            on_position_changed=lambda x, y: saved_coords.append(("up", x, y)),
+        )
+        pt = PriceCheckToastPopup(
+            on_position_changed=lambda x, y: saved_coords.append(("pt", x, y)),
+        )
+        tw = TradeWhisperPopup(
+            on_position_changed=lambda x, y: saved_coords.append(("tw", x, y)),
+        )
+        ws = WaystoneAlertPopup(
+            on_position_changed=lambda x, y: saved_coords.append(("ws", x, y)),
+        )
+        try:
+            # 1) Botón de cerrar/ignorar es solo '✕'
+            self.assertEqual(up.btn_ignore.text(), "✕")
+            self.assertNotIn("Ignorar", up.btn_ignore.text())
+
+            # 2) Memoria de posición respetada al mostrar
+            from poe2_companion.item_evaluator import SlotUpgradeComparison
+            it = DetailedItem(item_class="Boots", trade_category="armour.boots", rarity="Rare", name="Test Boots", base_type="Sandals")
+            comp = SlotUpgradeComparison(
+                slot_key="boots", slot_label="Botas", replaced_name="Old",
+                old_score=10.0, new_score=50.0, pct_improvement=400.0, is_upgrade=True,
+            )
+            up.set_saved_position((120, 140))
+            up.show_comparison(it, comp)
+            self.assertEqual((up.x(), up.y()), (120, 140))
+
+            pt.set_saved_position((160, 180))
+            pt.show_message("Prueba")
+            self.assertEqual((pt.x(), pt.y()), (160, 180))
+
+            tw.set_saved_position((200, 220))
+            tw.add_whisper({"buyer": "B", "item": "I", "price": "1 ex"})
+            self.assertEqual((tw.x(), tw.y()), (200, 220))
+
+            ws.set_saved_position((240, 260))
+            self.assertEqual(ws._saved_pos, (240, 260))
+
+            # 3) _on_passive_ocr_tooltip_lines se ignora durante F9 cooldown o con toast visible
+            fake = SimpleNamespace(
+                _shutting_down=False,
+                _hover_capture_busy=False,
+                _equip_scan_mode=False,
+                settings={"inventory_scan_mode": False},
+                price_toast_popup=pt,
+                _last_f9_ts=time.monotonic(),
+                _ignored_item_fps=set(),
+                _last_auto_clip_fp="",
+            )
+            with patch("poe2_companion.ui_main.parse_ocr_tooltip_item") as mock_parse:
+                MainWindow._on_passive_ocr_tooltip_lines(fake, ["line1", "line2"])  # type: ignore[arg-type]
+                mock_parse.assert_not_called()
+        finally:
+            for w in (up, pt, tw, ws):
+                w.close()
+                w.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main()

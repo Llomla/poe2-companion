@@ -829,6 +829,16 @@ class SettingsTabMixin:
         self.settings["overlay_height"] = 0
         self.settings["overlay_x"] = 30
         self.settings["overlay_y"] = 80
+        for pkey, attr in (
+            ("upgrade_popup_pos", "upgrade_popup"),
+            ("waystone_popup_pos", "waystone_popup"),
+            ("price_toast_pos", "price_toast_popup"),
+            ("whisper_popup_pos", "trade_whisper_popup"),
+        ):
+            self.settings[pkey] = []
+            pop = getattr(self, attr, None)
+            if pop is not None and hasattr(pop, "set_saved_position"):
+                pop.set_saved_position(None)
         self._overlay_hidden_by_blur = False
         save_settings(self.settings)
         if hasattr(self.overlay, "set_position_locked"):

@@ -147,6 +147,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     },
     "market_watchlist": [],
     "ignored_characters": [],
+    "upgrade_popup_pos": [],
+    "price_toast_pos": [],
+    "whisper_popup_pos": [],
+    "waystone_popup_pos": [],
 }
 
 

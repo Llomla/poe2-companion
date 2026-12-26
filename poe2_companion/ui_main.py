@@ -401,6 +401,7 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         self._shown_tray_hint: bool = False
         self._ignored_item_fps: set[str] = set()
         self._last_auto_clip_fp: str = ""
+        self._last_f9_ts: float = 0.0
 
         # Tarjeta flotante independiente de ¡MEJORA +X%! — CAMBIAR
         self.upgrade_popup = UpgradeAlertPopup(
@@ -410,18 +411,34 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             on_search_market=self._search_upgrade_market_from_popup,
             on_open_trade=lambda url: webbrowser.open(url),
             on_recheck_custom_mods=self._recheck_rare_item_with_custom_mods,
+            on_position_changed=lambda x, y: self._save_popup_pos("upgrade_popup_pos", x, y),
         )
         self.waystone_popup = WaystoneAlertPopup(
             on_copy_feedback=lambda msg: self.statusBar().showMessage(msg, 6000),
             on_price_check=self._price_check_waystone_tier,
+            on_position_changed=lambda x, y: self._save_popup_pos("waystone_popup_pos", x, y),
         )
         self.price_toast_popup = PriceCheckToastPopup(
             on_open_trade=lambda url: webbrowser.open(url),
             on_add_to_session=self._record_f9_loot_drop,
+            on_position_changed=lambda x, y: self._save_popup_pos("price_toast_pos", x, y),
         )
         self.trade_whisper_popup = TradeWhisperPopup(
             on_copy_feedback=lambda msg: self.statusBar().showMessage(msg, 5000),
+            on_position_changed=lambda x, y: self._save_popup_pos("whisper_popup_pos", x, y),
         )
+        for _pkey, _popup in (
+            ("upgrade_popup_pos", self.upgrade_popup),
+            ("waystone_popup_pos", self.waystone_popup),
+            ("price_toast_pos", self.price_toast_popup),
+            ("whisper_popup_pos", self.trade_whisper_popup),
+        ):
+            _raw_pos = self.settings.get(_pkey)
+            if isinstance(_raw_pos, (list, tuple)) and len(_raw_pos) == 2:
+                try:
+                    _popup.set_saved_position((int(_raw_pos[0]), int(_raw_pos[1])))
+                except (TypeError, ValueError):
+                    pass
         self.phase_toast = PhaseToastPopup()
 
         # Mini-HUD Overlay flotante (3 modos: Compacto / Normal / Panel Grande In-Game)
@@ -533,6 +550,8 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
                 self.isVisible()
                 or self._equip_scan_mode
                 or bool(self.settings.get("inventory_scan_mode", False))
+                or (getattr(self, "price_toast_popup", None) is not None and self.price_toast_popup.isVisible())
+                or ((time.monotonic() - float(getattr(self, "_last_f9_ts", 0.0))) < 6.0)
             ),
         )
         self.ocr_watcher.tooltip_lines_ready.connect(self._on_passive_ocr_tooltip_lines)
@@ -1941,7 +1960,15 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             return
         self._start_hover_auto_copy(mode="equip")
 
+    def _save_popup_pos(self, key: str, x: int, y: int) -> None:
+        self.settings[key] = [int(x), int(y)]
+        self._schedule_save_settings()
+
     def _start_hover_auto_copy(self, mode: str = "eval") -> None:
+        if mode == "eval":
+            self._last_f9_ts = time.monotonic()
+            if getattr(self, "upgrade_popup", None) is not None and self.upgrade_popup.isVisible():
+                self.upgrade_popup.hide()
         if self._hover_capture_busy:
             return
 
@@ -2071,6 +2098,8 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             or self._hover_capture_busy
             or self._equip_scan_mode
             or bool(self.settings.get("inventory_scan_mode", False))
+            or (getattr(self, "price_toast_popup", None) is not None and self.price_toast_popup.isVisible())
+            or ((time.monotonic() - float(getattr(self, "_last_f9_ts", 0.0))) < 6.0)
         ):
             return
         detailed = parse_ocr_tooltip_item(lines)

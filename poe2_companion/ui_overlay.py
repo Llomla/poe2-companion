@@ -151,6 +151,18 @@ def _fmt_dec(val: float) -> str:
     return f"{val:.1f}".replace(".", ",")
 
 
+def _clamp_popup_pos(x: int, y: int, w: int, h: int) -> QPoint:
+    """Garantiza que la posición guardada de una tarjeta flotante quede dentro de un monitor visible."""
+    pt = QPoint(int(x), int(y))
+    screen = QGuiApplication.screenAt(QPoint(int(x) + max(10, w // 2), int(y) + 20)) or QGuiApplication.primaryScreen()
+    if screen is None:
+        return pt
+    sg = screen.availableGeometry()
+    cx = max(sg.left() + 8, min(int(x), sg.right() - max(80, w) - 8))
+    cy = max(sg.top() + 8, min(int(y), sg.bottom() - max(60, h) - 8))
+    return QPoint(cx, cy)
+
+
 class UpgradeAlertPopup(QWidget):
     """
     Tarjeta flotante de alerta automática de mejora de equipo (estilo '¡MEJORA +104,8%! — CAMBIAR'):
@@ -167,6 +179,7 @@ class UpgradeAlertPopup(QWidget):
         on_search_market: Optional[Callable[[DetailedItem], None]] = None,
         on_open_trade: Optional[Callable[[str], None]] = None,
         on_recheck_custom_mods: Optional[Callable[..., None]] = None,
+        on_position_changed: Optional[Callable[[int, int], None]] = None,
     ) -> None:
         super().__init__(None)
         self.on_confirm_equip = on_confirm_equip
@@ -175,6 +188,7 @@ class UpgradeAlertPopup(QWidget):
         self.on_search_market = on_search_market
         self.on_open_trade = on_open_trade
         self.on_recheck_custom_mods = on_recheck_custom_mods
+        self.on_position_changed = on_position_changed
         self._mod_checkboxes: list[tuple[str, QCheckBox]] = []
 
         self._current_item: Optional[DetailedItem] = None
@@ -182,6 +196,8 @@ class UpgradeAlertPopup(QWidget):
         self._current_slot_key: str = ""
         self._last_trade_url: str = ""
         self._drag_offset: Optional[QPoint] = None
+        self._did_drag: bool = False
+        self._saved_pos: Optional[tuple[int, int]] = None
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -235,6 +251,27 @@ class UpgradeAlertPopup(QWidget):
         self.lbl_slot = QLabel("ANILLO 1")
         self.lbl_slot.setStyleSheet("color: #d9a05b; font-size: 12px; font-weight: 800;")
         hdr_row.addWidget(self.lbl_slot)
+
+        self.btn_ignore = QPushButton("✕")
+        self.btn_ignore.setFixedSize(24, 24)
+        self.btn_ignore.setToolTip("Cerrar / ignorar este objeto")
+        self.btn_ignore.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_ignore.setStyleSheet(
+            """
+            QPushButton {
+                background-color: #262b36;
+                color: #d1d5db;
+                border: 1px solid #3f4656;
+                border-radius: 5px;
+                padding: 0px;
+                font-size: 12px;
+                font-weight: 800;
+            }
+            QPushButton:hover { background-color: #3f262a; color: #fecaca; border-color: #f87171; }
+            """
+        )
+        self.btn_ignore.clicked.connect(self._handle_ignore)
+        hdr_row.addWidget(self.btn_ignore)
         lay.addLayout(hdr_row)
 
         # Fila 2: Nombre del objeto según rareza
@@ -326,25 +363,6 @@ class UpgradeAlertPopup(QWidget):
         )
         self.btn_equip.clicked.connect(self.confirm_current_equip)
         primary_row.addWidget(self.btn_equip, 1)
-
-        self.btn_ignore = QPushButton("Ignorar")
-        self.btn_ignore.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_ignore.setStyleSheet(
-            """
-            QPushButton {
-                background-color: #262b36;
-                color: #d1d5db;
-                border: 1px solid #3f4656;
-                border-radius: 5px;
-                padding: 6px 14px;
-                font-size: 11px;
-                font-weight: 700;
-            }
-            QPushButton:hover { background-color: #343b4a; }
-            """
-        )
-        self.btn_ignore.clicked.connect(self._handle_ignore)
-        primary_row.addWidget(self.btn_ignore)
         lay.addLayout(primary_row)
 
         market_row = QHBoxLayout()
@@ -639,6 +657,8 @@ class UpgradeAlertPopup(QWidget):
 
         if anchor_pos is not None and not self.isVisible():
             self.move(anchor_pos)
+        elif self._saved_pos is not None and not self.isVisible():
+            self.move(_clamp_popup_pos(self._saved_pos[0], self._saved_pos[1], self.width(), self.height()))
         else:
             screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
             if screen is not None:
@@ -705,17 +725,27 @@ class UpgradeAlertPopup(QWidget):
         if it is not None:
             self.on_ignore_item(it)
 
+    def set_saved_position(self, pos: Optional[tuple[int, int]]) -> None:
+        self._saved_pos = (int(pos[0]), int(pos[1])) if pos is not None else None
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._did_drag = False
             event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self._did_drag = True
             self.move(event.globalPosition().toPoint() - self._drag_offset)
             event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._did_drag:
+            self._saved_pos = (self.x(), self.y())
+            if self.on_position_changed is not None:
+                self.on_position_changed(self.x(), self.y())
+        self._did_drag = False
         self._drag_offset = None
         super().mouseReleaseEvent(event)
 
@@ -801,10 +831,15 @@ class PriceCheckToastPopup(QWidget):
         self,
         on_open_trade: Optional[Callable[[str], None]] = None,
         on_add_to_session: Optional[Callable[[str, float], None]] = None,
+        on_position_changed: Optional[Callable[[int, int], None]] = None,
     ) -> None:
         super().__init__(None)
         self.on_open_trade = on_open_trade
         self.on_add_to_session = on_add_to_session
+        self.on_position_changed = on_position_changed
+        self._saved_pos: Optional[tuple[int, int]] = None
+        self._drag_offset: Optional[QPoint] = None
+        self._did_drag: bool = False
         self._last_trade_url: str = ""
         self._last_eval_html: str = ""
         self._last_report: Optional[ItemEvaluationReport] = None
@@ -1034,8 +1069,35 @@ class PriceCheckToastPopup(QWidget):
         self._update_history_nav()
         self._auto_hide_timer.start(18_000)
 
+    def set_saved_position(self, pos: Optional[tuple[int, int]]) -> None:
+        self._saved_pos = (int(pos[0]), int(pos[1])) if pos is not None else None
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._did_drag = False
+            event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self._did_drag = True
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._did_drag:
+            self._saved_pos = (self.x(), self.y())
+            if self.on_position_changed is not None:
+                self.on_position_changed(self.x(), self.y())
+        self._did_drag = False
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
     def _position_bottom_right(self, avoid_widget: Optional[QWidget] = None) -> None:
         self.adjustSize()
+        if self._saved_pos is not None:
+            self.move(_clamp_popup_pos(self._saved_pos[0], self._saved_pos[1], self.width(), self.height()))
+            return
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         if screen is None:
             return
@@ -1199,9 +1261,17 @@ class PriceCheckToastPopup(QWidget):
 class TradeWhisperPopup(QWidget):
     """Mini-panel flotante no intrusivo para responder susurros de compra de PoE 2 en 1 clic."""
 
-    def __init__(self, on_copy_feedback: Optional[Callable[[str], None]] = None) -> None:
+    def __init__(
+        self,
+        on_copy_feedback: Optional[Callable[[str], None]] = None,
+        on_position_changed: Optional[Callable[[int, int], None]] = None,
+    ) -> None:
         super().__init__(None)
         self.on_copy_feedback = on_copy_feedback
+        self.on_position_changed = on_position_changed
+        self._saved_pos: Optional[tuple[int, int]] = None
+        self._drag_offset: Optional[QPoint] = None
+        self._did_drag: bool = False
         self._queue: list[dict] = []
         self._idx: int = 0
 
@@ -1287,6 +1357,30 @@ class TradeWhisperPopup(QWidget):
             r1.addWidget(b)
         lay.addLayout(r1)
 
+    def set_saved_position(self, pos: Optional[tuple[int, int]]) -> None:
+        self._saved_pos = (int(pos[0]), int(pos[1])) if pos is not None else None
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._did_drag = False
+            event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self._did_drag = True
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._did_drag:
+            self._saved_pos = (self.x(), self.y())
+            if self.on_position_changed is not None:
+                self.on_position_changed(self.x(), self.y())
+        self._did_drag = False
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
     def add_whisper(self, data: dict) -> None:
         if not isinstance(data, dict):
             return
@@ -1296,10 +1390,13 @@ class TradeWhisperPopup(QWidget):
         self._idx = len(self._queue) - 1
         self._render_current()
         self.adjustSize()
-        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
-        if screen is not None:
-            sg = screen.availableGeometry()
-            self.move(max(sg.left() + 12, sg.right() - self.width() - 28), max(sg.top() + 12, sg.top() + 90))
+        if self._saved_pos is not None:
+            self.move(_clamp_popup_pos(self._saved_pos[0], self._saved_pos[1], self.width(), self.height()))
+        else:
+            screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+            if screen is not None:
+                sg = screen.availableGeometry()
+                self.move(max(sg.left() + 12, sg.right() - self.width() - 28), max(sg.top() + 12, sg.top() + 90))
         self.show()
         self.raise_()
 

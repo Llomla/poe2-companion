@@ -159,6 +159,35 @@ def parse_sha256sums(text: str, filename: str) -> str:
     return ""
 
 
+def _append_update_log(install_dir: Path, message: str) -> None:
+    try:
+        from datetime import datetime
+        log_path = Path(install_dir) / "data" / "update.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{stamp}] {message}\n")
+    except OSError:
+        pass
+
+
+def _pick_staging_dir(install_dir: Path, safe_ver: str) -> Path:
+    inst = Path(install_dir)
+    if inst.is_dir():
+        cand = inst / "_update_staging" / f"v{safe_ver}_{os.getpid()}"
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            probe = cand / ".write_probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return cand
+        except OSError:
+            pass
+    fallback = Path(tempfile.gettempdir()) / f"poe2companion_update_{safe_ver}_{os.getpid()}"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
 def _build_apply_update_script() -> str:
     return (
         "param(\n"
@@ -168,33 +197,76 @@ def _build_apply_update_script() -> str:
         "    [Parameter(Mandatory=$true)][string]$TempRoot\n"
         ")\n"
         "$ErrorActionPreference = 'SilentlyContinue'\n"
+        "$logDir = Join-Path $InstallDir 'data'\n"
+        "$logFile = Join-Path $logDir 'update.log'\n"
+        "function Write-UpdLog([string]$msg) {\n"
+        "    try {\n"
+        "        New-Item -ItemType Directory -Force -Path $logDir | Out-Null\n"
+        "        $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'\n"
+        "        Add-Content -Path $logFile -Value \"[$ts] $msg\" -Encoding UTF8\n"
+        "    } catch {}\n"
+        "}\n"
+        "Write-UpdLog \"apply_update.ps1 iniciado (TargetPid=$TargetPid, SourceDir=$SourceDir)\"\n"
         "for ($i = 0; $i -lt 40; $i++) {\n"
         "    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }\n"
         "    Start-Sleep -Milliseconds 500\n"
         "}\n"
+        "Write-UpdLog 'Proceso anterior finalizado; iniciando robocopy...'\n"
         "Start-Sleep -Milliseconds 400\n"
-        "# Copiar archivos nuevos preservando intacta la carpeta data/ del usuario\n"
-        "& robocopy $SourceDir $InstallDir /E /XD data /R:3 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null\n"
+        "# Copiar archivos nuevos preservando intacta la carpeta data/ y excluyendo _update_staging\n"
+        "& robocopy $SourceDir $InstallDir /E /XD data _update_staging /R:3 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null\n"
+        "$rc = $LASTEXITCODE\n"
+        "Write-UpdLog \"robocopy finalizado (exit=$rc)\"\n"
         "$exePath = Join-Path $InstallDir 'PoE2Companion.exe'\n"
         "if (Test-Path $exePath) {\n"
+        "    Write-UpdLog 'Relanzando PoE2Companion.exe'\n"
         "    Start-Process -FilePath $exePath -WorkingDirectory $InstallDir\n"
+        "} else {\n"
+        "    Write-UpdLog 'ERROR: no se encontro PoE2Companion.exe tras robocopy'\n"
         "}\n"
         "Start-Sleep -Seconds 2\n"
         "if ($TempRoot -and (Test-Path $TempRoot)) {\n"
         "    Remove-Item -Path $TempRoot -Recurse -Force -ErrorAction SilentlyContinue\n"
         "}\n"
+        "$stagingParent = Join-Path $InstallDir '_update_staging'\n"
+        "if (Test-Path $stagingParent) {\n"
+        "    $left = Get-ChildItem -Path $stagingParent -Force -ErrorAction SilentlyContinue\n"
+        "    if (-not $left) { Remove-Item -Path $stagingParent -Recurse -Force -ErrorAction SilentlyContinue }\n"
+        "}\n"
+        "Write-UpdLog 'Limpieza finalizada.'\n"
     )
 
 
-def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+def _safe_extract_zip(
+    zip_path: Path,
+    dest_dir: Path,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> None:
     dest_resolved = dest_dir.resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        for info in infos:
             member_path = (dest_dir / info.filename).resolve()
             if dest_resolved != member_path and dest_resolved not in member_path.parents:
                 raise RuntimeError(f"Ruta insegura detectada en el ZIP de actualización: {info.filename}")
-        zf.extractall(dest_dir)
+
+        total = max(1, len(infos))
+        last_pct = -1
+        for idx, info in enumerate(infos, 1):
+            base_name = info.filename.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            is_exe = base_name == "poe2companion.exe"
+            if is_exe and log_cb is not None:
+                log_cb(f"Extrayendo {info.filename} ({info.file_size} bytes)...")
+            zf.extract(info, dest_dir)
+            if is_exe and log_cb is not None:
+                log_cb(f"Extraído OK: {info.filename}")
+            pct = 85 + int((idx * 13) / total)
+            pct = min(98, pct)
+            if progress_cb is not None and (pct != last_pct or is_exe or idx == total):
+                last_pct = pct
+                progress_cb(pct, f"Extrayendo archivos ({idx}/{total})...")
 
 
 def download_and_prepare_update(
@@ -205,9 +277,14 @@ def download_and_prepare_update(
     timeout: float = 30.0,
 ) -> tuple[Path, Path]:
     """
-    Descarga el ZIP del release, verifica SHA-256 (si existe checksum_url), extrae de forma segura
-    y genera apply_update.ps1. Devuelve (script_path, source_dir).
+    Descarga el ZIP del release, verifica SHA-256 (si existe checksum_url), extrae archivo por archivo
+    con progreso real (85%->98%) y genera apply_update.ps1. Devuelve (script_path, source_dir).
     """
+    inst_dir = Path(install_dir)
+
+    def _log(msg: str) -> None:
+        _append_update_log(inst_dir, msg)
+
     def _emit(pct: int, msg: str) -> None:
         if progress_cb is not None:
             progress_cb(pct, msg)
@@ -217,20 +294,23 @@ def download_and_prepare_update(
         raise ValueError("URL de descarga de actualización inválida.")
 
     safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", res.latest_version or "latest")
-    stage_root = Path(temp_root) if temp_root is not None else (
-        Path(tempfile.gettempdir()) / f"poe2companion_update_{safe_ver}_{os.getpid()}"
-    )
-    stage_root.mkdir(parents=True, exist_ok=True)
+    if temp_root is not None:
+        stage_root = Path(temp_root)
+        stage_root.mkdir(parents=True, exist_ok=True)
+    else:
+        stage_root = _pick_staging_dir(inst_dir, safe_ver)
     parsed_name = urllib.parse.urlparse(dl_url).path.rsplit("/", 1)[-1] or "PoE2Companion-Windows.zip"
     zip_filename = parsed_name if parsed_name.lower().endswith(".zip") else "PoE2Companion-Windows.zip"
     zip_path = stage_root / zip_filename
 
+    _log(f"Iniciando actualización a v{res.latest_version or 'nueva'} (staging={stage_root})")
     _emit(5, f"Descargando v{res.latest_version or 'nueva'}...")
     req = urllib.request.Request(dl_url, headers={"User-Agent": f"PoE2Companion/{__version__}"})
     sha = hashlib.sha256()
+    last_dl_pct = 5
+    done = 0
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         total = int(resp.headers.get("Content-Length") or 0)
-        done = 0
         with zip_path.open("wb") as out_f:
             while True:
                 chunk = resp.read(65536)
@@ -240,8 +320,11 @@ def download_and_prepare_update(
                 sha.update(chunk)
                 done += len(chunk)
                 if total > 0:
-                    pct = 5 + int((done * 65) / total)
-                    _emit(min(70, pct), f"Descargando... {done // (1024 * 1024)}/{max(1, total // (1024 * 1024))} MB")
+                    pct = min(70, 5 + int((done * 65) / total))
+                    if pct != last_dl_pct:
+                        last_dl_pct = pct
+                        _emit(pct, f"Descargando... {done // (1024 * 1024)}/{max(1, total // (1024 * 1024))} MB")
+    _log(f"Descarga completada: {done} bytes (sha256={sha.hexdigest()[:16]}...)")
 
     if res.checksum_url:
         _emit(75, "Verificando integridad SHA-256...")
@@ -252,14 +335,18 @@ def download_and_prepare_update(
         if not expected:
             expected = parse_sha256sums(sums_txt, "PoE2Companion-Windows.zip")
         if expected and sha.hexdigest().lower() != expected.lower():
+            _log("ERROR: SHA-256 no coincide; abortando actualización.")
             raise RuntimeError(
                 "El hash SHA-256 del archivo descargado no coincide con SHA256SUMS.txt. "
                 "Actualización abortada por seguridad."
             )
+        _log("Integridad SHA-256 verificada OK.")
 
     _emit(85, "Extrayendo archivos de la nueva versión...")
+    _log("Iniciando extracción archivo por archivo...")
     extract_dir = stage_root / "extracted"
-    _safe_extract_zip(zip_path, extract_dir)
+    _safe_extract_zip(zip_path, extract_dir, progress_cb=_emit, log_cb=_log)
+    _log("Extracción completada OK.")
 
     if (extract_dir / "PoE2Companion.exe").is_file():
         source_dir = extract_dir
@@ -268,11 +355,13 @@ def download_and_prepare_update(
     else:
         found = next(extract_dir.rglob("PoE2Companion.exe"), None)
         if found is None:
+            _log("ERROR: el ZIP extraído no contiene PoE2Companion.exe.")
             raise RuntimeError("El paquete de actualización no contiene PoE2Companion.exe.")
         source_dir = found.parent
 
     script_path = stage_root / "apply_update.ps1"
     script_path.write_text(_build_apply_update_script(), encoding="utf-8")
+    _log(f"Script apply_update.ps1 listo en {script_path}")
     _emit(100, "Lista para instalar y reiniciar.")
     return script_path, source_dir
 

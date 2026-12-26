@@ -6027,6 +6027,78 @@ Item Level: 80
         self.assertEqual(missing_self, [], "Métodos de clase sin self/cls/@staticmethod:\n" + "\n".join(missing_self))
         self.assertEqual(undef_names, [], "Posibles NameError detectados:\n" + "\n".join(undef_names))
 
+    def test_v212_updater_local_staging_extraction_progress_throttle_and_log(self) -> None:
+        import io
+        import zipfile
+        from unittest.mock import patch
+        from poe2_companion.update_checker import UpdateCheckResult, download_and_prepare_update
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("PoE2Companion/PoE2Companion.exe", b"MZ" + b"\x00" * 1024)
+            for i in range(30):
+                zf.writestr(f"PoE2Companion/_internal/file_{i}.dat", b"X" * 4096)
+        zip_bytes = buf.getvalue()
+
+        class _ChunkedResp:
+            def __init__(self, payload: bytes) -> None:
+                self._bio = io.BytesIO(payload)
+                self.headers = {"Content-Length": str(len(payload))}
+
+            def read(self, n: int = -1) -> bytes:
+                # Forzar chunks pequeños para comprobar el throttle
+                return self._bio.read(min(n, 1024) if n > 0 else 1024)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        events: list[tuple[int, str]] = []
+        res = UpdateCheckResult(
+            ok=True,
+            current_version="2.1.1",
+            latest_version="2.1.2",
+            has_update=True,
+            download_url="https://example.com/PoE2Companion-Windows.zip",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            inst_dir = Path(td) / "app"
+            inst_dir.mkdir(parents=True, exist_ok=True)
+            with patch("urllib.request.urlopen", return_value=_ChunkedResp(zip_bytes)):
+                script_path, src_dir = download_and_prepare_update(
+                    res,
+                    install_dir=inst_dir,
+                    progress_cb=lambda pct, msg: events.append((pct, msg)),
+                    temp_root=None,
+                )
+            # 1) Staging dentro de install_dir / _update_staging
+            self.assertIn("_update_staging", script_path.parts)
+            self.assertTrue((src_dir / "PoE2Companion.exe").is_file())
+
+            # 2) Progreso intermedio de extracción (85..98)
+            extract_events = [(p, m) for p, m in events if "Extrayendo archivos (" in m]
+            self.assertGreaterEqual(len(extract_events), 2)
+            self.assertTrue(all(85 <= p <= 98 for p, _ in extract_events))
+            self.assertEqual(events[-1][0], 100)
+
+            # 3) Throttle en descarga: no más de 66 eventos entre 5 y 70
+            dl_events = [p for p, m in events if m.startswith("Descargando...")]
+            self.assertLessEqual(len(dl_events), 66)
+
+            # 4) Log persistente en data/update.log
+            log_path = inst_dir / "data" / "update.log"
+            self.assertTrue(log_path.is_file())
+            log_txt = log_path.read_text(encoding="utf-8")
+            self.assertIn("Iniciando actualización a v2.1.2", log_txt)
+            self.assertIn("Extracción completada OK", log_txt)
+            self.assertIn("Extraído OK: PoE2Companion/PoE2Companion.exe", log_txt)
+
+            # 5) robocopy excluye data y _update_staging
+            ps_txt = script_path.read_text(encoding="utf-8")
+            self.assertIn("/XD data _update_staging", ps_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

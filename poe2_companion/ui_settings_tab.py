@@ -1347,11 +1347,14 @@ class SettingsTabMixin:
         threading.Thread(target=_worker, daemon=True, name="poe2_update_install").start()
 
     def _on_update_install_progress(self, pct: int, msg: str) -> None:
+        clamped = max(0, min(100, int(pct)))
         if hasattr(self, "prg_update_download"):
-            self.prg_update_download.setValue(max(0, min(100, int(pct))))
+            self.prg_update_download.setValue(clamped)
         if hasattr(self, "lbl_update_status"):
-            self.lbl_update_status.setText(f"⏳ {msg}")
-        self.statusBar().showMessage(f"⬇️ {msg} ({pct}%)", 4000)
+            self.lbl_update_status.setText(f"⏳ {msg} ({clamped}%)")
+        if hasattr(self, "btn_update_banner_go"):
+            self.btn_update_banner_go.setText(f"⏳ {clamped}%")
+        self.statusBar().showMessage(f"⬇️ {msg} ({clamped}%)", 0)
 
     def _on_update_install_ready(self, script_path: str, source_dir: str) -> None:
         try:
@@ -1370,9 +1373,14 @@ class SettingsTabMixin:
             self.btn_install_update_now.setEnabled(True)
         if hasattr(self, "btn_update_banner_go"):
             self.btn_update_banner_go.setEnabled(True)
+            self.btn_update_banner_go.setText("⚡ Actualizar y reiniciar")
         if hasattr(self, "prg_update_download"):
             self.prg_update_download.hide()
         if hasattr(self, "lbl_update_status"):
             self.lbl_update_status.setText(f"❌ Error actualizando: {err}")
             self.lbl_update_status.setStyleSheet("color:#fca5a5; font-size:11px;")
-        QMessageBox.warning(self, "Error en actualización automática", f"No se pudo instalar la actualización:\n{err}")
+        QMessageBox.warning(
+            self,
+            "Error en actualización automática",
+            f"No se pudo instalar la actualización:\n{err}\n\nDetalles guardados en: data\\update.log",
+        )

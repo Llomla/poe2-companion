@@ -388,10 +388,12 @@ class UniqueDatabase:
         )
         slug_raw = urllib.parse.quote(clean.replace(" ", "_"), safe="_'")
         h = ""
+        matched_slug = slug_no_apos
         for cand_slug in (slug_no_apos, slug_raw):
             try:
                 h = _fetch_text(f"https://poe2db.tw/us/{cand_slug}", timeout=14)
                 if h:
+                    matched_slug = cand_slug
                     break
             except Exception:
                 continue
@@ -415,7 +417,7 @@ class UniqueDatabase:
         info = UniqueItemInfo(
             name=clean,
             base_type=base_type,
-            slug=f"/us/{slug}",
+            slug=f"/us/{matched_slug}",
             drop_source=boss_src,
             drop_location=boss_loc,
             boss_exclusive=is_boss,

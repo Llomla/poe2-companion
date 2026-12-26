@@ -5851,6 +5851,181 @@ Item Level: 80
                 self.assertTrue(lnk.is_file())
                 self.assertEqual(lnk.suffix.lower(), ".lnk")
 
+    def test_v211_builds_tab_mixin_static_helpers_work_on_instance_and_class(self) -> None:
+        from poe2_companion.models import BuildGuide, BuildStage
+        from poe2_companion.ui_builds_tab import BuildsTabMixin
+
+        class _DummyBuilds(BuildsTabMixin):
+            pass
+
+        inst = _DummyBuilds()
+        payload = {"title": "Test", "stages": [{"name": "Endgame", "passives": [], "skills": []}]}
+        s_inst = inst._describe_capture(payload, True)
+        s_cls = BuildsTabMixin._describe_capture(payload, True)
+        self.assertEqual(s_inst, s_cls)
+
+        g1 = BuildGuide(title="Build A", class_name="Shadow", ascendancy="Infiltrator", stages=[BuildStage(name="S1")])
+        g2 = BuildGuide(title="Build B", class_name="Shadow", ascendancy="Infiltrator", stages=[BuildStage(name="S1"), BuildStage(name="S2")])
+        self.assertEqual(inst._build_fingerprint(g1), BuildsTabMixin._build_fingerprint(g1))
+        diffs_i = inst._diff_build_guides(g1, g2)
+        diffs_c = BuildsTabMixin._diff_build_guides(g1, g2)
+        self.assertEqual(diffs_i, diffs_c)
+        self.assertTrue(any("Título:" in d for d in diffs_i))
+        inst._apply_imported_build(g1, g2, True)
+        self.assertEqual(g1.title, "Build B")
+        self.assertEqual(len(g1.stages), 2)
+
+    def test_v211_fetch_single_unique_uses_matched_slug(self) -> None:
+        from poe2_companion import uniques_db as udb_mod
+
+        fake_html = '<div class="itemName typeLine"><span>Test Blade</span></div>'
+        with tempfile.TemporaryDirectory() as td:
+            tmp_db = Path(td) / "uniques.json"
+            with patch.object(udb_mod, "UNIQUES_DB_FILE", tmp_db), patch.object(udb_mod, "_fetch_text", return_value=fake_html):
+                db = udb_mod.UniqueDatabase()
+                info = db.fetch_single_unique("Test Unique")
+            self.assertIsNotNone(info)
+            assert info is not None
+            self.assertEqual(info.slug, "/us/Test_Unique")
+            self.assertEqual(info.base_type, "Test Blade")
+
+    def test_v211_ast_no_missing_self_or_undefined_names_across_package(self) -> None:
+        import ast
+        import builtins
+
+        builtins_set = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__package__", "__spec__"}
+        pkg_dir = ROOT / "poe2_companion"
+        missing_self: list[str] = []
+        undef_names: list[str] = []
+
+        def _collect_scope_defs(stmts: list[ast.stmt]) -> set[str]:
+            names: set[str] = set()
+            for n in stmts:
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names.add(n.name)
+                elif isinstance(n, ast.Import):
+                    for a in n.names:
+                        names.add(a.asname or a.name.split(".")[0])
+                elif isinstance(n, ast.ImportFrom):
+                    for a in n.names:
+                        if a.name != "*":
+                            names.add(a.asname or a.name)
+                elif isinstance(n, ast.Assign):
+                    for t in n.targets:
+                        for x in ast.walk(t):
+                            if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store):
+                                names.add(x.id)
+                elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                    names.add(n.target.id)
+                elif isinstance(n, (ast.If, ast.Try, ast.With, ast.For, ast.While)):
+                    for field_name in ("body", "orelse", "finalbody", "handlers"):
+                        sub = getattr(n, field_name, None)
+                        if isinstance(sub, list):
+                            for h in sub:
+                                if isinstance(h, ast.ExceptHandler):
+                                    if h.name:
+                                        names.add(h.name)
+                                    names |= _collect_scope_defs(h.body)
+                                else:
+                                    names |= _collect_scope_defs([h])
+            return names
+
+        def _walk_func(fname: str, fn: ast.FunctionDef | ast.AsyncFunctionDef, parent_defs: set[str]) -> None:
+            local_defs = set(parent_defs)
+            for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs:
+                local_defs.add(a.arg)
+            if fn.args.vararg:
+                local_defs.add(fn.args.vararg.arg)
+            if fn.args.kwarg:
+                local_defs.add(fn.args.kwarg.arg)
+
+            def _gather(node: ast.AST) -> None:
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        local_defs.add(child.name)
+                        continue
+                    if isinstance(child, ast.Import):
+                        for a in child.names:
+                            local_defs.add(a.asname or a.name.split(".")[0])
+                    elif isinstance(child, ast.ImportFrom):
+                        for a in child.names:
+                            if a.name != "*":
+                                local_defs.add(a.asname or a.name)
+                    elif isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+                        local_defs.add(child.id)
+                    elif isinstance(child, ast.ExceptHandler) and child.name:
+                        local_defs.add(child.name)
+                    elif isinstance(child, (ast.Global, ast.Nonlocal)):
+                        local_defs.update(child.names)
+                    _gather(child)
+
+            _gather(fn)
+
+            def _check(node: ast.AST, comp_defs: set[str]) -> None:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _walk_func(fname, node, local_defs | comp_defs)
+                    return
+                if isinstance(node, ast.ClassDef):
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            _walk_func(fname, item, local_defs | comp_defs)
+                    return
+                if isinstance(node, ast.Lambda):
+                    ld = set(comp_defs)
+                    for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                        ld.add(a.arg)
+                    if node.args.vararg:
+                        ld.add(node.args.vararg.arg)
+                    if node.args.kwarg:
+                        ld.add(node.args.kwarg.arg)
+                    _check(node.body, ld)
+                    return
+                if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    cd = set(comp_defs)
+                    for gen in node.generators:
+                        _check(gen.iter, cd)
+                        for x in ast.walk(gen.target):
+                            if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store):
+                                cd.add(x.id)
+                        for cond in gen.ifs:
+                            _check(cond, cd)
+                    for fld in ("elt", "key", "value"):
+                        sub = getattr(node, fld, None)
+                        if sub is not None:
+                            _check(sub, cd)
+                    return
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                    if node.id not in local_defs and node.id not in comp_defs:
+                        undef_names.append(f"{fname}:{node.lineno} in {fn.name}(): {node.id!r}")
+                    return
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(node, (ast.AnnAssign, ast.arg)) and child is getattr(node, "annotation", None):
+                        continue
+                    _check(child, comp_defs)
+
+            for stmt in fn.body:
+                _check(stmt, set())
+
+        for p in sorted(pkg_dir.glob("*.py")):
+            src = p.read_text(encoding="utf-8-sig")
+            tree = ast.parse(src, filename=str(p))
+            mod_defs = builtins_set | _collect_scope_defs(tree.body)
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _walk_func(p.name, node, mod_defs)
+                elif isinstance(node, ast.ClassDef):
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            decs = [ast.unparse(d) for d in item.decorator_list]
+                            if not any(d in ("staticmethod", "classmethod") or d.endswith(".staticmethod") for d in decs):
+                                args = [a.arg for a in item.args.args]
+                                if not args or args[0] not in ("self", "cls"):
+                                    missing_self.append(f"{p.name}:{item.lineno} {node.name}.{item.name}({', '.join(args)})")
+                            _walk_func(p.name, item, mod_defs)
+
+        self.assertEqual(missing_self, [], "Métodos de clase sin self/cls/@staticmethod:\n" + "\n".join(missing_self))
+        self.assertEqual(undef_names, [], "Posibles NameError detectados:\n" + "\n".join(undef_names))
+
 
 if __name__ == "__main__":
     unittest.main()

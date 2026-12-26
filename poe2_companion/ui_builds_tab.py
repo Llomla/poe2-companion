@@ -981,6 +981,7 @@ class BuildsTabMixin:
             return None
 
 
+    @staticmethod
     def _describe_capture(payload: dict, known_uniques_available: bool) -> str:
         q = summarize_capture_quality(payload)
         pasivas = f"{q['passives']} pasivas"
@@ -1222,6 +1223,7 @@ class BuildsTabMixin:
             QMessageBox.warning(self, "Error al importar", f"No se pudo interpretar el contenido copiado:\n{e}")
 
 
+    @staticmethod
     def _build_fingerprint(guide: BuildGuide) -> str:
         payload = {
             "title": guide.title,
@@ -1242,6 +1244,7 @@ class BuildsTabMixin:
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
+    @staticmethod
     def _diff_build_guides(existing: BuildGuide, incoming: BuildGuide) -> list[str]:
         changes: list[str] = []
         if (existing.title or "") != (incoming.title or "") and incoming.title:
@@ -1269,6 +1272,7 @@ class BuildsTabMixin:
         return changes
 
 
+    @staticmethod
     def _apply_imported_build(existing: BuildGuide, guide: BuildGuide, replace: bool) -> None:
         now = datetime.now().strftime("%Y-%m-%d %H:%M")
         if replace:

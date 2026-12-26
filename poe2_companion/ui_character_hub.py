@@ -2093,7 +2093,7 @@ class CharacterHubWidget(QWidget):
                 pl = QHBoxLayout(plate)
                 pl.setContentsMargins(10, 4, 10, 4)
                 pl.setSpacing(6)
-                txt_lbl = QLabel(_esc(sp["label"]))
+                txt_lbl = QLabel(sp["label"])
                 txt_lbl.setStyleSheet(
                     f"color: rgba({tr},{tg},{tb},{ta}); font-size:{fpx}px; font-weight:700; border:none; background:transparent;"
                 )

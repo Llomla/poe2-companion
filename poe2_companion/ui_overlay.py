@@ -198,6 +198,11 @@ class UpgradeAlertPopup(QWidget):
         self._drag_offset: Optional[QPoint] = None
         self._did_drag: bool = False
         self._saved_pos: Optional[tuple[int, int]] = None
+        self._auto_hide_ms: int = 24_000
+        self._comp_equipped: Optional[SlotUpgradeComparison] = None
+        self._comp_vs_prev: Optional[SlotUpgradeComparison] = None
+        self._showing_vs_prev: bool = False
+        self._extra_html_saved: str = ""
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -363,6 +368,27 @@ class UpgradeAlertPopup(QWidget):
         )
         self.btn_equip.clicked.connect(self.confirm_current_equip)
         primary_row.addWidget(self.btn_equip, 1)
+
+        self.btn_compare_prev = QPushButton("⚖️ vs F9 anterior")
+        self.btn_compare_prev.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_compare_prev.setToolTip("Alternar comparativa entre tu equipo equipado y el último objeto evaluado con F9 en la misma ranura")
+        self.btn_compare_prev.setStyleSheet(
+            """
+            QPushButton {
+                background-color: #1e293b;
+                color: #93c5fd;
+                border: 1px solid #3b82f6;
+                border-radius: 5px;
+                padding: 6px 9px;
+                font-size: 10.5px;
+                font-weight: 800;
+            }
+            QPushButton:hover { background-color: #253652; }
+            """
+        )
+        self.btn_compare_prev.clicked.connect(self.toggle_compare_previous)
+        self.btn_compare_prev.hide()
+        primary_row.addWidget(self.btn_compare_prev)
         lay.addLayout(primary_row)
 
         market_row = QHBoxLayout()
@@ -519,6 +545,39 @@ class UpgradeAlertPopup(QWidget):
         comp: SlotUpgradeComparison,
         extra_html: str = "",
         anchor_pos: Optional[QPoint] = None,
+        vs_prev_comp: Optional[SlotUpgradeComparison] = None,
+    ) -> None:
+        self._comp_equipped = comp
+        self._comp_vs_prev = vs_prev_comp
+        self._showing_vs_prev = False
+        self._extra_html_saved = extra_html
+        if hasattr(self, "btn_compare_prev"):
+            if vs_prev_comp is not None:
+                self.btn_compare_prev.setText("⚖️ vs F9 anterior")
+                self.btn_compare_prev.show()
+            else:
+                self.btn_compare_prev.hide()
+        self._render_comparison_data(item, comp, extra_html=extra_html, anchor_pos=anchor_pos, is_vs_prev=False)
+
+    def toggle_compare_previous(self) -> bool:
+        """Alterna entre comparar contra el equipo guardado y contra el último F9 de la misma ranura."""
+        if self._current_item is None or self._comp_equipped is None or self._comp_vs_prev is None:
+            return False
+        self._showing_vs_prev = not self._showing_vs_prev
+        target_comp = self._comp_vs_prev if self._showing_vs_prev else self._comp_equipped
+        self.btn_compare_prev.setText("🛡️ vs Mi Equipo" if self._showing_vs_prev else "⚖️ vs F9 anterior")
+        self._render_comparison_data(
+            self._current_item, target_comp, extra_html=self._extra_html_saved, is_vs_prev=self._showing_vs_prev
+        )
+        return self._showing_vs_prev
+
+    def _render_comparison_data(
+        self,
+        item: DetailedItem,
+        comp: SlotUpgradeComparison,
+        extra_html: str = "",
+        anchor_pos: Optional[QPoint] = None,
+        is_vs_prev: bool = False,
     ) -> None:
         self._current_item = item
         self._current_score = comp.new_score
@@ -579,8 +638,9 @@ class UpgradeAlertPopup(QWidget):
             if has_eq_piece
             else ""
         )
+        cmp_hdr = "⚖️ <b>Comparando 2 ítems (F9):</b> " if is_vs_prev else "⚖️ <b>Comparando contra tu equipo guardado:</b> "
         self.lbl_replaces.setText(
-            f"⚖️ <b>Comparando contra tu equipo guardado:</b> "
+            f"{cmp_hdr}"
             f"<b style='color:#ffd98a;'>{rep_name}</b> "
             f"<span style='color:#cbd5e1;'>(Score {_fmt_dec(comp.old_score)} → {_fmt_dec(comp.new_score)})</span>"
             f"{hint_html}"
@@ -677,7 +737,17 @@ class UpgradeAlertPopup(QWidget):
 
         self.show()
         self.raise_()
-        self._auto_hide_timer.start(24_000)
+        self._auto_hide_ms = 24_000
+        self._auto_hide_timer.start(self._auto_hide_ms)
+
+    def enterEvent(self, event) -> None:
+        self._auto_hide_timer.stop()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self.isVisible():
+            self._auto_hide_timer.start(max(5_000, int(getattr(self, "_auto_hide_ms", 24_000))))
+        super().leaveEvent(event)
 
     def _handle_copy_search(self) -> None:
         if self._current_item is not None and self.on_copy_search is not None:
@@ -724,6 +794,15 @@ class UpgradeAlertPopup(QWidget):
         self.hide()
         if it is not None:
             self.on_ignore_item(it)
+
+    def enterEvent(self, event) -> None:
+        self._auto_hide_timer.stop()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self.isVisible():
+            self._auto_hide_timer.start(max(5_000, int(getattr(self, "_auto_hide_ms", 18_000))))
+        super().leaveEvent(event)
 
     def set_saved_position(self, pos: Optional[tuple[int, int]]) -> None:
         self._saved_pos = (int(pos[0]), int(pos[1])) if pos is not None else None
@@ -840,6 +919,7 @@ class PriceCheckToastPopup(QWidget):
         self._saved_pos: Optional[tuple[int, int]] = None
         self._drag_offset: Optional[QPoint] = None
         self._did_drag: bool = False
+        self._auto_hide_ms: int = 18_000
         self._last_trade_url: str = ""
         self._last_eval_html: str = ""
         self._last_report: Optional[ItemEvaluationReport] = None
@@ -1069,6 +1149,15 @@ class PriceCheckToastPopup(QWidget):
         self._update_history_nav()
         self._auto_hide_timer.start(18_000)
 
+    def enterEvent(self, event) -> None:
+        self._auto_hide_timer.stop()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self.isVisible():
+            self._auto_hide_timer.start(max(5_000, int(getattr(self, "_auto_hide_ms", 18_000))))
+        super().leaveEvent(event)
+
     def set_saved_position(self, pos: Optional[tuple[int, int]]) -> None:
         self._saved_pos = (int(pos[0]), int(pos[1])) if pos is not None else None
 
@@ -1272,6 +1361,7 @@ class TradeWhisperPopup(QWidget):
         self._saved_pos: Optional[tuple[int, int]] = None
         self._drag_offset: Optional[QPoint] = None
         self._did_drag: bool = False
+        self._auto_hide_ms: int = 18_000
         self._queue: list[dict] = []
         self._idx: int = 0
 
@@ -1356,6 +1446,15 @@ class TradeWhisperPopup(QWidget):
             b.setStyleSheet("font-size:10px; padding:3px 5px;")
             r1.addWidget(b)
         lay.addLayout(r1)
+
+    def enterEvent(self, event) -> None:
+        self._auto_hide_timer.stop()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self.isVisible():
+            self._auto_hide_timer.start(max(5_000, int(getattr(self, "_auto_hide_ms", 18_000))))
+        super().leaveEvent(event)
 
     def set_saved_position(self, pos: Optional[tuple[int, int]]) -> None:
         self._saved_pos = (int(pos[0]), int(pos[1])) if pos is not None else None
@@ -2729,7 +2828,7 @@ class InGameOverlayWindow(QWidget):
 
         # Alertas por nivel/hito (informativas; no cambian la prioridad 1→2→3).
         for alert in list(level_alerts or [])[:2]:
-            arow = QLabel(_esc(alert))
+            arow = QLabel(alert)
             arow.setTextFormat(Qt.TextFormat.RichText)
             arow.setWordWrap(True)
             arow.setStyleSheet(
@@ -2927,7 +3026,7 @@ class InGameOverlayWindow(QWidget):
                 hdr.setStyleSheet("border:none;")
                 al.addWidget(hdr)
                 for a in prog.next_actions:
-                    la = QLabel(f"• {_esc(a)}")
+                    la = QLabel(f"• {a}")
                     la.setWordWrap(True)
                     la.setStyleSheet("color:#e6f4ea; font-size:11px; border:none;")
                     al.addWidget(la)
@@ -3097,7 +3196,7 @@ class InGameOverlayWindow(QWidget):
         if build and build.combo_rotation:
             self.exp_gems_lay.addWidget(QLabel("<b style='color:#fbbf24;font-size:11.5px;'>🔥 Combo / Rotación</b>"))
             for c_ln in build.combo_rotation[:4]:
-                lc = QLabel(f"• {_esc(c_ln)}")
+                lc = QLabel(f"• {c_ln}")
                 lc.setWordWrap(True)
                 lc.setStyleSheet("color:#e6dfd1; font-size:10.5px;")
                 self.exp_gems_lay.addWidget(lc)

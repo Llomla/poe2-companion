@@ -151,6 +151,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "price_toast_pos": [],
     "whisper_popup_pos": [],
     "waystone_popup_pos": [],
+    "pending_client_txt_cleanup": False,
+    "client_txt_warn_dismissed_date": "",
 }
 
 

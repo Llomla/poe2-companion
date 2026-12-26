@@ -628,7 +628,7 @@ class DashboardTabMixin:
                     st_txt = nd_match.stats[0]
                     if len(st_txt) > 60:
                         st_txt = st_txt[:58].rstrip() + "…"
-                    st_lbl = QLabel(_html(st_txt))
+                    st_lbl = QLabel(st_txt)
                     st_lbl.setWordWrap(True)
                     st_lbl.setToolTip("\n".join(nd_match.stats))
                     st_lbl.setStyleSheet("color: #a9a295; font-size: 11px;")
@@ -723,7 +723,7 @@ class DashboardTabMixin:
                 sk_titles.addWidget(lbl_main_sk)
 
                 if sk_role:
-                    lbl_role = QLabel(_html(sk_role))
+                    lbl_role = QLabel(sk_role)
                     lbl_role.setStyleSheet("color: #c9a76b; font-size: 11px; font-weight: 600;")
                     lbl_role.setWordWrap(True)
                     sk_titles.addWidget(lbl_role)
@@ -749,7 +749,7 @@ class DashboardTabMixin:
                         pl_lay.addWidget(sp_ic)
 
                         sp_short = sp.split("/")[0].strip()
-                        sp_lbl = QLabel(_html(sp_short))
+                        sp_lbl = QLabel(sp_short)
                         sp_lbl.setStyleSheet("color: #a5eef5; font-size: 11px; font-weight: 600;")
                         if "/" in sp:
                             pill.setToolTip(f"Alternativas: {sp}")
@@ -758,7 +758,7 @@ class DashboardTabMixin:
                     sc_lay.addLayout(sup_grid)
 
                 if sg.notes:
-                    n_lbl = QLabel(_html(sg.notes))
+                    n_lbl = QLabel(sg.notes)
                     n_lbl.setWordWrap(True)
                     n_lbl.setStyleSheet("color: #aea697; font-size: 11px;")
                     sc_lay.addWidget(n_lbl)
@@ -852,7 +852,7 @@ class DashboardTabMixin:
                 em_l = QLabel(em)
                 em_l.setStyleSheet("font-size: 14px;")
                 gl.addWidget(em_l, alignment=Qt.AlignmentFlag.AlignTop)
-                tx_l = QLabel(_html(txt_g))
+                tx_l = QLabel(txt_g)
                 tx_l.setWordWrap(True)
                 tx_l.setStyleSheet("color: #e8e1d3; font-size: 12px;")
                 gl.addWidget(tx_l, 1)
@@ -872,7 +872,7 @@ class DashboardTabMixin:
             tl_lay.setSpacing(3)
             tl_hdr = QLabel("<b style='color:#f0c978;font-size:11px;'>💡 CONSEJO DE ESTA ETAPA</b>")
             tl_lay.addWidget(tl_hdr)
-            tl_body = QLabel(_html("\n".join(tip_lines)))
+            tl_body = QLabel("\n".join(tip_lines))
             tl_body.setWordWrap(True)
             tl_body.setStyleSheet("color: #bfb7a7; font-size: 11px;")
             tl_lay.addWidget(tl_body)

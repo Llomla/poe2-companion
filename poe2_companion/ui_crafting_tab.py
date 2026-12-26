@@ -466,12 +466,12 @@ class _CraftItemCardWidget(QFrame):
         h_lay = QVBoxLayout(hdr)
         h_lay.setContentsMargins(10, 6, 10, 6)
         h_lay.setSpacing(1)
-        lbl_name = QLabel(_esc(item.name))
+        lbl_name = QLabel(item.name)
         lbl_name.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl_name.setStyleSheet(f"color: {title_fg}; font-size: 16px; font-weight: 800;")
         h_lay.addWidget(lbl_name)
         if item.rarity == "Rare":
-            lbl_base = QLabel(_esc(item.base_name))
+            lbl_base = QLabel(item.base_name)
             lbl_base.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl_base.setStyleSheet(f"color: {title_fg}; font-size: 12px; font-weight: 600;")
             h_lay.addWidget(lbl_base)
@@ -528,7 +528,7 @@ class _CraftItemCardWidget(QFrame):
             lw_hdr.setWordWrap(True)
             wl.addWidget(lw_hdr)
             for warn in ws["warnings"][:4]:
-                lw = QLabel(_esc(warn))
+                lw = QLabel(warn)
                 lw.setWordWrap(True)
                 lw.setStyleSheet("color:#e5e7eb; font-size:10.5px; border:none; background:transparent;")
                 wl.addWidget(lw)
@@ -1411,7 +1411,7 @@ class CraftingSimulatorWidget(QWidget):
             gl = QVBoxLayout(grp)
             gl.setSpacing(4)
             for it_txt in items:
-                li = QLabel(f"✅ {_esc(it_txt)}")
+                li = QLabel(f"✅ {it_txt}")
                 li.setWordWrap(True)
                 li.setStyleSheet("font-size:12px; color:#e5e7eb; border:none; background:transparent;")
                 gl.addWidget(li)
@@ -2878,7 +2878,7 @@ class CraftingSimulatorWidget(QWidget):
         lbl_co.setWordWrap(True)
         chl.addWidget(lbl_co)
         for note in g["chance_notes"]:
-            ln = QLabel(f"• {_esc(note)}")
+            ln = QLabel(f"• {note}")
             ln.setWordWrap(True)
             ln.setStyleSheet("color:#d6cfc2; font-size:11px; padding-left:4px;")
             chl.addWidget(ln)
@@ -2922,7 +2922,7 @@ class CraftingSimulatorWidget(QWidget):
         if g["summary_mods"]:
             ll2.addWidget(QLabel("<span style='color:#a78bfa;font-size:10.5px;font-weight:700;'>STATS CLAVE DEL ÚNICO:</span>"))
             for sm in g["summary_mods"][:4]:
-                lsm = QLabel(f"• {_esc(sm)}")
+                lsm = QLabel(f"• {sm}")
                 lsm.setWordWrap(True)
                 lsm.setStyleSheet("color:#d6cfc2; font-size:11px;")
                 ll2.addWidget(lsm)

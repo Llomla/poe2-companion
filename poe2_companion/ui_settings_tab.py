@@ -312,6 +312,18 @@ class SettingsTabMixin:
         btn_clear_ign.clicked.connect(self._clear_ignored_characters)
         ign_row.addWidget(btn_clear_ign)
         gl_lay.addLayout(ign_row)
+
+        sz_row = QHBoxLayout()
+        self.lbl_client_size = QLabel("📄 Client.txt: calculando...")
+        self.lbl_client_size.setStyleSheet("color:#93c5fd; font-size:11px;")
+        sz_row.addWidget(self.lbl_client_size, 1)
+        self.btn_clean_client_txt = QPushButton("🧹 Limpiar al cerrar PoE 2")
+        self.btn_clean_client_txt.setToolTip(
+            "Si Client.txt crece demasiado (>200 MB), programa su recorte automático conservando los últimos 8 MB cuando cierres Path of Exile 2."
+        )
+        self.btn_clean_client_txt.clicked.connect(lambda: self._prompt_or_schedule_client_txt_cleanup(manual=True))
+        sz_row.addWidget(self.btn_clean_client_txt)
+        gl_lay.addLayout(sz_row)
         lay.addWidget(grp_log)
 
         grp_ov = QGroupBox("Overlay Completo (Encima del Juego sin Alt-Tab) y Atajos")
@@ -1270,6 +1282,8 @@ class SettingsTabMixin:
                 self.update_available_banner.hide()
 
     def _create_desktop_shortcut_clicked(self) -> None:
+        if getattr(self, "_shortcut_busy", False):
+            return
         if getattr(sys, "frozen", False):
             target = Path(sys.executable)
             icon_cand = BASE_DIR / "app_icon.ico"
@@ -1277,19 +1291,37 @@ class SettingsTabMixin:
             dist_exe = BASE_DIR / "dist" / "PoE2Companion" / "PoE2Companion.exe"
             target = dist_exe if dist_exe.is_file() else (BASE_DIR / "run.py")
             icon_cand = BASE_DIR / "poe2_companion" / "app_icon.ico"
-        try:
-            lnk_path = create_desktop_shortcut(
-                target_path=target,
-                icon_path=icon_cand if icon_cand.is_file() else None,
-            )
-            self.statusBar().showMessage(f"📌 Acceso directo creado: {lnk_path}", 8000)
-            QMessageBox.information(
+        icon_arg = icon_cand if icon_cand.is_file() else None
+        self._shortcut_busy = True
+        self.statusBar().showMessage("⏳ Creando acceso directo en el Escritorio...", 4000)
+
+        def _worker() -> None:
+            err_msg = ""
+            lnk_str = ""
+            try:
+                lnk_path = create_desktop_shortcut(target_path=target, icon_path=icon_arg)
+                lnk_str = str(lnk_path)
+            except Exception as exc:
+                err_msg = str(exc)
+            QTimer.singleShot(
+                0,
                 self,
-                "Acceso directo creado",
-                f"Se creó el acceso directo en tu Escritorio:\n{lnk_path}",
+                lambda lp=lnk_str, em=err_msg: self._on_desktop_shortcut_done(lp, em),
             )
-        except Exception as exc:
-            QMessageBox.warning(self, "No se pudo crear el acceso directo", str(exc))
+
+        threading.Thread(target=_worker, daemon=True, name="poe2_shortcut").start()
+
+    def _on_desktop_shortcut_done(self, lnk_path: str, err_msg: str) -> None:
+        self._shortcut_busy = False
+        if err_msg:
+            QMessageBox.warning(self, "No se pudo crear el acceso directo", err_msg)
+            return
+        self.statusBar().showMessage(f"📌 Acceso directo creado: {lnk_path}", 8000)
+        QMessageBox.information(
+            self,
+            "Acceso directo creado",
+            f"Se creó el acceso directo en tu Escritorio:\n{lnk_path}",
+        )
 
     def _show_update_release_notes(self) -> None:
         res: Optional[UpdateCheckResult] = getattr(self, "_last_update_result", None)

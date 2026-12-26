@@ -6602,6 +6602,118 @@ Item Level: 80
                 w.close()
                 w.deleteLater()
 
+    def test_v220_bugs_compare_two_items_and_client_txt_cleanup(self) -> None:
+        import tempfile
+        import urllib.error
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from PySide6.QtCore import QEvent
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.item_evaluator import compare_two_items_for_build, parse_detailed_clipboard_item
+        from poe2_companion.log_watcher import get_client_txt_size_mb, trim_client_txt_safely
+        from poe2_companion.models import BuildGuide, BuildStage
+        from poe2_companion.ui_ingame_widgets import WaystoneAlertPopup
+        from poe2_companion.ui_overlay import PriceCheckToastPopup, UpgradeAlertPopup
+        from poe2_companion.update_checker import check_for_updates
+
+        # 1) GitHub 403 API fallback -> redirección web /releases/latest
+        class _FakeRedirectResp:
+            def geturl(self) -> str:
+                return "https://github.com/Llomla/poe2-companion/releases/tag/v2.2.0"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def _fake_urlopen(req, timeout=8.0):
+            url = getattr(req, "full_url", str(req))
+            if "api.github.com" in url:
+                raise urllib.error.HTTPError(url, 403, "rate limit exceeded", hdrs=None, fp=None)  # type: ignore[arg-type]
+            return _FakeRedirectResp()
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            res_fb = check_for_updates("Llomla/poe2-companion", "2.1.6")
+        self.assertTrue(res_fb.ok)
+        self.assertTrue(res_fb.has_update)
+        self.assertEqual(res_fb.latest_version, "2.2.0")
+        self.assertIn("/v2.2.0/PoE2Companion-Windows.zip", res_fb.download_url)
+        self.assertIn("/v2.2.0/SHA256SUMS.txt", res_fb.checksum_url)
+
+        # 2) Comparador entre 2 ítems no equipados + toggle en UpgradeAlertPopup + pausa hover
+        _app = QApplication.instance() or QApplication([])
+        b = BuildGuide(
+            id="b1", title="Phys Dagger", class_name="Shadow", ascendancy="Assassin",
+            stages=[BuildStage(id="s1", name="Map", min_level=65, max_level=100)],
+        )
+        d1 = parse_detailed_clipboard_item(
+            "Item Class: Daggers\nRarity: Rare\nWeak Blade\nGothic Dagger\n--------\nPhysical Damage: 40-80\nAttacks per Second: 1.50\n"
+        )
+        d2 = parse_detailed_clipboard_item(
+            "Item Class: Daggers\nRarity: Rare\nStrong Blade\nGothic Dagger\n--------\nPhysical Damage: 85-150\nAttacks per Second: 1.70\n--------\n+25% to Critical Damage Bonus\n"
+        )
+        assert d1 is not None and d2 is not None
+        vs_prev = compare_two_items_for_build(d1, d2, b, char_level=80)
+        self.assertIsNotNone(vs_prev)
+        assert vs_prev is not None
+        self.assertIn("F9 anterior:", vs_prev.replaced_name)
+        self.assertTrue(vs_prev.is_upgrade)
+
+        up = UpgradeAlertPopup(on_confirm_equip=lambda *_: None, on_ignore_item=lambda *_: None)
+        pt = PriceCheckToastPopup()
+        ws = WaystoneAlertPopup()
+        try:
+            up.show_comparison(d2, vs_prev, vs_prev_comp=vs_prev)
+            self.assertFalse(up.btn_compare_prev.isHidden())
+            self.assertTrue(up.toggle_compare_previous())
+            self.assertIn("Mi Equipo", up.btn_compare_prev.text())
+            self.assertFalse(up.toggle_compare_previous())
+            self.assertIn("F9 anterior", up.btn_compare_prev.text())
+
+            # Pausa auto-hide en hover
+            from PySide6.QtCore import QPointF
+            from PySide6.QtGui import QEnterEvent
+            ev_in = QEnterEvent(QPointF(1.0, 1.0), QPointF(1.0, 1.0), QPointF(1.0, 1.0))
+            ev_out = QEvent(QEvent.Type.Leave)
+            up.enterEvent(ev_in)
+            self.assertFalse(up._auto_hide_timer.isActive())
+            up.leaveEvent(ev_out)
+            self.assertTrue(up._auto_hide_timer.isActive())
+
+            pt.show_message("Hover test")
+            pt.enterEvent(ev_in)
+            self.assertFalse(pt._auto_hide_timer.isActive())
+            pt.leaveEvent(ev_out)
+            self.assertTrue(pt._auto_hide_timer.isActive())
+
+            ws.show()
+            ws._hide_timer.start(15_000)
+            ws.enterEvent(ev_in)
+            self.assertFalse(ws._hide_timer.isActive())
+            ws.leaveEvent(ev_out)
+            self.assertTrue(ws._hide_timer.isActive())
+        finally:
+            for w in (up, pt, ws):
+                w.close()
+                w.deleteLater()
+
+        # 3) trim_client_txt_safely recorta sin partir líneas
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "Client.txt"
+            line_sample = "2026/12/26 12:00:00 123 [INFO Client 1] Line index {i:06d}\n"
+            with log_p.open("w", encoding="utf-8") as fh:
+                for i in range(6000):  # ~340 KB
+                    fh.write(line_sample.format(i=i))
+            self.assertGreater(get_client_txt_size_mb(str(log_p)), 0.25)
+            res_t = trim_client_txt_safely(str(log_p), keep_tail_mb=0.064)
+            self.assertTrue(res_t["ok"])
+            self.assertFalse(res_t["skipped"])
+            self.assertLess(res_t["after_mb"], res_t["before_mb"])
+            trimmed_lines = log_p.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(trimmed_lines[0].startswith("2026/12/26 12:00:00"))
+            self.assertTrue(trimmed_lines[-1].endswith("005999"))
+
 
 if __name__ == "__main__":
     unittest.main()

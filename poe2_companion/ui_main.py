@@ -81,6 +81,7 @@ from .item_evaluator import (
     EQUIPMENT_SLOT_LABELS,
     DetailedItem,
     ItemEvaluationReport,
+    compare_two_items_for_build,
     detect_high_value_mods,
     equip_item_in_character_slot,
     format_build_damage_types,
@@ -96,11 +97,14 @@ from .item_evaluator import (
     detailed_item_from_serialized,
 )
 from .log_watcher import (
+    CLIENT_TXT_WARN_MB,
     ClientLogTailer,
     LogEvent,
     filter_unallocated_passives,
+    get_client_txt_size_mb,
     scan_recent_history,
     scan_log_for_passive_allocations,
+    trim_client_txt_safely,
 )
 from .progression_advisor import (
     compute_app_health_items,
@@ -402,6 +406,9 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         self._ignored_item_fps: set[str] = set()
         self._last_auto_clip_fp: str = ""
         self._last_f9_ts: float = 0.0
+        self._last_f9_item_by_family: dict[str, DetailedItem] = {}
+        self._rescan_log_busy: bool = False
+        self._client_cleanup_busy: bool = False
 
         # Tarjeta flotante independiente de ¡MEJORA +X%! — CAMBIAR
         self.upgrade_popup = UpgradeAlertPopup(
@@ -427,18 +434,7 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             on_copy_feedback=lambda msg: self.statusBar().showMessage(msg, 5000),
             on_position_changed=lambda x, y: self._save_popup_pos("whisper_popup_pos", x, y),
         )
-        for _pkey, _popup in (
-            ("upgrade_popup_pos", self.upgrade_popup),
-            ("waystone_popup_pos", self.waystone_popup),
-            ("price_toast_pos", self.price_toast_popup),
-            ("whisper_popup_pos", self.trade_whisper_popup),
-        ):
-            _raw_pos = self.settings.get(_pkey)
-            if isinstance(_raw_pos, (list, tuple)) and len(_raw_pos) == 2:
-                try:
-                    _popup.set_saved_position((int(_raw_pos[0]), int(_raw_pos[1])))
-                except (TypeError, ValueError):
-                    pass
+        self._apply_saved_popup_positions()
         self.phase_toast = PhaseToastPopup()
 
         # Mini-HUD Overlay flotante (3 modos: Compacto / Normal / Panel Grande In-Game)
@@ -580,6 +576,7 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         self._update_hotkey_conflict_badge()
         self._start_catalog_load(force_refresh=False)
         QTimer.singleShot(4500, lambda: self._maybe_auto_check_updates(silent=True))
+        QTimer.singleShot(7000, self._check_large_client_txt_on_startup)
 
     # --------------------------------------------------------------------------
     # HISTORIAL Y EVENTOS DE CLIENT.TXT
@@ -1601,15 +1598,7 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         self._refresh_all_views()
         self.statusBar().showMessage(msg, 5000)
 
-    def _rescan_passives_from_log(self) -> None:
-        path = str(self.settings.get("client_txt_path", "") or "").strip()
-        if not path:
-            self.statusBar().showMessage("No hay Client.txt configurado para releer.")
-            return
-        try:
-            entries = scan_log_for_passive_allocations(path)
-        except Exception:
-            entries = []
+    def _apply_rescanned_passives(self, entries: list[dict[str, str]]) -> None:
         if not entries:
             self.statusBar().showMessage("No se encontraron líneas de pasivas en Client.txt.")
             return
@@ -1630,6 +1619,36 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         self.statusBar().showMessage(
             f"Log releído: {len(entries)} pasivas asignadas aplicadas a {char.name}.", 8000
         )
+
+    def _rescan_passives_from_log(self) -> None:
+        path = str(self.settings.get("client_txt_path", "") or "").strip()
+        if not path:
+            self.statusBar().showMessage("No hay Client.txt configurado para releer.")
+            return
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            try:
+                entries = scan_log_for_passive_allocations(path)
+            except Exception:
+                entries = []
+            self._apply_rescanned_passives(entries)
+            return
+        if getattr(self, "_rescan_log_busy", False):
+            return
+        self._rescan_log_busy = True
+        self.statusBar().showMessage("⏳ Releyendo pasivas desde Client.txt en segundo plano...", 4000)
+
+        def _worker() -> None:
+            try:
+                entries = scan_log_for_passive_allocations(path)
+            except Exception:
+                entries = []
+            QTimer.singleShot(
+                0,
+                self,
+                lambda res=entries: (setattr(self, "_rescan_log_busy", False), self._apply_rescanned_passives(res)),
+            )
+
+        threading.Thread(target=_worker, daemon=True, name="poe2_rescan_log").start()
 
     def _toggle_stage_passive_from_tree(self, notable_name: str) -> None:
         build = self._get_active_build()
@@ -1883,7 +1902,11 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         else:
             self._inventory_scan_idle_ticks = 0
 
-        if self.settings.get("auto_close_with_poe2", False):
+        need_proc_poll = bool(
+            self.settings.get("auto_close_with_poe2", False)
+            or self.settings.get("pending_client_txt_cleanup", False)
+        )
+        if need_proc_poll:
             self._proc_check_ticks += 1
             if self._proc_check_ticks >= 14 and not self._proc_check_busy:
                 self._proc_check_ticks = 0
@@ -1900,12 +1923,155 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
                 poe_alive = _is_poe2_process_running()
                 if poe_alive:
                     self._saw_poe2_running = True
-                elif self._saw_poe2_running and self.settings.get("auto_close_with_poe2", False) and not self._shutting_down:
-                    self._pending_auto_shutdown = True
+                else:
+                    if self.settings.get("pending_client_txt_cleanup", False) and not getattr(self, "_client_cleanup_busy", False):
+                        QTimer.singleShot(0, self, self._execute_scheduled_client_txt_cleanup_async)
+                        return
+                    if self._saw_poe2_running and self.settings.get("auto_close_with_poe2", False) and not self._shutting_down:
+                        self._pending_auto_shutdown = True
             finally:
                 self._proc_check_busy = False
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_saved_popup_positions(self) -> None:
+        for _pkey, _popup in (
+            ("upgrade_popup_pos", getattr(self, "upgrade_popup", None)),
+            ("waystone_popup_pos", getattr(self, "waystone_popup", None)),
+            ("price_toast_pos", getattr(self, "price_toast_popup", None)),
+            ("whisper_popup_pos", getattr(self, "trade_whisper_popup", None)),
+        ):
+            if _popup is None or not hasattr(_popup, "set_saved_position"):
+                continue
+            _raw_pos = self.settings.get(_pkey)
+            if isinstance(_raw_pos, (list, tuple)) and len(_raw_pos) == 2:
+                try:
+                    _popup.set_saved_position((int(_raw_pos[0]), int(_raw_pos[1])))
+                except (TypeError, ValueError):
+                    _popup.set_saved_position(None)
+            else:
+                _popup.set_saved_position(None)
+
+    def _refresh_client_txt_size_label(self) -> None:
+        if not hasattr(self, "lbl_client_size"):
+            return
+        path = str(self.settings.get("client_txt_path", "") or "").strip()
+        sz = get_client_txt_size_mb(path)
+        pending = bool(self.settings.get("pending_client_txt_cleanup", False))
+        if hasattr(self, "btn_clean_client_txt"):
+            self.btn_clean_client_txt.setText(
+                "🧹 Cancelar limpieza" if pending else "🧹 Limpiar al cerrar PoE 2"
+            )
+            self.btn_clean_client_txt.setEnabled(bool(path) and (sz > 10.0 or pending))
+        if not path or sz <= 0.0:
+            self.lbl_client_size.setText("📄 Client.txt: no detectado")
+            self.lbl_client_size.setStyleSheet("color:#9ca3af; font-size:11px;")
+        elif pending:
+            self.lbl_client_size.setText(
+                f"🧹 Client.txt: {sz:.1f} MB — limpieza programada automáticamente al cerrar PoE 2."
+            )
+            self.lbl_client_size.setStyleSheet("color:#fde68a; font-size:11px; font-weight:700;")
+        elif sz >= CLIENT_TXT_WARN_MB:
+            self.lbl_client_size.setText(
+                f"⚠️ Client.txt muy grande ({sz:.1f} MB). Recomendado optimizarlo al cerrar PoE 2."
+            )
+            self.lbl_client_size.setStyleSheet("color:#fca5a5; font-size:11px; font-weight:700;")
+        else:
+            self.lbl_client_size.setText(f"📄 Tamaño de Client.txt: {sz:.1f} MB")
+            self.lbl_client_size.setStyleSheet("color:#93c5fd; font-size:11px;")
+
+    def _check_large_client_txt_on_startup(self) -> None:
+        if self._shutting_down:
+            return
+        self._refresh_client_txt_size_label()
+        path = str(self.settings.get("client_txt_path", "") or "").strip()
+        if not path:
+            return
+        if self.settings.get("pending_client_txt_cleanup", False):
+            if not _is_poe2_process_running():
+                self._execute_scheduled_client_txt_cleanup_async()
+            return
+        sz = get_client_txt_size_mb(path)
+        if sz < CLIENT_TXT_WARN_MB:
+            return
+        today = datetime.now().strftime("%Y-%m-%d")
+        if str(self.settings.get("client_txt_warn_dismissed_date") or "") == today:
+            return
+        self._prompt_or_schedule_client_txt_cleanup(manual=False)
+
+    def _prompt_or_schedule_client_txt_cleanup(self, manual: bool = False) -> None:
+        path = str(self.settings.get("client_txt_path", "") or "").strip()
+        if not path or not os.path.isfile(path):
+            if manual:
+                QMessageBox.information(self, "Client.txt", "No hay un archivo Client.txt válido configurado.")
+            return
+        if manual and self.settings.get("pending_client_txt_cleanup", False):
+            self.settings["pending_client_txt_cleanup"] = False
+            save_settings(self.settings)
+            self._refresh_client_txt_size_label()
+            self.show_snackbar("Limpieza automática de Client.txt cancelada.", kind="info")
+            return
+        sz = get_client_txt_size_mb(path)
+        ans = QMessageBox.question(
+            self,
+            "Optimizar Client.txt",
+            f"Tu archivo Client.txt pesa {sz:.1f} MB.\n\n"
+            "¿Quieres que PoE 2 Companion lo recorte automáticamente conservando los últimos "
+            "8 MB de historial reciente en cuanto se cierre Path of Exile 2?\n"
+            "(Esto acelera la lectura y libera espacio en disco sin afectar tu juego.)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self.settings["pending_client_txt_cleanup"] = True
+            save_settings(self.settings)
+            self._refresh_client_txt_size_label()
+            if not _is_poe2_process_running():
+                self._execute_scheduled_client_txt_cleanup_async()
+            else:
+                self.show_snackbar(
+                    "🧹 Limpieza programada: se ejecutará automáticamente al cerrar PoE 2.",
+                    kind="success",
+                    duration_ms=5500,
+                )
+        elif not manual:
+            self.settings["client_txt_warn_dismissed_date"] = datetime.now().strftime("%Y-%m-%d")
+            save_settings(self.settings)
+
+    def _execute_scheduled_client_txt_cleanup_async(self) -> None:
+        if getattr(self, "_client_cleanup_busy", False):
+            return
+        path = str(self.settings.get("client_txt_path", "") or "").strip()
+        if not path:
+            self.settings["pending_client_txt_cleanup"] = False
+            save_settings(self.settings)
+            return
+        self._client_cleanup_busy = True
+
+        def _worker() -> None:
+            res = trim_client_txt_safely(path, keep_tail_mb=8.0)
+            QTimer.singleShot(0, self, lambda r=res, fp=path: self._on_client_txt_cleanup_done(fp, r))
+
+        threading.Thread(target=_worker, daemon=True, name="poe2_trim_client_txt").start()
+
+    def _on_client_txt_cleanup_done(self, filepath: str, res: dict) -> None:
+        self._client_cleanup_busy = False
+        if res.get("ok"):
+            self.settings["pending_client_txt_cleanup"] = False
+            save_settings(self.settings)
+            if hasattr(self, "log_tailer"):
+                self.log_tailer.set_filepath(filepath)
+            msg = (
+                f"✅ Client.txt optimizado al cerrar PoE 2 ({res.get('before_mb', 0):.1f} MB → {res.get('after_mb', 0):.1f} MB)."
+            )
+            self.statusBar().showMessage(msg, 8000)
+            if hasattr(self, "snackbar") and self.snackbar is not None:
+                self.snackbar.show_message(msg, "success", duration_ms=6000)
+        else:
+            self.statusBar().showMessage(f"⚠️ No se pudo limpiar Client.txt: {res.get('error', '')}", 7000)
+        self._refresh_client_txt_size_label()
+        if self._saw_poe2_running and self.settings.get("auto_close_with_poe2", False) and not self._shutting_down:
+            self._pending_auto_shutdown = True
 
     def trigger_one_button_hover_eval(self) -> None:
         self._start_hover_auto_copy(mode="eval")
@@ -2133,7 +2299,17 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             bf = report.best_alt_fit
             who = bf.character_name or bf.build_title[:22]
             extra_lines.append(f"<b style='color:#38bdf8;'>💡 También sirve a {_html(who)} ({bf.tier})</b>")
-        self.upgrade_popup.show_comparison(detailed, comp, extra_html="<br>".join(extra_lines))
+        vs_prev = None
+        fam_p = infer_equipment_slot_family(detailed)
+        prev_it = self._last_f9_item_by_family.get(fam_p) if fam_p else None
+        if prev_it is not None and make_item_fingerprint(prev_it) != make_item_fingerprint(detailed):
+            vs_prev = compare_two_items_for_build(
+                prev_it, detailed, active_build, char.level,
+                damage_types_override=self._damage_types_for_current_build(active_build),
+            )
+        self.upgrade_popup.show_comparison(
+            detailed, comp, extra_html="<br>".join(extra_lines), vs_prev_comp=vs_prev
+        )
 
     def _register_clipboard_as_inventory_item(self) -> None:
         clip = QApplication.clipboard().text()
@@ -2511,6 +2687,8 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
                     self.cmb_league.blockSignals(True)
                     self.cmb_league.setCurrentIndex(idx_lg)
                     self.cmb_league.blockSignals(False)
+            self._apply_saved_popup_positions()
+            self._refresh_client_txt_size_label()
             self._refresh_all_views(force_all=True)
             self.show_snackbar(
                 f"✅ Backup restaurado ({len(restored)} archivos).",

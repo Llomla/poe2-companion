@@ -206,6 +206,7 @@ class WaystoneAlertPopup(QWidget):
         self._saved_pos: Optional[tuple[int, int]] = None
         self._drag_offset: Optional[QPoint] = None
         self._did_drag: bool = False
+        self._hide_ms: int = 20_000
         self._last_regex = ""
         self._last_tier = 0
         self.setWindowTitle("PoE 2 Companion — Waystone")
@@ -333,7 +334,17 @@ class WaystoneAlertPopup(QWidget):
                 self.move(sg.right() - self.width() - 28, sg.bottom() - self.height() - 56)
         self.show()
         self.raise_()
-        self._hide_timer.start(20_000)
+        self._hide_ms = 20_000
+        self._hide_timer.start(self._hide_ms)
+
+    def enterEvent(self, event) -> None:
+        self._hide_timer.stop()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self.isVisible():
+            self._hide_timer.start(max(5_000, int(getattr(self, "_hide_ms", 20_000))))
+        super().leaveEvent(event)
 
     def set_saved_position(self, pos: Optional[tuple[int, int]]) -> None:
         self._saved_pos = (int(pos[0]), int(pos[1])) if pos is not None else None

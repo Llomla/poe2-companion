@@ -995,7 +995,21 @@ class MarketTabMixin:
                     bf = report.best_alt_fit
                     who = bf.character_name or bf.build_title[:22]
                     extra = f"<b style='color:#38bdf8;'>💡 También sirve a {_html(who)} ({bf.tier})</b>"
-                self.upgrade_popup.show_comparison(detailed, report.slot_comparison, extra_html=extra)
+                vs_prev = None
+                fam_cmp = infer_equipment_slot_family(detailed)
+                prev_map = getattr(self, "_last_f9_item_by_family", None)
+                if fam_cmp and isinstance(prev_map, dict):
+                    prev_it = prev_map.get(fam_cmp)
+                    if prev_it is not None and make_item_fingerprint(prev_it) != make_item_fingerprint(detailed):
+                        from .item_evaluator import compare_two_items_for_build
+                        vs_prev = compare_two_items_for_build(
+                            prev_it, detailed, active_build, char.level,
+                            damage_types_override=dmg_override,
+                        )
+                    prev_map[fam_cmp] = detailed
+                self.upgrade_popup.show_comparison(
+                    detailed, report.slot_comparison, extra_html=extra, vs_prev_comp=vs_prev
+                )
             elif from_hotkey and not self._overlay_price_panel_visible():
                 self.price_toast_popup.show_eval_preview(report)
 

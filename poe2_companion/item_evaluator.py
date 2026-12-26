@@ -2871,3 +2871,38 @@ def _check_universal_market_value(item: DetailedItem) -> tuple[bool, str]:
     if reasons:
         return True, "💰 Muy vendible a otros jugadores: " + " + ".join(reasons)
     return False, "Raro estándar (probablemente uso personal o desencantar/vender en tienda)."
+
+
+def compare_two_items_for_build(
+    item_base: DetailedItem,
+    item_candidate: DetailedItem,
+    build: Optional[BuildGuide],
+    char_level: int = 80,
+    damage_types_override: Optional[dict[str, float]] = None,
+) -> Optional[SlotUpgradeComparison]:
+    """Compara dos ítems no equipados entre sí (ej. último F9 vs nuevo F9) para la misma familia de ranura."""
+    fam_a = infer_equipment_slot_family(item_base)
+    fam_b = infer_equipment_slot_family(item_candidate)
+    if not fam_a or fam_a != fam_b:
+        return None
+    slot_key = "ring1" if fam_a == "ring" else fam_a
+    if build is not None:
+        dmg_types = damage_types_override if damage_types_override is not None else infer_build_damage_types(build)
+        score_base = score_item_for_build(item_base, build, char_level, damage_types_override=dmg_types).score_float
+        score_cand = score_item_for_build(item_candidate, build, char_level, damage_types_override=dmg_types).score_float
+    else:
+        dmg_types = damage_types_override or {}
+        score_base = 50.0
+        score_cand = 50.0
+    tmp_char = CharacterState(
+        name="_cmp_prev",
+        level=int(char_level or 80),
+        equipped_items={slot_key: serialize_equipped_item(item_base, score_base)},
+    )
+    comp = _compare_item_against_slot(
+        item_candidate, score_cand, tmp_char, dmg_types, slot_key_override=slot_key
+    )
+    if comp is not None:
+        base_nm = item_base.name or item_base.base_type or "Ítem anterior"
+        comp.replaced_name = f"F9 anterior: {base_nm}"
+    return comp

@@ -75,6 +75,75 @@ def normalize_update_feed_url(raw: str) -> str:
     return s
 
 
+def _extract_github_owner_repo(raw: str) -> str:
+    s = (raw or "").strip()
+    if re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", s):
+        return s
+    m_gh = re.match(
+        r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:/.*)?$",
+        s,
+        re.IGNORECASE,
+    )
+    if m_gh:
+        return f"{m_gh.group(1)}/{m_gh.group(2).removesuffix('.git')}"
+    m_api = re.match(
+        r"^https?://api\.github\.com/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/releases/latest/?$",
+        s,
+        re.IGNORECASE,
+    )
+    if m_api:
+        return f"{m_api.group(1)}/{m_api.group(2)}"
+    return ""
+
+
+def _check_github_web_latest_fallback(
+    owner_repo: str,
+    current_version: str,
+    timeout: float = 8.0,
+) -> Optional[UpdateCheckResult]:
+    """Fallback sin API (evita HTTP 403 rate limit): lee el tag desde la redirección de /releases/latest."""
+    if not owner_repo:
+        return None
+    latest_web = f"https://github.com/{owner_repo}/releases/latest"
+    try:
+        req = urllib.request.Request(
+            latest_web,
+            headers={"User-Agent": f"PoE2Companion/{current_version}"},
+            method="HEAD",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final_url = str(resp.geturl() or "")
+    except Exception:
+        try:
+            req = urllib.request.Request(
+                latest_web,
+                headers={"User-Agent": f"PoE2Companion/{current_version}"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                final_url = str(resp.geturl() or "")
+        except Exception:
+            return None
+    m_tag = re.search(r"/releases/tag/([^/?#]+)", final_url)
+    if not m_tag:
+        return None
+    tag = urllib.parse.unquote(m_tag.group(1)).strip()
+    if not tag:
+        return None
+    rel_url = f"https://github.com/{owner_repo}/releases/tag/{tag}"
+    dl_url = f"https://github.com/{owner_repo}/releases/download/{tag}/PoE2Companion-Windows.zip"
+    chk_url = f"https://github.com/{owner_repo}/releases/download/{tag}/SHA256SUMS.txt"
+    return UpdateCheckResult(
+        ok=True,
+        current_version=current_version,
+        latest_version=tag.lstrip("vV") or current_version,
+        has_update=is_newer_version(tag, current_version),
+        release_url=rel_url,
+        download_url=dl_url,
+        checksum_url=chk_url,
+        release_notes="",
+    )
+
+
 def check_for_updates(
     feed_url: str,
     current_version: str = __version__,
@@ -138,6 +207,11 @@ def check_for_updates(
             release_notes=notes,
         )
     except Exception as exc:
+        owner_repo = _extract_github_owner_repo(feed_url) or _extract_github_owner_repo(norm_url)
+        if owner_repo:
+            fb = _check_github_web_latest_fallback(owner_repo, current_version, timeout=timeout)
+            if fb is not None:
+                return fb
         return UpdateCheckResult(
             ok=False,
             current_version=current_version,

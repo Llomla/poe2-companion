@@ -601,3 +601,68 @@ class ClientLogTailer:
                     self.on_event(ev)
         except OSError:
             pass
+
+
+CLIENT_TXT_WARN_MB: float = 200.0
+
+
+def get_client_txt_size_mb(filepath: str) -> float:
+    """Devuelve el tamaño de Client.txt en MB (0.0 si no existe o no es legible)."""
+    fp = (filepath or "").strip()
+    if not fp:
+        return 0.0
+    try:
+        return max(0.0, os.path.getsize(fp) / (1024.0 * 1024.0))
+    except OSError:
+        return 0.0
+
+
+def trim_client_txt_safely(filepath: str, keep_tail_mb: float = 8.0) -> dict[str, Any]:
+    """
+    Optimiza Client.txt conservando únicamente los últimos `keep_tail_mb` MB sin cortar líneas.
+    Debe ejecutarse con Path of Exile 2 cerrado para evitar bloqueos de archivo.
+    """
+    fp = (filepath or "").strip()
+    if not fp or not os.path.isfile(fp):
+        return {"ok": False, "error": "Archivo Client.txt no encontrado.", "before_mb": 0.0, "after_mb": 0.0, "saved_mb": 0.0}
+    try:
+        before_bytes = os.path.getsize(fp)
+        before_mb = before_bytes / (1024.0 * 1024.0)
+        keep_bytes = max(64 * 1024, int(float(keep_tail_mb) * 1024.0 * 1024.0))
+        if before_bytes <= keep_bytes:
+            return {
+                "ok": True,
+                "before_mb": round(before_mb, 2),
+                "after_mb": round(before_mb, 2),
+                "saved_mb": 0.0,
+                "skipped": True,
+            }
+        with open(fp, "rb") as src:
+            src.seek(before_bytes - keep_bytes)
+            tail = src.read()
+        # Avanzar al primer salto de línea completo para no partir un registro a la mitad
+        nl_idx = tail.find(b"\n")
+        if nl_idx >= 0 and nl_idx + 1 < len(tail):
+            tail = tail[nl_idx + 1 :]
+        tmp_path = fp + ".poe2c_trim.tmp"
+        with open(tmp_path, "wb") as dst:
+            dst.write(tail)
+            dst.flush()
+        os.replace(tmp_path, fp)
+        after_bytes = os.path.getsize(fp)
+        after_mb = after_bytes / (1024.0 * 1024.0)
+        return {
+            "ok": True,
+            "before_mb": round(before_mb, 2),
+            "after_mb": round(after_mb, 2),
+            "saved_mb": round(max(0.0, before_mb - after_mb), 2),
+            "skipped": False,
+        }
+    except OSError as exc:
+        try:
+            tmp_path = fp + ".poe2c_trim.tmp"
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        return {"ok": False, "error": str(exc), "before_mb": 0.0, "after_mb": 0.0, "saved_mb": 0.0}

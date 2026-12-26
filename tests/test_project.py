@@ -6714,6 +6714,100 @@ Item Level: 80
             self.assertTrue(trimmed_lines[0].startswith("2026/12/26 12:00:00"))
             self.assertTrue(trimmed_lines[-1].endswith("005999"))
 
+    def test_v221_trade_whisper_popup_hover_click_and_ast_integrity(self) -> None:
+        import ast
+        from unittest.mock import patch
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QEnterEvent
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.ui_overlay import TradeWhisperPopup
+
+        # 1) Regresión TradeWhisperPopup: hover enter/leave + clic en respuestas rápidas sin crash
+        _app = QApplication.instance() or QApplication([])
+        feedback: list[str] = []
+        sent_cmds: list[str] = []
+        tw = TradeWhisperPopup(on_copy_feedback=feedback.append)
+        try:
+            tw.add_whisper({"buyer": "BuyerTest", "item": "Gothic Dagger", "price": "10 ex", "tab": "Sell"})
+            self.assertTrue(tw.isVisible())
+            ev_in = QEnterEvent(QPointF(1.0, 1.0), QPointF(1.0, 1.0), QPointF(1.0, 1.0))
+            ev_out = QEvent(QEvent.Type.Leave)
+            tw.enterEvent(ev_in)
+            tw.leaveEvent(ev_out)
+            with patch("poe2_companion.hotkeys.send_poe2_chat_command", side_effect=lambda txt: (sent_cmds.append(txt), True)[1]):
+                tw.btn_wait.click()
+                tw.btn_invite.click()
+                tw.btn_ty.click()
+            self.assertIn("@BuyerTest 1 min, finishing map!", sent_cmds)
+            self.assertIn("/invite BuyerTest", sent_cmds)
+            self.assertIn("@BuyerTest ty gl!", sent_cmds)
+            tw.btn_done.click()
+            self.assertFalse(tw.isVisible())
+        finally:
+            tw.close()
+            tw.deleteLater()
+
+        # 2) Chequeo AST permanente: sin métodos duplicados en ninguna clase ni self._attr sin asignar en clases no-Mixin
+        dup_methods: list[str] = []
+        unassigned_priv: list[str] = []
+        pkg_dir = ROOT / "poe2_companion"
+        for py_file in sorted(pkg_dir.glob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8-sig"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ClassDef):
+                    continue
+                seen: dict[str, int] = {}
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        decs = [ast.unparse(d) for d in item.decorator_list]
+                        if any(
+                            d.endswith(".setter")
+                            or d.endswith(".deleter")
+                            or d == "overload"
+                            or d.endswith(".overload")
+                            for d in decs
+                        ):
+                            continue
+                        if item.name in seen:
+                            dup_methods.append(f"{py_file.name}:{node.name}.{item.name} ({seen[item.name]}, {item.lineno})")
+                        seen[item.name] = item.lineno
+
+                if "Mixin" in node.name or node.name == "MainWindow":
+                    continue
+                assigned: set[str] = set()
+                for b in node.body:
+                    if isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        assigned.add(b.name)
+                    elif isinstance(b, ast.Assign):
+                        for t in b.targets:
+                            if isinstance(t, ast.Name):
+                                assigned.add(t.id)
+                    elif isinstance(b, ast.AnnAssign) and isinstance(b.target, ast.Name):
+                        assigned.add(b.target.id)
+                for item in ast.walk(node):
+                    if isinstance(item, ast.Assign):
+                        for t in item.targets:
+                            if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
+                                assigned.add(t.attr)
+                    elif isinstance(item, ast.AnnAssign):
+                        t = item.target
+                        if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
+                            assigned.add(t.attr)
+                for item in ast.walk(node):
+                    if (
+                        isinstance(item, ast.Attribute)
+                        and isinstance(item.value, ast.Name)
+                        and item.value.id == "self"
+                        and isinstance(item.ctx, ast.Load)
+                        and item.attr.startswith("_")
+                        and not item.attr.startswith("__")
+                        and item.attr not in assigned
+                    ):
+                        unassigned_priv.append(f"{py_file.name}:{node.name}.{item.attr}:{item.lineno}")
+
+        self.assertEqual(dup_methods, [], f"Métodos duplicados en clase: {dup_methods}")
+        self.assertEqual(unassigned_priv, [], f"Atributos privados self._attr sin asignar: {unassigned_priv}")
+
 
 if __name__ == "__main__":
     unittest.main()

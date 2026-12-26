@@ -795,15 +795,6 @@ class UpgradeAlertPopup(QWidget):
         if it is not None:
             self.on_ignore_item(it)
 
-    def enterEvent(self, event) -> None:
-        self._auto_hide_timer.stop()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:
-        if self.isVisible():
-            self._auto_hide_timer.start(max(5_000, int(getattr(self, "_auto_hide_ms", 18_000))))
-        super().leaveEvent(event)
-
     def set_saved_position(self, pos: Optional[tuple[int, int]]) -> None:
         self._saved_pos = (int(pos[0]), int(pos[1])) if pos is not None else None
 
@@ -1446,15 +1437,6 @@ class TradeWhisperPopup(QWidget):
             b.setStyleSheet("font-size:10px; padding:3px 5px;")
             r1.addWidget(b)
         lay.addLayout(r1)
-
-    def enterEvent(self, event) -> None:
-        self._auto_hide_timer.stop()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:
-        if self.isVisible():
-            self._auto_hide_timer.start(max(5_000, int(getattr(self, "_auto_hide_ms", 18_000))))
-        super().leaveEvent(event)
 
     def set_saved_position(self, pos: Optional[tuple[int, int]]) -> None:
         self._saved_pos = (int(pos[0]), int(pos[1])) if pos is not None else None

@@ -5876,6 +5876,7 @@ Item Level: 80
         self.assertEqual(len(g1.stages), 2)
 
     def test_v211_fetch_single_unique_uses_matched_slug(self) -> None:
+        from unittest.mock import patch
         from poe2_companion import uniques_db as udb_mod
 
         fake_html = '<div class="itemName typeLine"><span>Test Blade</span></div>'

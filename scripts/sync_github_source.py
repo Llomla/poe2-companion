@@ -33,7 +33,15 @@ ROOT_ALLOW_FILES: tuple[str, ...] = (
     "version_info.txt",
 )
 
-FORBIDDEN_PARTS = {"data", "dist", "build", "build_seed_data", "__pycache__", ".venv", "venv"}
+SEED_ALLOW_FILES: tuple[str, ...] = (
+    "build_seed_data/poe2_tree_1_0_v3.json",
+    "build_seed_data/icon_index.json",
+    "build_seed_data/uniques_db.json",
+    "build_seed_data/trade_catalog_cache.json",
+)
+SEED_ALLOW_SET = set(SEED_ALLOW_FILES)
+
+FORBIDDEN_PARTS = {"data", "dist", "build", "__pycache__", ".venv", "venv"}
 FORBIDDEN_NAMES = {"builds.json", "characters.json", "settings.json", "economy_cache.json", "session_history.json", "filter_config.json"}
 FORBIDDEN_EXTS = {".zip", ".exe", ".log", ".bak", ".pyc", ".pyo", ".tmp"}
 SECRET_PATTERNS = (
@@ -51,7 +59,7 @@ def git_blob_sha1(data: bytes) -> str:
 def collect_open_source_files(root: Path = ROOT) -> list[tuple[str, Path]]:
     items: dict[str, Path] = {}
 
-    for fname in ROOT_ALLOW_FILES:
+    for fname in ROOT_ALLOW_FILES + SEED_ALLOW_FILES:
         fp = root / fname
         if fp.is_file():
             items[fname] = fp
@@ -89,6 +97,8 @@ def collect_open_source_files(root: Path = ROOT) -> list[tuple[str, Path]]:
         parts = rel.split("/")
         if any(p in FORBIDDEN_PARTS for p in parts):
             raise RuntimeError(f"SEGURIDAD: ruta prohibida detectada: {rel}")
+        if rel.startswith("build_seed_data/") and rel not in SEED_ALLOW_SET:
+            raise RuntimeError(f"SEGURIDAD: archivo seed no permitido detectado: {rel}")
         if fp.name.lower() in FORBIDDEN_NAMES or fp.suffix.lower() in FORBIDDEN_EXTS:
             raise RuntimeError(f"SEGURIDAD: archivo prohibido detectado: {rel}")
         if fp.suffix.lower() in {".py", ".ps1", ".md", ".txt", ".yml", ".yaml", ".spec"}:

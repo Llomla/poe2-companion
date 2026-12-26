@@ -7,7 +7,7 @@ data/
 # Builds, artefactos y binarios compilados
 build/
 dist/
-build_seed_data/
+build_seed_data/assets/
 *.zip
 *.exe
 

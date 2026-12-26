@@ -1312,6 +1312,8 @@ class DistributionHygieneTests(unittest.TestCase):
 
     def test_zip_has_no_personal_files(self) -> None:
         zip_path = ROOT / "dist" / "PoE2Companion-Windows.zip"
+        if not zip_path.is_file():
+            self.skipTest("ZIP de release no generado en este entorno")
         with zipfile.ZipFile(zip_path) as archive:
             names = {name.replace("\\", "/") for name in archive.namelist()}
         for name in self.FORBIDDEN:
@@ -5598,9 +5600,19 @@ class AutoUpdaterAndGitHubSyncTests(unittest.TestCase):
         self.assertIn("LICENSE", rels)
         self.assertIn(".gitignore", rels)
         self.assertIn(".github/workflows/ci.yml", rels)
+        allowed_seed = {
+            "build_seed_data/poe2_tree_1_0_v3.json",
+            "build_seed_data/icon_index.json",
+            "build_seed_data/uniques_db.json",
+            "build_seed_data/trade_catalog_cache.json",
+        }
+        for rel in allowed_seed:
+            self.assertIn(rel, rels)
         for rel in rels:
-            for bad_prefix in ("data/", "dist/", "build/", "build_seed_data/"):
+            for bad_prefix in ("data/", "dist/", "build/", "build_seed_data/assets/"):
                 self.assertFalse(rel.startswith(bad_prefix), f"No debe subir {rel}")
+            if rel.startswith("build_seed_data/"):
+                self.assertIn(rel, allowed_seed, f"Solo seed JSON genérico permitido: {rel}")
             self.assertFalse(rel.endswith(".zip"))
             self.assertFalse(rel.endswith(".exe"))
 

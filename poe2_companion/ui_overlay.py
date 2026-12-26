@@ -188,6 +188,7 @@ class UpgradeAlertPopup(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
+        self.setWindowTitle("PoE 2 Companion — Tasador F9")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMinimumWidth(420)
@@ -774,7 +775,7 @@ def classify_f9_verdict(
     if ex_hint >= 5.0:
         return ("🔥 VENDER — Alto valor", "#fde68a", "#451a03")
     if report is not None:
-        comp = getattr(report, "active_comparison", None)
+        comp = getattr(report, "slot_comparison", None)
         af = getattr(report, "active_fit", None)
         if (comp is not None and comp.is_upgrade) or (af is not None and af.score >= 66):
             return ("✅ MEJORA / MUY BUENO", "#86efac", "#064e3b")
@@ -819,6 +820,7 @@ class PriceCheckToastPopup(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
+        self.setWindowTitle("PoE 2 Companion — Tasador F9")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMinimumWidth(365)
@@ -1057,8 +1059,14 @@ class PriceCheckToastPopup(QWidget):
         self._last_report = None
         self._last_trade_url = ""
         self._last_quick_price = ""
+        self._last_session_ex = 0.0
+        self._last_session_label = ""
+        self._last_sparkline = []
         self.btn_trade.setEnabled(False)
         self.btn_copy_price.setEnabled(False)
+        self.btn_add_session.setEnabled(False)
+        self.btn_add_session.setText("💰 +Sesión")
+        self.sparkline_widget.set_points([])
         self._set_verdict_pill("", "", "")
         self.lbl_title.setText(title)
         self.lbl_body.setText(f"<span style='color:#ffd8a8;'>{_esc(message)}</span>")
@@ -1078,10 +1086,16 @@ class PriceCheckToastPopup(QWidget):
         self._last_report = report
         self._last_trade_url = ""
         self._last_quick_price = ""
+        self._last_session_ex = 0.0
+        self._last_session_label = ""
+        self._last_sparkline = []
         self.btn_trade.setEnabled(False)
         self.btn_copy_price.setEnabled(False)
+        self.btn_add_session.setEnabled(False)
+        self.btn_add_session.setText("💰 +Sesión")
+        self.sparkline_widget.set_points([])
         self._set_verdict_pill(*classify_f9_verdict(None, report))
-        self.lbl_title.setText(f"🔎 {_esc(it.name or it.base_type)}")
+        self.lbl_title.setText(f"🔎 {it.name or it.base_type}")
         self.lbl_title.setStyleSheet(f"color: {rarity_col}; font-size: 13px; font-weight: 800;")
         parts: list[str] = []
         if report.active_fit:
@@ -1130,7 +1144,7 @@ class PriceCheckToastPopup(QWidget):
         self.sparkline_widget.set_points(self._last_sparkline)
         verdict = classify_f9_verdict(res, self._last_report if append_to_eval else None)
         self._set_verdict_pill(*verdict)
-        title_txt = f"💰 {_esc(res.item_query)}"
+        title_txt = f"💰 {res.item_query}"
         title_style = "color: #ffb06e; font-size: 13px; font-weight: 800;"
         self.lbl_title.setText(title_txt)
         self.lbl_title.setStyleSheet(title_style)
@@ -1339,7 +1353,7 @@ class TradeWhisperPopup(QWidget):
         item = str(d.get("item") or "?")
         price = str(d.get("price") or "?")
         loc = f" · Alijo '{d['tab']}'" if d.get("tab") else ""
-        self.lbl_hdr.setText(f"🔔 Compra {self._idx + 1}/{n} — {_esc(buyer)}")
+        self.lbl_hdr.setText(f"🔔 Compra {self._idx + 1}/{n} — {buyer}")
         self.lbl_info.setText(
             f"<b style='color:#fde68a;'>{_esc(item)}</b><br>"
             f"<span style='color:#86efac;'>{_esc(price)}</span>{_esc(loc)}"
@@ -1398,11 +1412,13 @@ class InGameOverlayWindow(QWidget):
         on_size_changed: Optional[Callable[[int, int], None]] = None,
         on_auto_hide_blur_toggled: Optional[Callable[[bool], None]] = None,
         on_reset_all_windows: Optional[Callable[[], None]] = None,
-        on_open_slot_in_forge: Optional[Callable[[str], None]] = None,
+        on_open_slot_in_forge: Optional[Callable[[str, Optional[dict]], None]] = None,
         on_craft_perfect_slot: Optional[Callable[[str, dict], None]] = None,
+        on_open_unique_guide: Optional[Callable[[str], None]] = None,
         on_preset_changed: Optional[Callable[[str], None]] = None,
     ) -> None:
         super().__init__(None)
+        self.setWindowTitle("PoE 2 Companion — Overlay")
         self.on_step_stage = on_step_stage
         self.on_auto_stage = on_auto_stage
         self.on_mark_bonus_done = on_mark_bonus_done
@@ -1429,6 +1445,7 @@ class InGameOverlayWindow(QWidget):
         self.on_reset_all_windows = on_reset_all_windows
         self.on_open_slot_in_forge = on_open_slot_in_forge
         self.on_craft_perfect_slot = on_craft_perfect_slot
+        self.on_open_unique_guide = on_open_unique_guide
         self.on_preset_changed = on_preset_changed
         self._active_preset: str = "campaign"
         self._suppress_size_persist: bool = False
@@ -1455,6 +1472,7 @@ class InGameOverlayWindow(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
+        self.setWindowTitle("PoE 2 Companion — Tasador F9")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setMinimumWidth(455)
         self.setMaximumWidth(510)
@@ -2109,13 +2127,18 @@ class InGameOverlayWindow(QWidget):
             if str(rec.get("rarity") or "").lower().startswith("uniq")
             else self._trigger_rare_slot_search_in_overlay(rec),
             on_open_slot_in_forge=(
-                (lambda sk, _rec=None: self.on_open_slot_in_forge(sk))
+                (lambda sk, eq=None: self.on_open_slot_in_forge(sk, eq))
                 if self.on_open_slot_in_forge
                 else None
             ),
             on_craft_perfect_slot=(
                 (lambda sk, rec: self.on_craft_perfect_slot(sk, rec))
                 if self.on_craft_perfect_slot
+                else None
+            ),
+            on_open_unique_guide=(
+                (lambda unm: self.on_open_unique_guide(unm))
+                if self.on_open_unique_guide
                 else None
             ),
             on_paste_my_slot=lambda sk: self.on_paste_equipped_item(sk) if self.on_paste_equipped_item else None,

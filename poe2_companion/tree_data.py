@@ -711,12 +711,13 @@ class PassiveTreeGraph:
         ref_x = sum(p[0] for p in anchor_pts) / len(anchor_pts) if anchor_pts else 0.0
         ref_y = sum(p[1] for p in anchor_pts) / len(anchor_pts) if anchor_pts else 0.0
 
-        # Índice pre-compilado y ordenado de Notables/Keystones/Ascendencias (evita re-compilar regex en cada etapa)
+        # Índice pre-compilado y ordenado de Notables/Keystones (excluye nodos pequeños genéricos de Ascendencia como 'Life'/'Armour')
         if not self._sorted_notable_names:
             notable_entries = [
                 (nm, nlist, re.compile(rf"(?<![a-z0-9]){re.escape(nm)}(?![a-z0-9])"))
                 for nm, nlist in self.by_name_lower.items()
-                if len(nm) >= 4 and any(n.is_notable or n.is_keystone or n.ascendancy_name for n in nlist)
+                if len(nm) >= 4
+                and any((n.is_notable or n.is_keystone) and not n.is_ascendancy_start for n in nlist)
             ]
             notable_entries.sort(key=lambda triple: len(triple[0]), reverse=True)
             self._sorted_notable_names = notable_entries
@@ -729,7 +730,7 @@ class PassiveTreeGraph:
             if not clean:
                 continue
 
-            # 1. ¿Contiene IDs numéricos explícitos (solo líneas estructuradas de IDs para evitar falsos positivos en prosa)?
+            # 1. ¿Contiene IDs numéricos explícitos (solo después de ':' para no capturar '[Act 4]' / '[Level 40]')?
             clean_low = clean.lower()
             is_id_line = (
                 "nodos árbol ids" in clean_low
@@ -738,16 +739,19 @@ class PassiveTreeGraph:
                 or clean_low.startswith("ids:")
             )
             if is_id_line:
-                for num_str in re.findall(r"\b(\d{1,6})\b", clean):
+                id_part = clean.split(":", 1)[1] if ":" in clean else clean
+                for num_str in re.findall(r"\b(\d{1,6})\b", id_part):
                     nid = int(num_str)
-                    if nid in self.nodes and nid not in seen_ids:
+                    nd = self.nodes.get(nid)
+                    if nd is not None and not nd.classes_start and nid not in seen_ids:
                         seen_ids.add(nid)
-                        if self.nodes[nid].ascendancy_name:
+                        if nd.ascendancy_name:
                             asc_targets.append(nid)
                         else:
                             main_targets.append(nid)
+                continue
 
-            # 2. ¿Coincide con Notables, Keystones o nodos de Ascendencia mencionados en la línea?
+            # 2. ¿Coincide con Notables o Keystones mencionados en la línea?
             # Consumimos cada coincidencia para evitar falsos positivos parciales (ej. 'Wellspring' dentro de 'Furious Wellspring')
             working_line = clean.lower()
             for nm, nlist, nm_rx in notable_names:
@@ -755,12 +759,16 @@ class PassiveTreeGraph:
                     continue
                 m_not = nm_rx.search(working_line)
                 if m_not:
-                    # Filtrar ascendencia correcta si aplica
+                    # Filtrar ascendencia correcta y exigir que el nodo sea Notable/Keystone (no travel node pequeño)
                     valid = [
                         n
                         for n in nlist
-                        if not n.ascendancy_name
-                        or (asc_low and n.ascendancy_name.lower() == asc_low)
+                        if (n.is_notable or n.is_keystone)
+                        and not n.is_ascendancy_start
+                        and (
+                            not n.ascendancy_name
+                            or (asc_low and n.ascendancy_name.lower() == asc_low)
+                        )
                     ]
                     if not valid:
                         continue
@@ -801,11 +809,17 @@ class PassiveTreeGraph:
         if start_id is not None and start_id in self.nodes:
             frontier.add(start_id)
 
+        blocked_starts = {
+            nid for nid, nd in self.nodes.items() if nd.classes_start and nid != start_id
+        }
+        all_allowed = set(self.nodes.keys()) - blocked_starts
+
         remaining = [
             tid
             for tid in target_ids
             if tid in self.nodes
             and tid not in frontier
+            and tid not in blocked_starts
             and not self.nodes[tid].ascendancy_name
         ]
         if not frontier or not remaining:
@@ -816,14 +830,16 @@ class PassiveTreeGraph:
 
         remaining_set = set(remaining)
         # En cada iteración seguimos primero estrictamente los nodos de la build; solo si están
-        # desconectados de la frontera hacemos fallback a BFS general para unir el salto.
+        # desconectados de la frontera hacemos fallback a BFS general (sin cruzar inicios de otras clases).
         while remaining_set:
-            allowed = frontier | remaining_set
+            allowed = (frontier | remaining_set) - blocked_starts
             best_path = _bfs_nearest_target(
                 self.graph, frontier, remaining_set, allowed_nodes=allowed
             )
             if best_path is None:
-                best_path = _bfs_nearest_target(self.graph, frontier, remaining_set)
+                best_path = _bfs_nearest_target(
+                    self.graph, frontier, remaining_set, allowed_nodes=all_allowed
+                )
             if best_path is None:
                 break
             best_target = best_path[-1]

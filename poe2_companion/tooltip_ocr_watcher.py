@@ -217,7 +217,7 @@ class PassiveTooltipOcrWatcher(QObject):
             self._mark_unavailable("PowerShell/Windows OCR no disponible en este equipo.")
             return None
         try:
-            self._proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 [
                     ps,
                     "-NoLogo",
@@ -236,6 +236,14 @@ class PassiveTooltipOcrWatcher(QObject):
                 errors="ignore",
                 creationflags=CREATE_NO_WINDOW,
             )
+            if self._shutting_down:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                self._proc = None
+                return None
+            self._proc = proc
             return self._proc
         except Exception as exc:
             self._proc = None
@@ -319,10 +327,16 @@ class PassiveTooltipOcrWatcher(QObject):
                 raw_line = proc.stdout.readline().strip()
 
             if raw_line and not self._shutting_down:
+                self._empty_ocr_exits = 0
                 data = json.loads(raw_line)
                 lines = data.get("lines") or []
                 if isinstance(lines, list) and len(lines) >= 2:
                     self.tooltip_lines_ready.emit([str(x) for x in lines])
+            elif not raw_line and not self._shutting_down:
+                cnt = int(getattr(self, "_empty_ocr_exits", 0)) + 1
+                self._empty_ocr_exits = cnt
+                if cnt >= 3:
+                    self._mark_unavailable("El motor OCR de Windows terminó sin respuesta repetidamente.")
         except Exception as exc:
             if not self._shutting_down and self._available is not False:
                 # Fallo puntual: no deshabilitamos permanentemente para no perder OCR por un timeout aislado.

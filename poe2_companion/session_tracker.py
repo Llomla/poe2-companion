@@ -25,7 +25,6 @@ TOWN_OR_HIDEOUT_KEYWORDS = (
     "campamento",
     "refugio",
     "caravana",
-    "ciudadela",
 )
 
 
@@ -64,9 +63,9 @@ def _estimate_price_exalted(price_str: str, rates: Optional[dict[str, float]] = 
         return amt * float(r.get("divine", 100.0))
     if "chaos" in curr or "caos" in curr:
         return amt * float(r.get("chaos", 5.0))
-    if "exalt" in curr or curr == "ex":
+    if "exalt" in curr or curr in ("ex", "exa"):
         return amt
-    if "regal" in curr or "regio" in curr:
+    if "regal" in curr or "regio" in curr or "real" in curr:
         return amt * 0.25
     if "alchemy" in curr or "alch" in curr or "alquimia" in curr:
         return amt * 0.35
@@ -107,6 +106,9 @@ class SessionTracker:
             )
         )
         self.sales = self.sales[-100:]
+        self.manual_loot_exalted = round(
+            sum(s.equiv_exalted for s in self.sales if s.buyer == "Drop"), 2
+        )
 
     def remove_sale_at(self, index: int) -> Optional[TradeSaleRecord]:
         if not (0 <= index < len(self.sales)):
@@ -178,6 +180,9 @@ class SessionTracker:
             )
         )
         self.sales = self.sales[-100:]
+        self.manual_loot_exalted = round(
+            sum(s.equiv_exalted for s in self.sales if s.buyer == "Drop"), 2
+        )
 
     def get_summary(self, now_ts: Optional[float] = None, divine_to_exalted: float = 100.0) -> dict[str, Any]:
         now = float(now_ts if now_ts is not None else time.time())

@@ -114,14 +114,24 @@ def compute_phase_progress(
     lvl_rng = f"Nv.{stage.min_level}–{stage.max_level}"
     equipped = dict(char.equipped_items or {}) if char else {}
     owned_gems_set = {normalize_gem_key(g) for g in (char.owned_gems if char else []) if g}
-    owned_uniques_set = {str(u).strip().lower() for u in (char.owned_uniques if char else []) if u}
+    owned_uniques_set = {re.sub(r"\([^)]*\)", "", str(u)).replace("\u2019", "'").strip().lower() for u in (char.owned_uniques if char else []) if u}
 
     # 1. Pasivas de la etapa (acepta líneas 'Nodos Árbol IDs: 101, 102...' o nombres de notables)
+    cls_name = build.class_name if build else ""
+    asc_name = (build.ascendancy if (build and build.ascendancy) else (char.class_or_ascendancy if char else ""))
     stage_node_ids: set[int] = set()
     for line in (stage.passives or []):
-        if "nodos árbol ids" in line.lower() or "node_ids" in line.lower() or "ids:" in line.lower():
-            for num in re.findall(r"\b(\d{1,6})\b", line):
-                stage_node_ids.add(int(num))
+        low_ln = line.lower()
+        if "nodos árbol ids" in low_ln or "node_ids" in low_ln or low_ln.strip().startswith("ids:"):
+            id_part = line.split(":", 1)[1] if ":" in line else line
+            for num in re.findall(r"\b(\d{1,6})\b", id_part):
+                nid_i = int(num)
+                if tree_graph is not None and hasattr(tree_graph, "nodes"):
+                    nd = tree_graph.nodes.get(nid_i)
+                    if nd is not None and not nd.classes_start:
+                        stage_node_ids.add(nid_i)
+                else:
+                    stage_node_ids.add(nid_i)
     char_node_ids: set[int] = set()
     if char:
         for x in (char.manual_allocated_passive_ids or []):
@@ -131,7 +141,13 @@ def compute_phase_progress(
                 pass
         if tree_graph is not None and hasattr(tree_graph, "resolve_allocated_from_client_log"):
             try:
-                char_node_ids |= set(tree_graph.resolve_allocated_from_client_log(char.allocated_passives or []))
+                char_node_ids |= set(
+                    tree_graph.resolve_allocated_from_client_log(
+                        char.allocated_passives or [],
+                        class_name=cls_name,
+                        ascendancy=asc_name,
+                    )
+                )
             except Exception:
                 pass
         for entry in (char.allocated_passives or []):
@@ -140,6 +156,17 @@ def compute_phase_progress(
                 char_node_ids.add(int(nid))
         manual_off = {int(x) for x in (char.manual_unallocated_passive_ids or []) if str(x).isdigit()}
         char_node_ids -= manual_off
+
+    if not stage_node_ids and tree_graph is not None and hasattr(tree_graph, "extract_target_nodes_from_stage"):
+        try:
+            m_t, a_t = tree_graph.extract_target_nodes_from_stage(
+                list(stage.passives or []),
+                anchor_ids=char_node_ids,
+                ascendancy=asc_name,
+            )
+            stage_node_ids = set(m_t) | set(a_t)
+        except Exception:
+            stage_node_ids = set()
 
     if stage_node_ids:
         passives_total = len(stage_node_ids)
@@ -151,12 +178,18 @@ def compute_phase_progress(
             for p in (stage.passives or [])
             if p.strip()
             and not p.lower().startswith("bono")
+            and not p.lower().startswith("defensa temprana")
             and "resumen árbol" not in p.lower()
             and "nodos árbol ids" not in p.lower()
         ]
         char_pnames = {str(e.get("name") or "").strip().lower() for e in (char.allocated_passives if char else []) if e.get("name")}
+        if tree_graph is not None and hasattr(tree_graph, "nodes"):
+            for nid_c in char_node_ids:
+                nd_c = tree_graph.nodes.get(nid_c)
+                if nd_c and nd_c.name:
+                    char_pnames.add(nd_c.name.strip().lower())
         passives_total = len(stage_pnames)
-        passives_done = sum(1 for pn in stage_pnames if any(pn in cn or cn in pn for cn in char_pnames if cn))
+        passives_done = sum(1 for pn in stage_pnames if pn in char_pnames)
         passives_pct = int(round((passives_done / passives_total) * 100)) if passives_total > 0 else 0
 
     # 2. Gemas y soportes de la etapa
@@ -194,8 +227,11 @@ def compute_phase_progress(
     gems_done = sum(1 for g in gem_items if g.owned)
     gems_pct = int(round((gems_done / gems_total) * 100)) if gems_total > 0 else 0
 
-    # 3. Equipo fijado y resistencias (incluyendo all_ele_res)
-    res_totals = {"fire_res": 0, "cold_res": 0, "lightning_res": 0, "chaos_res": 0}
+    # 3. Equipo fijado y resistencias (con penalización de campaña PoE 2 igual que el Paperdoll)
+    from .item_evaluator import estimate_campaign_res_penalty
+
+    pen = estimate_campaign_res_penalty(int(char.level if char else 1))
+    res_totals = {"fire_res": pen, "cold_res": pen, "lightning_res": pen, "chaos_res": 0}
     equipped_names_low: set[str] = set()
     scored_slots: list[tuple[str, float]] = []
     for sk, entry in equipped.items():
@@ -245,9 +281,13 @@ def compute_phase_progress(
 
     udb = get_unique_db()
     for uname, sname in raw_uniques:
-        ul = uname.lower()
-        is_eq = any(ul in enm or enm in ul for enm in equipped_names_low if enm)
-        is_owned = is_eq or (ul in owned_uniques_set)
+        ul = re.sub(r"\([^)]*\)", "", uname).replace("\u2019", "'").strip().lower()
+        is_eq = any(
+            (enm == ul) or (len(enm) >= 5 and re.search(rf"(?<![a-z0-9]){re.escape(enm)}(?![a-z0-9])", ul))
+            for enm in (re.sub(r"\([^)]*\)", "", e).replace("\u2019", "'").strip().lower() for e in equipped_names_low)
+            if enm
+        )
+        is_owned = is_eq or (ul in owned_uniques_set) or (uname.lower() in owned_uniques_set)
         info = udb.lookup(uname)
         uniques.append(
             UniqueStatus(

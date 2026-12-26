@@ -230,10 +230,9 @@ class IconManager(QObject):
                     except Exception:
                         continue
 
-        if tree_changed:
-            with self._lock:
-                self._sheet_pixmaps.clear()
-                self._cropped_cache.clear()
+        if tree_changed and not getattr(self, "_shutting_down", False):
+            # Emitir enseguida para que el hilo GUI limpie cachés de QPixmap y repinte sin esperar a PoE2DB
+            self.tree_sprites_updated.emit()
 
         # B. Índice de iconos 4K de Gemas Activas, Soportes y Únicos desde PoE2DB
         if not self.skills_index or not self.supports_index or not self.uniques_index:
@@ -243,11 +242,13 @@ class IconManager(QObject):
         if not self.currency_index or not self.bases_index or "waystone (tier 15)" not in self.bases_index:
             changed |= self._scrape_poe2db_crafting_and_bases()
 
-        if not getattr(self, "_shutting_down", False):
-            if tree_changed:
-                self.tree_sprites_updated.emit()
-            if changed:
-                self.assets_updated.emit()
+        if not getattr(self, "_shutting_down", False) and changed:
+            self.assets_updated.emit()
+
+    def clear_tree_pixmap_caches(self) -> None:
+        """Debe invocarse únicamente en el hilo GUI de Qt."""
+        self._sheet_pixmaps.clear()
+        self._cropped_cache.clear()
 
     def shutdown(self) -> None:
         self._shutting_down = True
@@ -493,22 +494,32 @@ class IconManager(QObject):
         self, class_name: str = "", ascendancy: str = "", size: int = 40
     ) -> Optional[QPixmap]:
         """Recorta el medallón oficial de Ascendencia o Clase (ej. Shaman o Assassin) sin retener la hoja completa."""
+        from .mobalytics_importer import canonical_ascendancy_name
+
         self.tree_graph.ensure_loaded()
-        asc_low = (ascendancy or "").strip().lower()
+        asc_low = canonical_ascendancy_name(ascendancy).strip().lower()
+        raw_asc_low = (ascendancy or "").strip().lower()
         cls_low = (class_name or "").strip().lower()
 
         sprite_id = ""
-        for cl in self.tree_graph.classes_visual:
-            for asc in cl.get("ascendancies") or []:
-                if asc_low and (
-                    asc.get("name", "").lower() == asc_low or asc.get("id", "").lower() == asc_low
-                ):
-                    sprite_id = asc.get("img", "")
+        # Primera pasada: buscar coincidencia exacta de Ascendencia en todo el catálogo
+        if asc_low or raw_asc_low:
+            for cl in self.tree_graph.classes_visual:
+                for asc in cl.get("ascendancies") or []:
+                    a_nm = asc.get("name", "").lower()
+                    a_id = asc.get("id", "").lower()
+                    if a_nm in (asc_low, raw_asc_low) or a_id in (asc_low, raw_asc_low):
+                        sprite_id = asc.get("img", "")
+                        break
+                if sprite_id:
                     break
-            if sprite_id:
-                break
-            if cls_low and cl.get("name", "").lower() == cls_low:
-                sprite_id = cl.get("img", "")
+        # Fallback: retrato de la clase base si no hubo coincidencia de Ascendencia
+        if not sprite_id and cls_low:
+            for cl in self.tree_graph.classes_visual:
+                if cl.get("name", "").lower() == cls_low:
+                    sprite_id = cl.get("img", "")
+                    if sprite_id:
+                        break
 
         if not sprite_id:
             return None
@@ -688,7 +699,8 @@ class IconManager(QObject):
                 if url:
                     break
         if not url and item_class and b_snap:
-            b_map = self.bases_index
+            with self._lock:
+                b_map = dict(self.bases_index)
             for kw in cls_keywords.get(item_class.strip().lower(), []):
                 if kw in b_map:
                     url = b_map[kw]

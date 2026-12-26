@@ -873,7 +873,9 @@ class MarketAttributeSearchTests(unittest.TestCase):
         self.assertIn("Buscar por Atributos", main)
         self.assertIn("Atributos priorizados por la build", main)
         self.assertNotIn("Escribe un único en inglés", main)
-        self.assertNotIn("search_unique_market(", main)
+        # El único uso permitido de search_unique_market( es para entradas 'unique:' en Watchlist batch.
+        self.assertEqual(main.count("search_unique_market("), 1)
+        self.assertIn('startswith("unique:")', main)
 
     def test_visible_strings_have_no_mojibake(self) -> None:
         # Un '?' entre letras es el patrón típico de mojibake (PESTA?A, expl?citos...).
@@ -2745,7 +2747,8 @@ Item Level: 68
 
         self.assertEqual(len(calls), 5)
         self.assertEqual(calls[0]["payload"]["query"]["filters"]["misc_filters"]["filters"]["area_level"]["min"], 75)  # type: ignore[index]
-        self.assertEqual(calls[1]["payload"]["query"]["type"], "Uncut Skill Gem (Level 19)")  # type: ignore[index]
+        self.assertEqual(calls[1]["payload"]["query"]["type"], "Uncut Skill Gem")  # type: ignore[index]
+        self.assertEqual(calls[1]["payload"]["query"]["filters"]["misc_filters"]["filters"]["gem_level"]["min"], 19)  # type: ignore[index]
         self.assertEqual(calls[2]["payload"]["query"]["filters"]["map_filters"]["filters"]["map_tier"]["min"], 15)  # type: ignore[index]
         self.assertEqual(calls[3]["payload"]["query"]["type"], "Omen of Whittling")  # type: ignore[index]
         self.assertEqual(calls[4]["payload"]["query"]["name"], "Astramentis")  # type: ignore[index]
@@ -6275,6 +6278,200 @@ Item Level: 80
         finally:
             w.close()
             w.deleteLater()
+
+    def test_v214_ui_overlay_verdict_and_toast_reset(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.item_evaluator import DetailedItem, ItemEvaluationReport, SlotUpgradeComparison
+        from poe2_companion.ui_overlay import PriceCheckToastPopup, classify_f9_verdict
+
+        _app = QApplication.instance() or QApplication([])
+        it = DetailedItem(item_class="Boots", trade_category="armour.boots", rarity="Rare", name="B", base_type="Sandals")
+        comp = SlotUpgradeComparison(
+            slot_key="boots", slot_label="Botas", replaced_name="Old",
+            old_score=10.0, new_score=40.0, pct_improvement=300.0, is_upgrade=True,
+        )
+        rep = ItemEvaluationReport(item=it, active_fit=None, best_alt_fit=None, market_worthy=False, market_reason="", slot_comparison=comp)
+        label, _fg, _bg = classify_f9_verdict(None, rep)
+        self.assertIn("MEJORA", label)
+
+        pop = PriceCheckToastPopup(on_add_to_session=lambda *_: None)
+        try:
+            pop._last_session_ex = 50.0
+            pop.btn_add_session.setEnabled(True)
+            pop.btn_add_session.setText("💰 +50 Ex")
+            pop.sparkline_widget.set_points([1.0, 2.0, 3.0])
+            pop.show_message("Error de prueba")
+            self.assertFalse(pop.btn_add_session.isEnabled())
+            self.assertEqual(pop._last_session_ex, 0.0)
+            self.assertEqual(pop.btn_add_session.text(), "💰 +Sesión")
+        finally:
+            pop.close()
+            pop.deleteLater()
+
+    def test_v214_tree_no_foreign_starts_no_prose_small_nodes_and_phase_res_penalty(self) -> None:
+        from poe2_companion.models import BuildGuide, BuildStage, CharacterState
+        from poe2_companion.phase_progress import compute_phase_progress
+        from poe2_companion.tree_data import PassiveTreeGraph
+
+        tg = PassiveTreeGraph()
+        tg.ensure_loaded()
+        m_ids, _a_ids = tg.extract_target_nodes_from_stage(
+            [
+                "Nodos Árbol IDs [Level 40]: 44683",
+                "Defensa temprana: Nodos híbridos de Armour / Energy Shield o Evasion + Life",
+            ],
+            anchor_ids=set(),
+            ascendancy="Assassin",
+        )
+        # No debe incluir 40 (del encabezado), 44683 (classes_start) ni nodos pequeños de prosa (Armour/Life/Evasion/ES)
+        self.assertNotIn(40, m_ids)
+        self.assertNotIn(44683, m_ids)
+        for nid in m_ids:
+            nd = tg.nodes[nid]
+            self.assertTrue(nd.is_notable or nd.is_keystone, f"Nodo pequeño falso extraído: {nid} {nd.name}")
+
+        # Resistencias en nivel 75 deben aplicar -60% penalización de campaña
+        ch = CharacterState(
+            name="TestRes",
+            level=75,
+            equipped_items={"helmet": {"score": 50.0, "stats": {"fire_res": 75, "cold_res": 75, "lightning_res": 75}}},
+        )
+        b = BuildGuide(id="b1", title="T", class_name="Shadow", ascendancy="Assassin", stages=[BuildStage(id="s1", name="Endgame", min_level=65, max_level=100)])
+        rep = compute_phase_progress(ch, b, b.stages[0], tree_graph=tg)
+        self.assertEqual(rep.res_totals["fire_res"], 15)
+        self.assertLess(rep.res_pct, 100)
+
+    def test_v214_crafting_uniques_evaluator_filter_logs_and_updater(self) -> None:
+        import json
+        import tempfile
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.crafting_engine import generate_build_crafting_plan, parse_item_for_perfect_craft
+        from poe2_companion.economy_cache import parse_poe_ninja_exchange_payload
+        from poe2_companion.ingame_tools import VENDOR_FILTERS, analyze_clipboard_waystone, _drop_pct_regex
+        from poe2_companion.item_evaluator import compute_character_global_stats, parse_detailed_clipboard_item
+        from poe2_companion.log_watcher import parse_log_line
+        from poe2_companion.loot_filter_gen import FilterConfig, generate_poe2_loot_filter, validate_poe2_filter_text
+        from poe2_companion.mobalytics_importer import fetch_pobbin_code, infer_level_range_from_label, looks_like_pobbin_url
+        from poe2_companion.models import BuildGuide, BuildStage, CharacterState
+        from poe2_companion.session_tracker import _estimate_price_exalted, is_town_or_hideout
+        import poe2_companion.storage as st
+        from poe2_companion.ui_crafting_tab import CraftingSimulatorWidget
+        from poe2_companion.uniques_db import UniqueItemInfo, get_unique_db
+        from poe2_companion.update_checker import parse_semver
+
+        # 1) Crafting: damage_types_override, fallback melee, parse_item +(40-50) e (implicit)
+        generic_b = BuildGuide(id="g", title="Monk Invoker", class_name="Monk", ascendancy="Invoker", stages=[BuildStage(id="s", name="Map", min_level=65, max_level=100)])
+        pl = generate_build_crafting_plan(generic_b, "weapon", damage_types_override={"cold": 1.0})
+        self.assertEqual(pl.recommended_base_id, "gothic_dagger")
+        self.assertNotIn("spell_dmg", pl.target_mod_groups)
+
+        parsed_m = parse_item_for_perfect_craft(
+            "Solar Amulet\n+(40-50) to Spirit\n+(2-3) to Level of all Spell Skills\n+28% to Fire Resistance (implicit)\n+35% to Cold Resistance"
+        )
+        self.assertIn("spirit_amu", parsed_m.desired_mod_groups)
+        self.assertNotIn("res_fire", parsed_m.desired_mod_groups)
+        self.assertIn("res_cold", parsed_m.desired_mod_groups)
+
+        _app = QApplication.instance() or QApplication([])
+        cw = CraftingSimulatorWidget(get_active_build=lambda: generic_b, get_active_char=lambda: None, icon_mgr=None)
+        try:
+            cw._preload_perfect_mods_from_build()
+            cw._rebuild_perfect_plan_preview()
+            cw._practice_perfect_plan_in_simulator()
+            self.assertEqual(cw._guided_recipe_id, "__custom_build__")
+            self.assertTrue(len(cw._current_guided_steps()) >= 1)
+        finally:
+            cw.close()
+            cw.deleteLater()
+
+        # 2) Uniques DB: apostrofe curvo, singular/plural, bases no chanceables y Original Sin
+        udb = get_unique_db()
+        self.assertIsNotNone(udb.lookup("Lavianga’s Spirit"))
+        self.assertIsNotNone(udb.lookup("Lavianga's Spirit"))
+        self.assertIsNotNone(udb.lookup("Belmund’s Bane"))
+        tabula = udb.lookup("Tabula Rasa")
+        if tabula is not None:
+            self.assertFalse(tabula.chanceable)
+        orig_sin = udb.lookup("Original Sin")
+        if orig_sin is not None:
+            self.assertTrue(orig_sin.boss_exclusive)
+            self.assertFalse(orig_sin.chanceable)
+
+        # 3) Evaluador: Minion Skills, Tower Shields, Spirit/ES sin doble conteo, Talismanes Charm
+        min_wand = parse_detailed_clipboard_item(
+            "Item Class: Wands\nRarity: Rare\nBone Wand\nWithered Wand\n--------\n+4 to Level of all Minion Skills\n"
+        )
+        assert min_wand is not None
+        self.assertEqual(min_wand.stats_extracted.get("minion_gem_levels"), 4.0)
+
+        t_shield = parse_detailed_clipboard_item(
+            "Item Class: Tower Shields\nRarity: Rare\nIron Wall\nBarricade Tower Shield\n--------\nArmour: 420\n"
+        )
+        assert t_shield is not None
+        self.assertEqual(t_shield.trade_category, "armour.shield")
+        self.assertEqual(t_shield.armour, 420)
+
+        sp_sceptre = parse_detailed_clipboard_item(
+            "Item Class: Sceptres\nRarity: Rare\nSoul Rod\nRattling Sceptre\n--------\nSpirit: 140 (augmented)\n--------\n+40 to Spirit\n"
+        )
+        assert sp_sceptre is not None
+        self.assertEqual(sp_sceptre.stats_extracted.get("spirit"), 140.0)
+
+        es_char = CharacterState(name="ES", equipped_items={"helmet": {"energy_shield": 350, "stats": {"es_flat": 50.0}}})
+        self.assertEqual(compute_character_global_stats(es_char)["es"], 350.0)
+
+        # 4) Loot filter syntax válido en PoE 2
+        ftxt = generate_poe2_loot_filter(build=None, config=FilterConfig())
+        ok_f, warns_f, _cnt_f = validate_poe2_filter_text(ftxt)
+        self.assertTrue(ok_f, f"Filtro inválido: {warns_f}")
+        self.assertNotIn("Rarity Magic Rare", ftxt)
+        self.assertNotIn("Rarity Normal Magic Rare", ftxt)
+        self.assertNotIn("Uncut Skill Gem (Level 20)", ftxt)
+        ok_bad, warns_bad, _ = validate_poe2_filter_text("Show\nRarity Magic Rare\n")
+        self.assertFalse(ok_bad)
+        self.assertTrue(any("Rarity" in w for w in warns_bad))
+
+        # 5) Log watcher: [SCENE], [LOADING SCREEN] y susurro @Desde en inglés
+        ev_scene = parse_log_line("2026/12/26 12:00:00 123 [INFO Client 1] [SCENE] Set Source [Act 2]")
+        self.assertIsNotNone(ev_scene)
+        ev_load = parse_log_line("2026/12/26 12:00:00 123 [INFO Client 1] [LOADING SCREEN] (Clearfell) Duration = 1.2")
+        self.assertIsNotNone(ev_load)
+        ev_wh = parse_log_line(
+            '2026/12/26 12:00:00 123 [INFO Client 1] @Desde Buyer: Hi, I would like to buy your Mageblood listed for 50 divine in Standard (stash tab "Sell"; position: left 1, top 2)'
+        )
+        self.assertIsNotNone(ev_wh)
+        assert ev_wh is not None
+        self.assertEqual(ev_wh.kind, "trade_whisper")
+
+        # 6) Ingame tools regex, economy cache, session tracker, semver, pobbin y storage .bak recovery
+        import re as _re
+        ms_pat = dict((k, p) for k, _l, p in VENDOR_FILTERS)["ms_25"]
+        self.assertIsNotNone(_re.search(ms_pat, "25% increased Movement Speed", _re.I))
+        self.assertIsNotNone(_re.search(_drop_pct_regex(100), "Waystone Drop Chance: +120%", _re.I))
+        ws_rep = analyze_clipboard_waystone("Item Class: Waystones\nRarity: Rare\nX\nWaystone (Tier 15)\n--------\nWaystone Tier: 15\nWaystone Drop Chance: +120% (augmented)\n")
+        self.assertEqual(ws_rep.waystone_drop_pct, 120)
+
+        empty_rates, empty_quotes = parse_poe_ninja_exchange_payload({"core": {"rates": {}, "items": []}, "lines": []}, "Currency")
+        self.assertEqual(empty_rates, {})
+        self.assertEqual(empty_quotes, {})
+
+        self.assertFalse(is_town_or_hideout("Ciudadela de hierro"))
+        self.assertGreater(_estimate_price_exalted("4 orbe real"), 0.0)
+        self.assertEqual(_estimate_price_exalted("3 exa"), 3.0)
+        self.assertLess(parse_semver("v2.1-rc1"), parse_semver("2.1.1"))
+        self.assertTrue(looks_like_pobbin_url("https://pobb.in/u/User/AbCdEf12"))
+        self.assertEqual(infer_level_range_from_label("Act 2 - Act 4")[:2], (16, 58))
+
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "settings.json"
+            bak = Path(td) / "settings.json.bak"
+            sf.write_text("{corrupt", encoding="utf-8")
+            bak.write_text(json.dumps({"selected_league": "TestLeagueBak", "perf_opacity_migrated_v1": True}), encoding="utf-8")
+            with patch.object(st, "SETTINGS_FILE", sf):
+                loaded_s = st.load_settings()
+            self.assertEqual(loaded_s["selected_league"], "TestLeagueBak")
+            self.assertIn("TestLeagueBak", bak.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

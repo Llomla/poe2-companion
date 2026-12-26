@@ -304,6 +304,7 @@ _EQUIP_CLASS_NAMES_LOW = {
     "two hand axes", "one hand maces", "two hand maces", "quarterstaves",
     "staves", "wands", "sceptres", "bows", "crossbows", "spears", "flails",
     "talismans", "body armours", "helmets", "gloves", "boots", "shields",
+    "tower shields", "crest shields", "targes",
     "bucklers", "foci", "quivers", "amulets", "rings", "belts", "jewels",
     "life flasks", "mana flasks", "charms",
     "dagas", "garras", "espadas a una mano", "espadas a dos manos",
@@ -311,7 +312,8 @@ _EQUIP_CLASS_NAMES_LOW = {
     "mazas a dos manos", "bastones de combate", "bastones de guerra",
     "bastones", "varitas", "cetros", "arcos", "ballestas", "lanzas",
     "flagelos", "talismanes", "armaduras corporales", "cascos", "guantes",
-    "botas", "escudos", "rodelas", "focos", "carcajes", "amuletos",
+    "botas", "escudos", "escudos de torre", "escudos de blasón", "escudos de blason", "adargas",
+    "rodelas", "focos", "carcajes", "amuletos",
     "anillos", "cinturones", "joyas", "frascos de vida", "frascos de maná",
 }
 
@@ -472,7 +474,7 @@ def parse_special_or_misc_clipboard_item(
     if cls_low in ("waystones", "piedras de camino") or base_low.startswith("waystone"):
         ws_tier = _extract_first_int(r"\(Tier\s+(\d+)\)", base_type)
         if not ws_tier:
-            ws_tier = _extract_first_int(r"^(?:Waystone Tier|Nivel de piedra de camino):\s*(\d+)", txt)
+            ws_tier = _extract_first_int(r"^(?:Waystone Tier|Nivel de piedra del? camino):\s*(\d+)", txt)
         if not ws_tier:
             mon_lvl = _extract_first_int(r"^(?:Monster Level|Nivel de monstruo):\s*(\d+)", txt)
             if mon_lvl >= 65:
@@ -1044,6 +1046,7 @@ class Poe2TradeClient:
                     attempts.append(special.area_level - 1)
             attempts.append(0)
             last: Optional[TradeSearchResult] = None
+            last_err: Optional[Exception] = None
             for alvl in attempts:
                 filters: dict[str, Any] = {}
                 if alvl > 0:
@@ -1064,25 +1067,33 @@ class Poe2TradeClient:
                     summary += f" | Nivel de Área ≥ {alvl}"
                 if special.num_trials > 0:
                     summary += f" | Pruebas: {special.num_trials}"
-                last = self._run_search_and_fetch(
-                    label=special.display_label,
-                    league=league,
-                    payload={"query": query_obj, "sort": {"price": "asc"}},
-                    allow_term_fallback=False,
-                    online_option=online_option,
-                    filters_summary=summary,
-                    max_fetch=max_fetch,
-                )
-                if last.total_found > 0:
-                    return last
-            assert last is not None
-            return last
+                try:
+                    last = self._run_search_and_fetch(
+                        label=special.display_label,
+                        league=league,
+                        payload={"query": query_obj, "sort": {"price": "asc"}},
+                        allow_term_fallback=False,
+                        online_option=online_option,
+                        filters_summary=summary,
+                        max_fetch=max_fetch,
+                    )
+                    if last.total_found > 0:
+                        return last
+                except RuntimeError as exc:
+                    if "429" in str(exc):
+                        raise
+                    last_err = exc
+                    continue
+            if last is not None:
+                return last
+            if last_err is not None:
+                raise last_err
+            raise RuntimeError(f"Sin resultados para {special.display_label}")
 
         if special.kind == "uncut_gem":
             clean_base = re.sub(r"\s*\(Level\s+\d+\)\s*$", "", special.base_type, flags=re.IGNORECASE).strip()
             variants: list[tuple[str, dict[str, Any], str]] = []
             if special.gem_level > 0:
-                variants.append((f"{clean_base} (Level {special.gem_level})", {}, f"Gema: {clean_base} (Nivel {special.gem_level})"))
                 variants.append((
                     clean_base,
                     {"misc_filters": {"filters": {"gem_level": {"min": special.gem_level}}}},
@@ -1093,8 +1104,10 @@ class Poe2TradeClient:
                     {"type_filters": {"filters": {"ilvl": {"min": special.gem_level}}}},
                     f"Gema: {clean_base} | iLvl ≥ {special.gem_level}",
                 ))
+                variants.append((f"{clean_base} (Level {special.gem_level})", {}, f"Gema: {clean_base} (Nivel {special.gem_level})"))
             variants.append((clean_base, {}, f"Gema: {clean_base}"))
             last = None
+            last_err_g: Optional[Exception] = None
             for t_name, flt, summ in variants:
                 q_obj: dict[str, Any] = {
                     "status": {"option": online_option},
@@ -1103,19 +1116,28 @@ class Poe2TradeClient:
                 }
                 if flt:
                     q_obj["filters"] = flt
-                last = self._run_search_and_fetch(
-                    label=special.display_label,
-                    league=league,
-                    payload={"query": q_obj, "sort": {"price": "asc"}},
-                    allow_term_fallback=False,
-                    online_option=online_option,
-                    filters_summary=summ,
-                    max_fetch=max_fetch,
-                )
-                if last.total_found > 0:
-                    return last
-            assert last is not None
-            return last
+                try:
+                    last = self._run_search_and_fetch(
+                        label=special.display_label,
+                        league=league,
+                        payload={"query": q_obj, "sort": {"price": "asc"}},
+                        allow_term_fallback=False,
+                        online_option=online_option,
+                        filters_summary=summ,
+                        max_fetch=max_fetch,
+                    )
+                    if last.total_found > 0:
+                        return last
+                except RuntimeError as exc:
+                    if "429" in str(exc):
+                        raise
+                    last_err_g = exc
+                    continue
+            if last is not None:
+                return last
+            if last_err_g is not None:
+                raise last_err_g
+            raise RuntimeError(f"Sin resultados para {special.display_label}")
 
         if special.kind == "skill_gem":
             filters = {}
@@ -1459,7 +1481,7 @@ class Poe2TradeClient:
             item.trade_category == "jewel"
             or item.item_class.strip().lower() in ("jewels", "jewel", "joyas")
         )
-        if slot_family == "weapon" and item.trade_category:
+        if slot_family in ("weapon", "offhand") and item.trade_category:
             cat = item.trade_category
         else:
             cat = SLOT_FAMILY_TO_TRADE_CATEGORY.get(slot_family, "") or item.trade_category
@@ -1485,7 +1507,9 @@ class Poe2TradeClient:
                 # Para Joyas usar siempre el mapa exacto de mods explícitos (cubre ~3.766 mods de PoE 2)
                 stat_candidates = []
             seen_sids = {str(c[1].get("id")) for c in stat_candidates}
-            for ln in (item.mod_lines or []):
+            src_mod_lines = getattr(item, "explicit_mod_lines", None) or item.mod_lines or []
+            eff_jewel_ratio = max(0.30, min(1.0, float(min_roll_ratio))) if min_roll_ratio else 0.80
+            for ln in src_mod_lines:
                 matched = match_explicit_mod_line(ln, self.explicit_stat_map)
                 if not matched:
                     continue
@@ -1496,7 +1520,7 @@ class Poe2TradeClient:
                 low_ln = ln.lower()
                 prio = 110 if any(kw in low_ln for kw in _JEWEL_PRIORITY_KEYWORDS) else 90
                 if avg_val > 0:
-                    min_v = max(1, int(avg_val * 0.80))
+                    min_v = max(1, int(avg_val * eff_jewel_ratio))
                     flt_entry: dict[str, Any] = {"id": sid, "value": {"min": min_v}}
                 else:
                     flt_entry = {"id": sid}
@@ -1513,10 +1537,13 @@ class Poe2TradeClient:
 
         # Si es una Joya sin mods emparejados (ej. joya normal blanca o sin identificar), buscar por base + categoría
         if is_jewel and not stat_candidates:
+            j_flt: dict[str, Any] = {"type_filters": {"filters": type_filters}}
+            if corrupted_filter in ("true", "false"):
+                j_flt["misc_filters"] = {"filters": {"corrupted": {"option": corrupted_filter}}}
             j_query: dict[str, Any] = {
                 "status": {"option": online_option},
                 "stats": [{"type": "and", "filters": []}],
-                "filters": {"type_filters": {"filters": type_filters}},
+                "filters": j_flt,
             }
             if item.base_type:
                 j_query["type"] = item.base_type
@@ -1534,13 +1561,16 @@ class Poe2TradeClient:
         # Si es un arma física o armadura sin mods en STAT_TEMPLATES_TO_INDEX, buscar por equipment_filters (SIN crash)
         if not stat_candidates:
             if equip_filters:
+                eq_flt: dict[str, Any] = {
+                    "type_filters": {"filters": type_filters},
+                    "equipment_filters": {"filters": equip_filters},
+                }
+                if corrupted_filter in ("true", "false"):
+                    eq_flt["misc_filters"] = {"filters": {"corrupted": {"option": corrupted_filter}}}
                 query_obj = {
                     "status": {"option": online_option},
                     "stats": [{"type": "and", "filters": []}],
-                    "filters": {
-                        "type_filters": {"filters": type_filters},
-                        "equipment_filters": {"filters": equip_filters},
-                    },
+                    "filters": eq_flt,
                 }
                 summary_txt = "Equipo buscado: " + " | ".join(equip_labels)
                 if cat:

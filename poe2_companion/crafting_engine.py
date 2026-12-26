@@ -1810,7 +1810,7 @@ def from_detailed_item(det: Any) -> CraftedItem:
     it.corrupted = bool(getattr(det, "corrupted", False))
 
     raw_mods = list(getattr(det, "mod_lines", None) or getattr(det, "explicit_mods", None) or [])
-    max_side = it.max_per_side() or 3
+    max_side = it.max_per_side()
     p_cnt = 0
     s_cnt = 0
     for idx, rm in enumerate(raw_mods[: max_side * 2]):
@@ -2092,7 +2092,11 @@ def _extract_build_blob_and_notables(build: Optional[Any]) -> tuple[str, list[st
     return " ".join(parts).lower(), notables[:8]
 
 
-def generate_build_crafting_plan(build: Optional[Any], slot_choice: str = "weapon") -> BuildCraftingPlan:
+def generate_build_crafting_plan(
+    build: Optional[Any],
+    slot_choice: str = "weapon",
+    damage_types_override: Optional[dict[str, float]] = None,
+) -> BuildCraftingPlan:
     """Analiza la build activa y arma un plan de crafteo personalizado por ranura y presupuesto."""
     slot = (slot_choice or "weapon").lower()
     slot_labels = {
@@ -2114,6 +2118,13 @@ def generate_build_crafting_plan(build: Optional[Any], slot_choice: str = "weapo
     uses_cold = "cold" in blob or "ice" in blob or "frío" in blob
     uses_fire = "fire" in blob or "ash" in blob or "fuego" in blob
     uses_light = "lightning" in blob or "shock" in blob or "rayo" in blob
+    if damage_types_override:
+        if float(damage_types_override.get("cold", 0) or 0) > 0:
+            uses_cold = True
+        if float(damage_types_override.get("fire", 0) or 0) > 0:
+            uses_fire = True
+        if float(damage_types_override.get("lightning", 0) or 0) > 0:
+            uses_light = True
     uses_es = "energy shield" in blob or "es " in blob or is_caster or is_shadow_dagger
 
     if is_bear_or_slam:
@@ -2159,14 +2170,22 @@ def generate_build_crafting_plan(build: Optional[Any], slot_choice: str = "weapo
             runes = [elem_rune, "rune_iron"]
             ess_start = elem_essence
             gr_ess = "greater_haste"
-        else:
-            base_id = "attuned_wand" if is_caster else "gothic_dagger"
+        elif is_caster:
+            base_id = "attuned_wand"
             t_pref = ["% increased Spell Damage", "Gain % Damage as Extra Elemental", "+Maximum Mana"]
             t_suf = ["+Level of all Spell Skills", "% increased Cast Speed"]
             groups = {"spell_dmg", "gain_cold_c", "gain_light_c", "gain_fire_c", "cast_speed", "level_spell", "crit_spell"}
             runes = [elem_rune]
             ess_start = "essence_sorcery"
             gr_ess = "greater_sorcery"
+        else:
+            base_id = "gothic_dagger"
+            t_pref = ["% increased Physical Damage", "Adds Physical / Elemental Damage"]
+            t_suf = ["% increased Attack Speed", "+Critical Hit Chance / Bonus"]
+            groups = {"phys_pct", "flat_phys", "attack_speed", "crit_chance_w", "crit_bonus_w"}
+            runes = ["rune_iron", elem_rune]
+            ess_start = "essence_abrasion"
+            gr_ess = "greater_abrasion"
 
         budgets = {
             "campana": [
@@ -2602,7 +2621,7 @@ def from_equipped_entry(slot_key: str, entry: dict[str, Any]) -> CraftedItem:
         (("level_projectile", "proj_gem_levels"), "suffix", "level_proj", "+{v} to Level of all Projectile Skills"),
     ]
     stats = dict(entry.get("stats") or {})
-    max_side = it.max_per_side() or 3
+    max_side = it.max_per_side()
     has_all_attr = float(stats.get("all_attributes", 0) or stats.get("all_attr", 0) or 0) > 0
     for skeys, kind, grp, tpl in stat_aliases:
         if grp in ("attr_str", "attr_dex", "attr_int") and has_all_attr:
@@ -3039,7 +3058,7 @@ def generate_perfect_item_craft_plan(
     group_to_alias = {
         "level_melee": "melee_gems", "level_proj": "proj_gems", "level_spell": "spell_gems",
         "level_all_amu": "spell_gems", "spirit_arm": "spirit", "spirit_amu": "spirit",
-        "life_arm": "life", "life_jew": "life", "mana_c": "mana", "mana_arm": "mana",
+        "life_arm": "life", "life_jew": "life", "max_mana_c": "mana", "mana_c": "mana", "mana_arm": "mana",
         "mana_jew": "mana", "attack_speed": "attack_speed", "cast_speed": "cast_speed",
         "cast_speed_amu": "cast_speed", "move_speed": "move_speed", "crit_bonus_w": "crit",
         "all_attr_amu": "all_attr", "attr_str": "str", "attr_dex": "dex", "attr_int": "int",
@@ -3249,14 +3268,14 @@ def parse_item_for_perfect_craft(
                 continue
             if _looks_like_metadata_line(ln):
                 continue
-            if not item_label and len(ln) <= 65 and not re.search(r"(?:increased|adds|to maximum|to level|resistance|speed|damage|regenerat)", low):
+            if not item_label and len(ln) <= 65 and not re.search(r"(?:\+\s*[\d(]|%|increased|adds|añade|to\s+(?:maximum|level|spirit|strength|dexterity|intelligence|all\s+attributes|accuracy|critical)|resistance|speed|damage|regenerat)", low):
                 item_label = ln
                 header_parts.append(ln)
                 continue
-            if len(header_parts) < 3 and len(ln) <= 50 and not re.search(r"(?:%|\+\d|adds\s|añade\s|increased|maximum|resistance)", low):
+            if len(header_parts) < 3 and len(ln) <= 50 and not re.search(r"(?:%|\+\s*[\d(]|adds\s|añade\s|increased|maximum|resistance|to\s+(?:spirit|level|strength|dexterity|intelligence|all\s+attributes|accuracy|critical))", low):
                 header_parts.append(ln)
                 continue
-            if re.search(r"(?:increased|adds|añade|agrega|to\s+|resistance|resistencia|speed|velocidad|damage|daño|level|nivel|life|vida|mana|maná|spirit|espíritu|critical|crítico|strength|dexterity|intelligence|attributes|rarity|rareza|regenerat|accuracy)", low):
+            if re.search(r"(?:increased|adds|añade|agrega|\+\s*[\d(]|to\s+|resistance|resistencia|speed|velocidad|damage|daño|level|nivel|life|vida|mana|maná|spirit|espíritu|critical|crítico|strength|dexterity|intelligence|attributes|rarity|rareza|regenerat|accuracy)", low):
                 candidate_lines.append(ln)
             elif len(ln) >= 6:
                 header_parts.append(ln)
@@ -3273,6 +3292,8 @@ def parse_item_for_perfect_craft(
     t1_hits = 0
 
     for raw_ln in candidate_lines:
+        if re.search(r"\((?:implicit|rune|enchant)\)\s*$", raw_ln.strip(), re.I):
+            continue
         clean = _strip_craft_mod_noise(raw_ln)
         if len(clean) < 4:
             continue
@@ -3285,6 +3306,7 @@ def parse_item_for_perfect_craft(
         for pat, candidate_groups in _CRAFT_MOD_PATTERNS:
             if not pat.search(clean):
                 continue
+            is_all_ele_res = bool(re.search(r"all\s+elemental\s+resistances|todas\s+las\s+resistencias", clean, re.I))
             for grp in candidate_groups:
                 md = mod_by_group.get(grp)
                 if md is None:
@@ -3300,9 +3322,13 @@ def parse_item_for_perfect_craft(
                 if md.kind == "prefix" and len(matched_prefixes) < cap:
                     matched_prefixes.append(grp)
                     seen_groups.add(grp)
+                    if is_all_ele_res:
+                        break
                 elif md.kind == "suffix" and len(matched_suffixes) < cap:
                     matched_suffixes.append(grp)
                     seen_groups.add(grp)
+                    if is_all_ele_res:
+                        break
             if matched_any:
                 break
         if not matched_any:

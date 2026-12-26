@@ -690,14 +690,20 @@ class MarketTabMixin:
 
 
     def _run_watchlist_query(self, query: str) -> None:
-        self.txt_market_search.setText(query)
+        raw = (query or "").strip()
+        if raw.lower().startswith("unique:"):
+            unm = raw.split(":", 1)[1].strip()
+            self.txt_market_search.setText(unm)
+            self._execute_market_search(item_name=unm, from_hotkey=False, append_eval=False)
+            return
+        self.txt_market_search.setText(raw)
         self._run_manual_market_search()
 
 
     def _check_all_watchlist_queries(self, from_auto_poll: bool = False) -> None:
         if self._watchlist_checking:
             return
-        wl = list(self.settings.get("market_watchlist") or [])[:5]
+        wl = list(self.settings.get("market_watchlist") or [])[:6]
         if not wl:
             if not from_auto_poll:
                 self.statusBar().showMessage("Guarda primero alguna búsqueda en la Watchlist para revisarla.", 4000)
@@ -723,13 +729,22 @@ class MarketTabMixin:
                             time.sleep(0.1)
                     checked += 1
                     try:
-                        res = self.trade_client.search_by_attributes(
-                            query_text=q,
-                            league=league,
-                            online_option=online_opt,
-                            rarity_option="any",
-                            max_fetch=5,
-                        )
+                        if q.lower().startswith("unique:"):
+                            unm = q.split(":", 1)[1].strip()
+                            res = self.trade_client.search_unique_market(
+                                unique_name=unm,
+                                league=league,
+                                online_option=online_opt,
+                                max_fetch=5,
+                            )
+                        else:
+                            res = self.trade_client.search_by_attributes(
+                                query_text=q,
+                                league=league,
+                                online_option=online_opt,
+                                rarity_option="any",
+                                max_fetch=5,
+                            )
                         if res.listings:
                             badge = res.listings[0].price_label
                             med = res.median_price_label or "-"
@@ -799,8 +814,9 @@ class MarketTabMixin:
         if not wl:
             lbl = QLabel("<span style='color:#6b7280;font-size:10.5px;'>Sin búsquedas guardadas</span>")
             self.watchlist_pills_lay.addWidget(lbl)
-        for q in wl[:5]:
-            short = q if len(q) <= 22 else q[:21] + "…"
+        for q in wl[:6]:
+            disp_q = q.split(":", 1)[1].strip() if q.lower().startswith("unique:") else q
+            short = disp_q if len(disp_q) <= 22 else disp_q[:21] + "…"
             budgets = dict(self.settings.get("watchlist_budgets") or {})
             b_ex = int(budgets.get(q, 0) or 0)
             b_tag = f" ≤{b_ex}Ex" if b_ex > 0 else ""
@@ -808,10 +824,10 @@ class MarketTabMixin:
             if price_info:
                 badge, detail = price_info
                 btn_txt = f"🔎 {short}{b_tag} · {badge}"
-                tip = f"Buscar: {q}\n{detail}"
+                tip = f"Buscar: {disp_q}\n{detail}"
             else:
                 btn_txt = f"🔎 {short}{b_tag}"
-                tip = f"Buscar: {q}" + (f"\nAlerta si baja de {b_ex} Ex" if b_ex > 0 else "")
+                tip = f"Buscar: {disp_q}" + (f"\nAlerta si baja de {b_ex} Ex" if b_ex > 0 else "")
             btn = QPushButton(btn_txt)
             btn.setObjectName("AttrChipBtn")
             btn.setToolTip(tip)

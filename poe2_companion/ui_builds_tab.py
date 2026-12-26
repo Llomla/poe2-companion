@@ -654,6 +654,17 @@ class BuildsTabMixin:
             return
         if self._flush_build_editor_to_memory():
             save_builds(self.builds)
+            if hasattr(self, "_dirty_tabs"):
+                self._dirty_tabs.update({TAB_GUIDE, TAB_TREE, TAB_MARKET, TAB_CRAFTING, TAB_CHARACTER})
+            if hasattr(self, "_refresh_all_views") and hasattr(self, "overlay"):
+                try:
+                    char = self._get_active_char()
+                    build = self._get_active_build()
+                    stage = build.get_recommended_stage(char.level, char.current_zone, char.current_act) if build else None
+                    if build and stage:
+                        self.overlay.update_state(char, build, stage, getattr(self, "_last_tree_preview", []))
+                except Exception:
+                    pass
             if hasattr(self, "lbl_editor_autosave"):
                 self.lbl_editor_autosave.setText("✓ Auto-guardado")
                 self.lbl_editor_autosave.setStyleSheet("color:#6ee7b7; font-size:11px; font-weight:700;")
@@ -826,6 +837,10 @@ class BuildsTabMixin:
         if 0 <= row < len(self.builds):
             self.settings["active_build_id"] = self.builds[row].id
             save_settings(self.settings)
+            if hasattr(self, "tree_viewer"):
+                self.tree_viewer.reset_initial_focus()
+            if hasattr(self, "_rescore_equipped_for_active_build"):
+                self._rescore_equipped_for_active_build()
             self._refresh_all_views()
             self.tabs.setCurrentIndex(TAB_GUIDE)
 
@@ -844,6 +859,7 @@ class BuildsTabMixin:
                 self.builds.pop(row)
                 if was_editing:
                     self._editing_build = None
+                    self._editing_stage = None
                     self._editor_loaded_build_id = None
                 # Mantener build activa si sigue existiendo; si se borr? la activa, elegir la más cercana.
                 if was_active or not any(x.id == self.settings.get("active_build_id") for x in self.builds):
@@ -851,6 +867,10 @@ class BuildsTabMixin:
                     self.settings["active_build_id"] = self.builds[next_row].id
                 save_builds(self.builds)
                 save_settings(self.settings)
+                if hasattr(self, "tree_viewer"):
+                    self.tree_viewer.reset_initial_focus()
+                if hasattr(self, "_rescore_equipped_for_active_build"):
+                    self._rescore_equipped_for_active_build()
                 self._refresh_all_views()
 
 
@@ -1049,6 +1069,7 @@ class BuildsTabMixin:
         )
         proc.setWorkingDirectory(work_dir)
         proc.finished.connect(self._on_mobalytics_capture_finished)
+        proc.errorOccurred.connect(self._on_mobalytics_capture_error)
         proc.readyReadStandardOutput.connect(lambda: self._read_capture_stream("stdout"))
         proc.readyReadStandardError.connect(lambda: self._read_capture_stream("stderr"))
         self._capture_proc = proc
@@ -1085,6 +1106,23 @@ class BuildsTabMixin:
             f"resuélvelo en la ventana; detalles: {self._capture_log_path}"
         )
 
+
+    def _on_mobalytics_capture_error(self, error: QProcess.ProcessError) -> None:
+        self._capture_log(f"error de QProcess al iniciar captura: {error}")
+        self._reset_capture_button()
+        temp_path = self._capture_temp_file
+        self._capture_temp_file = None
+        if temp_path and os.path.isfile(temp_path):
+            try:
+                Path(temp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+        QMessageBox.warning(
+            self,
+            "Error al iniciar captura de Mobalytics",
+            f"No se pudo lanzar el subproceso de captura (error={error}).\n"
+            f"Log: {self._capture_log_path or 'sin log'}",
+        )
 
     def _on_mobalytics_capture_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
         status_value = getattr(exit_status, "value", exit_status)

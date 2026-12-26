@@ -153,6 +153,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 def load_settings() -> dict[str, Any]:
     ensure_data_dir()
     settings = copy.deepcopy(DEFAULT_SETTINGS)
+    recovered_from_bak = False
+    parse_failed = False
     if SETTINGS_FILE.is_file():
         try:
             loaded = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
@@ -164,7 +166,22 @@ def load_settings() -> dict[str, Any]:
                     merged_secs.update(loaded_secs)
                     settings["overlay_sections"] = merged_secs
         except Exception:
-            pass
+            parse_failed = True
+    if parse_failed:
+        bak = SETTINGS_FILE.with_suffix(".json.bak")
+        if bak.is_file():
+            try:
+                loaded = json.loads(bak.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    loaded_secs = loaded.get("overlay_sections")
+                    settings.update(loaded)
+                    if isinstance(loaded_secs, dict):
+                        merged_secs = copy.deepcopy(DEFAULT_SETTINGS.get("overlay_sections", {}))
+                        merged_secs.update(loaded_secs)
+                        settings["overlay_sections"] = merged_secs
+                    recovered_from_bak = True
+            except Exception:
+                pass
 
     # Migración: versiones anteriores guardaban el POESESSID en texto plano.
     legacy_plain = str(settings.pop("poesessid", "") or "").strip()
@@ -196,7 +213,12 @@ def load_settings() -> dict[str, Any]:
             cur_op = 1.0
         if abs(cur_op - 0.94) < 0.001:
             settings["app_overlay_opacity"] = 1.0
-        save_settings({**settings, "poesessid": session_id})
+        if not parse_failed or recovered_from_bak:
+            _atomic_write_json(
+                SETTINGS_FILE,
+                {**{k: v for k, v in settings.items() if k != "poesessid"}},
+                create_backup=(not parse_failed),
+            )
 
     # En memoria se expone el valor descifrado; en disco solo queda el blob DPAPI.
     global _LAST_DPAPI_PAIR
@@ -636,18 +658,23 @@ def load_builds(
     return defaults
 
 
+import threading
+_WRITE_LOCK = threading.Lock()
+
+
 def _atomic_write_json(path: Path, payload: Any, create_backup: bool = True, indent: Optional[int] = 2) -> None:
     ensure_data_dir()
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    bak = path.with_suffix(path.suffix + ".bak")
     data = json.dumps(payload, indent=indent, ensure_ascii=False)
-    tmp.write_text(data, encoding="utf-8")
-    if create_backup and path.is_file():
-        try:
-            shutil.copy2(path, bak)
-        except Exception:
-            pass
-    tmp.replace(path)
+    bak = path.with_suffix(path.suffix + ".bak")
+    with _WRITE_LOCK:
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(data, encoding="utf-8")
+        if create_backup and path.is_file():
+            try:
+                shutil.copy2(path, bak)
+            except Exception:
+                pass
+        tmp.replace(path)
 
 
 def save_builds(builds: list[BuildGuide]) -> None:

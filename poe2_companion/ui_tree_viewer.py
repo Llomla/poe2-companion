@@ -782,6 +782,8 @@ class PassiveTreeViewerWidget(QWidget):
         if not self._base_built:
             return
         self._pending_sprite_rebuild = False
+        if hasattr(self.icon_mgr, "clear_tree_pixmap_caches"):
+            self.icon_mgr.clear_tree_pixmap_caches()
         self.composer.clear()
         self._outer_asc_art_loaded = False
         self._rebuild_background_artwork()
@@ -936,7 +938,7 @@ class PassiveTreeViewerWidget(QWidget):
             self._rebuild_background_artwork()
         self._apply_ascendancy_visibility()
         if checked:
-            self._fit_overview()
+            self.fit_overview(include_ascendancies=True)
 
     def _sync_active_center_ascendancy(self) -> None:
         """
@@ -1971,6 +1973,11 @@ class PassiveTreeViewerWidget(QWidget):
             and not self.tree_graph.nodes[nid].ascendancy_name
             and not self.tree_graph.nodes[nid].classes_start
         ]
+        if not pts:
+            start_id = self.tree_graph.get_class_start_id(self._last_cls_name, self._last_asc_name)
+            if start_id is not None and start_id in self.tree_graph.nodes:
+                st_nd = self.tree_graph.nodes[start_id]
+                pts = [(st_nd.x * COORD_SCALE, st_nd.y * COORD_SCALE)]
         if pts:
             if self.canvas.transform().m11() < 0.30:
                 self.canvas.resetTransform()
@@ -1987,13 +1994,18 @@ class PassiveTreeViewerWidget(QWidget):
         else:
             self.center_on_allocated()
 
+    def fit_overview(self, include_ascendancies: Optional[bool] = None) -> None:
+        inc_asc = self._show_ascendancies if include_ascendancies is None else bool(include_ascendancies)
+        bound = 19000.0 if inc_asc else 13800.0
+        main_rect = QRectF(
+            -bound * COORD_SCALE,
+            -bound * COORD_SCALE,
+            (bound * 2.0) * COORD_SCALE,
+            (bound * 2.0) * COORD_SCALE,
+        )
+        self.canvas.fitInView(main_rect, Qt.AspectRatioMode.KeepAspectRatio)
+
     def _fit_overview(self) -> None:
         if not self._can_handle_tree_shortcut():
             return
-        main_rect = QRectF(
-            -13800.0 * COORD_SCALE,
-            -13800.0 * COORD_SCALE,
-            27600.0 * COORD_SCALE,
-            27600.0 * COORD_SCALE,
-        )
-        self.canvas.fitInView(main_rect, Qt.AspectRatioMode.KeepAspectRatio)
+        self.fit_overview()

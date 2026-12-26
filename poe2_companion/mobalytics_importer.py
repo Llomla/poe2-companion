@@ -249,27 +249,23 @@ def infer_level_range_from_label(label: str, index: int = 0, total: int = 1) -> 
         if 1 <= lo <= 100:
             return lo, 100, zones
 
-    if "act 1" in low or "acto 1" in low:
-        zones.append("Act 1")
-        if "act 2" in low or "act 3" in low:
-            zones.append("Act 2")
-            if "act 3" in low:
-                zones.append("Act 3")
-                return 1, 44, zones
-            return 1, 31, zones
-        return 1, 16, zones
-
-    if "act 2" in low or "acto 2" in low:
-        zones.append("Act 2")
-        return 16, 32, zones
-
-    if "act 3" in low or "acto 3" in low:
-        zones.append("Act 3")
-        return 32, 45, zones
-
-    if "act 4" in low or "acto 4" in low:
-        zones.append("Act 4")
-        return 45, 58, zones
+    act_ranges = {
+        1: (1, 16, "Act 1"),
+        2: (16, 32, "Act 2"),
+        3: (32, 45, "Act 3"),
+        4: (45, 58, "Act 4"),
+    }
+    found_acts = [n for n in (1, 2, 3, 4) if (f"act {n}" in low or f"acto {n}" in low)]
+    if found_acts:
+        lo_act, hi_act = min(found_acts), max(found_acts)
+        for n in range(lo_act, hi_act + 1):
+            zones.append(act_ranges[n][2])
+        lo_lvl = act_ranges[lo_act][0]
+        hi_lvl = act_ranges[hi_act][1]
+        if "interlude" in low or "cruel" in low:
+            zones.append("Interlude")
+            hi_lvl = max(hi_lvl, 65)
+        return lo_lvl, hi_lvl, zones
 
     if "interlude" in low or "cruel" in low:
         zones.append("Interlude")
@@ -326,7 +322,7 @@ def looks_like_pob_code(text: str) -> bool:
 
 
 _POBBIN_URL_RE = re.compile(
-    r"^(?:https?://)?(?:www\.)?(?:pobb\.in/[A-Za-z0-9_-]{4,}|poe\.ninja/(?:poe2/)?pob/[A-Za-z0-9_-]{4,}|pastebin\.com/(?:raw/)?[A-Za-z0-9_-]{4,})(?:[/?#].*)?$",
+    r"^(?:https?://)?(?:www\.)?(?:pobb\.in/(?:u/[^/\s]+/)?[A-Za-z0-9_-]{4,}|poe\.ninja/(?:poe2/)?pob/[A-Za-z0-9_-]{4,}|pastebin\.com/(?:raw/)?[A-Za-z0-9_-]{4,})(?:[/?#].*)?$",
     re.IGNORECASE,
 )
 _MAXROLL_URL_RE = re.compile(
@@ -476,10 +472,13 @@ def fetch_pobbin_code(url: str, timeout: float = 10.0) -> str:
     seg = path.split("/")
 
     if host == "pobb.in":
-        paste_id = seg[0] if seg else ""
-        if not paste_id:
-            raise ValueError("Link de pobb.in inválido.")
-        raw_url = f"https://pobb.in/{urllib.parse.quote(paste_id)}/raw"
+        if len(seg) >= 3 and seg[0].lower() == "u":
+            raw_url = f"https://pobb.in/u/{urllib.parse.quote(seg[1])}/{urllib.parse.quote(seg[2])}/raw"
+        else:
+            paste_id = seg[0] if seg else ""
+            if not paste_id:
+                raise ValueError("Link de pobb.in inválido.")
+            raw_url = f"https://pobb.in/{urllib.parse.quote(paste_id)}/raw"
     elif host == "pastebin.com":
         paste_id = seg[1] if len(seg) >= 2 and seg[0].lower() == "raw" else (seg[0] if seg else "")
         if not paste_id:
@@ -635,13 +634,13 @@ def parse_pob2_code(code: str, source_url: str = "") -> BuildGuide:
                 break
         if chosen_set is None and item_sets:
             chosen_set = item_sets[0]
-        if chosen_set is not None:
-            for slot_el in chosen_set.findall("Slot"):
-                raw_slot = str(slot_el.attrib.get("name") or "").strip().lower()
-                app_slot = _POB_SLOT_TO_APP_SLOT.get(raw_slot, "")
-                iid = str(slot_el.attrib.get("itemId") or "").strip()
-                if app_slot and iid and iid in items_by_id and app_slot not in recommended_gear:
-                    recommended_gear[app_slot] = dict(items_by_id[iid])
+        slot_elements = list(chosen_set.findall("Slot")) if chosen_set is not None else list(items_el.findall("Slot"))
+        for slot_el in slot_elements:
+            raw_slot = str(slot_el.attrib.get("name") or "").strip().lower()
+            app_slot = _POB_SLOT_TO_APP_SLOT.get(raw_slot, "")
+            iid = str(slot_el.attrib.get("itemId") or "").strip()
+            if app_slot and iid and iid in items_by_id and app_slot not in recommended_gear:
+                recommended_gear[app_slot] = dict(items_by_id[iid])
 
     # Extraer grupos de habilidades (<Skills> -> <SkillSet> o <Skill>)
     skill_sets: list[tuple[str, list[SkillGroup]]] = []
@@ -940,7 +939,10 @@ def build_from_webview_capture(
                     )
                 )
 
-        passives = _dedupe_clean_lines(st.get("passives", []), max_items=25)
+        raw_passives_in = list(st.get("passives", []) or [])
+        id_lines = [p for p in raw_passives_in if "nodos árbol ids" in str(p).lower()]
+        other_passives = [p for p in raw_passives_in if "nodos árbol ids" not in str(p).lower()]
+        passives = _dedupe_clean_lines(id_lines + other_passives, max_items=max(25, len(id_lines) + 20))
         gear_notes = _dedupe_clean_lines(st.get("gear_notes", []), max_items=20)
         notes_text = str(st.get("gameplay_notes", "")).strip()
         tree_summary = _dedupe_clean_lines(st.get("tree_summary", []), max_items=6)

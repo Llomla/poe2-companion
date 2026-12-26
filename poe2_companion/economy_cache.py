@@ -78,9 +78,11 @@ def parse_poe_ninja_exchange_payload(
     rates_raw = core.get("rates") or {}
     div_to_ex = float(rates_raw.get("exalted") or 0.0)
     div_to_ch = float(rates_raw.get("chaos") or 0.0)
-    rates: dict[str, float] = {"divine": div_to_ex if div_to_ex > 0 else 100.0, "exalted": 1.0}
-    if div_to_ex > 0 and div_to_ch > 0:
-        rates["chaos"] = round(div_to_ex / div_to_ch, 3)
+    rates: dict[str, float] = {}
+    if div_to_ex > 0:
+        rates = {"divine": div_to_ex, "exalted": 1.0}
+        if div_to_ch > 0:
+            rates["chaos"] = round(div_to_ex / div_to_ch, 3)
 
     names_by_id: dict[str, str] = {}
     for entry in (core.get("items") or []) + (payload.get("items") or []):
@@ -92,7 +94,7 @@ def parse_poe_ninja_exchange_payload(
             names_by_id[eid] = nm
 
     quotes: dict[str, InstantPriceQuote] = {}
-    eff_div_ex = rates["divine"]
+    eff_div_ex = div_to_ex if div_to_ex > 0 else 100.0
     for ln in payload.get("lines") or []:
         if not isinstance(ln, dict):
             continue
@@ -118,24 +120,24 @@ def parse_poe_ninja_exchange_payload(
             source="poe.ninja",
             sparkline_points=pts,
         )
-    # Garantizar Divine Orb y Exalted Orb explícitos desde core.rates
-    quotes.setdefault(
-        "divine orb",
-        InstantPriceQuote(
-            name="Divine Orb",
-            category="Currency",
-            exalted_value=round(eff_div_ex, 1),
-            divine_value=1.0,
-        ),
-    )
-    if eff_div_ex > 0:
+    # Garantizar Divine Orb y Exalted Orb explícitos solo cuando core.rates.exalted trae tasa real
+    if div_to_ex > 0:
+        quotes.setdefault(
+            "divine orb",
+            InstantPriceQuote(
+                name="Divine Orb",
+                category="Currency",
+                exalted_value=round(div_to_ex, 1),
+                divine_value=1.0,
+            ),
+        )
         quotes.setdefault(
             "exalted orb",
             InstantPriceQuote(
                 name="Exalted Orb",
                 category="Currency",
                 exalted_value=1.0,
-                divine_value=round(1.0 / eff_div_ex, 4),
+                divine_value=round(1.0 / div_to_ex, 4),
             ),
         )
     return rates, quotes
@@ -213,10 +215,15 @@ class Poe2EconomyCache:
             self._by_league = {}
 
     def _save_disk(self) -> None:
+        import os
         try:
             ensure_data_dir()
-            tmp = ECONOMY_CACHE_FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._by_league, ensure_ascii=False), encoding="utf-8")
+            with self._lock:
+                payload = json.dumps(self._by_league, ensure_ascii=False)
+            tmp = ECONOMY_CACHE_FILE.with_name(
+                f"{ECONOMY_CACHE_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            tmp.write_text(payload, encoding="utf-8")
             tmp.replace(ECONOMY_CACHE_FILE)
         except Exception:
             pass
@@ -235,7 +242,7 @@ class Poe2EconomyCache:
             return False
         now = float(now_ts if now_ts is not None else time.time())
         fetched_at = float(entry.get("fetched_at") or 0.0)
-        return (now - fetched_at) < self.ttl_sec and bool(entry.get("quotes"))
+        return (now - fetched_at) < self.ttl_sec and bool(entry.get("quotes") or entry.get("unique_quotes"))
 
     def store_quotes(
         self,
@@ -300,7 +307,10 @@ class Poe2EconomyCache:
                 rates, qs = parse_poe_ninja_exchange_payload(data, cat)
                 if rates.get("divine") and not merged_rates.get("divine"):
                     merged_rates.update(rates)
-                merged_quotes.update(qs)
+                for qk, qv in qs.items():
+                    if qk in ("divine orb", "exalted orb") and qk in merged_quotes and not rates.get("divine"):
+                        continue
+                    merged_quotes[qk] = qv
             except Exception:
                 continue
         fallback_div = float(merged_rates.get("divine") or 100.0)

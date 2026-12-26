@@ -44,10 +44,10 @@ class UpdateCheckResult:
 
 
 def parse_semver(version_str: str) -> tuple[int, int, int]:
-    nums = [int(x) for x in re.findall(r"\d+", str(version_str or ""))[:3]]
-    while len(nums) < 3:
-        nums.append(0)
-    return (nums[0], nums[1], nums[2])
+    m = re.match(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?", str(version_str or ""), re.IGNORECASE)
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0))
 
 
 def is_newer_version(remote_version: str, current_version: str) -> bool:
@@ -109,6 +109,7 @@ def check_for_updates(
         download_url = str(data.get("download_url") or "").strip()
         checksum_url = str(data.get("checksum_url") or "").strip()
         notes = str(data.get("body") or data.get("notes") or "").strip()[:1500]
+        fallback_exe_url = ""
         for asset in data.get("assets") or []:
             if not isinstance(asset, dict):
                 continue
@@ -118,10 +119,12 @@ def check_for_updates(
                 continue
             if not checksum_url and aname == "sha256sums.txt":
                 checksum_url = aurl
-            if not download_url and (aname.endswith(".zip") or aname.endswith(".exe")):
+            if not download_url and aname.endswith(".zip"):
                 download_url = aurl
+            elif not fallback_exe_url and aname.endswith(".exe"):
+                fallback_exe_url = aurl
         if not download_url:
-            download_url = release_url
+            download_url = fallback_exe_url or release_url
 
         has_upd = is_newer_version(latest, current_version)
         return UpdateCheckResult(
@@ -207,9 +210,14 @@ def _build_apply_update_script() -> str:
         "    } catch {}\n"
         "}\n"
         "Write-UpdLog \"apply_update.ps1 iniciado (TargetPid=$TargetPid, SourceDir=$SourceDir)\"\n"
+        "$pidExited = $false\n"
         "for ($i = 0; $i -lt 40; $i++) {\n"
-        "    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }\n"
+        "    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { $pidExited = $true; break }\n"
         "    Start-Sleep -Milliseconds 500\n"
+        "}\n"
+        "if (-not $pidExited) {\n"
+        "    Write-UpdLog 'ERROR: el proceso anterior no termino en 20s; se conserva _update_staging'\n"
+        "    exit 2\n"
         "}\n"
         "Write-UpdLog 'Proceso anterior finalizado; iniciando robocopy...'\n"
         "Start-Sleep -Milliseconds 400\n"
@@ -217,6 +225,10 @@ def _build_apply_update_script() -> str:
         "& robocopy $SourceDir $InstallDir /E /XD data _update_staging /R:3 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null\n"
         "$rc = $LASTEXITCODE\n"
         "Write-UpdLog \"robocopy finalizado (exit=$rc)\"\n"
+        "if ($rc -ge 8) {\n"
+        "    Write-UpdLog 'ERROR: robocopy fallo; se conserva _update_staging para reintento'\n"
+        "    exit $rc\n"
+        "}\n"
         "$exePath = Join-Path $InstallDir 'PoE2Companion.exe'\n"
         "if (Test-Path $exePath) {\n"
         "    Write-UpdLog 'Relanzando PoE2Companion.exe'\n"
@@ -334,7 +346,13 @@ def download_and_prepare_update(
         expected = parse_sha256sums(sums_txt, zip_filename)
         if not expected:
             expected = parse_sha256sums(sums_txt, "PoE2Companion-Windows.zip")
-        if expected and sha.hexdigest().lower() != expected.lower():
+        if not expected:
+            _log("ERROR: SHA256SUMS.txt no contiene hash para el archivo descargado; abortando actualización.")
+            raise RuntimeError(
+                "SHA256SUMS.txt no incluye un hash válido para el paquete descargado. "
+                "Se canceló la actualización por seguridad."
+            )
+        if sha.hexdigest().lower() != expected.lower():
             _log("ERROR: SHA-256 no coincide; abortando actualización.")
             raise RuntimeError(
                 "El hash SHA-256 del archivo descargado no coincide con SHA256SUMS.txt. "

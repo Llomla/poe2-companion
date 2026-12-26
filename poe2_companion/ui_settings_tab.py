@@ -864,6 +864,16 @@ class SettingsTabMixin:
         if text:
             self.settings["selected_league"] = text
             save_settings(self.settings)
+            if hasattr(self, "_watchlist_prices"):
+                self._watchlist_prices.clear()
+            if hasattr(self, "_watchlist_notified_deals"):
+                self._watchlist_notified_deals.clear()
+            if hasattr(self, "_rebuild_watchlist_pills"):
+                self._rebuild_watchlist_pills()
+            if hasattr(self, "_update_currency_converter"):
+                self._update_currency_converter()
+            if hasattr(self, "_sync_header_toggle_buttons"):
+                self._sync_header_toggle_buttons()
 
 
     def _on_auto_switch_toggled(self, checked: bool) -> None:

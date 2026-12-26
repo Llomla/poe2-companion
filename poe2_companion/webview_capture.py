@@ -427,16 +427,18 @@ INJECT_TOOLBAR_JS = r"""
             }
         }
 
+        // Solo recorrer __NEXT_DATA__ y __next_f para pasivas si __PRELOADED_STATE__ no aportó el árbol exacto de la variante
+        const hasPreloadedTreeIds = embeddedPassives.some(p => /Nodos Árbol IDs/i.test(String(p)));
         try {
             const ndEl = document.getElementById('__NEXT_DATA__');
-            if (ndEl && ndEl.textContent) {
+            if (!hasPreloadedTreeIds && ndEl && ndEl.textContent) {
                 walkObj(JSON.parse(ndEl.textContent), 0);
             }
         } catch (e) {}
 
         // También inspeccionar fragmentos RSC de Next.js App Router (window.__next_f)
         try {
-            if (Array.isArray(window.__next_f)) {
+            if (!hasPreloadedTreeIds && Array.isArray(window.__next_f)) {
                 const rawChunks = window.__next_f.map(c => Array.isArray(c) ? String(c[1] || '') : '').join('\n');
                 const nodeMatches = rawChunks.match(/"(?:notable|keystone|passiveName|skillName)"\s*:\s*"([^"]{3,45})"/gi) || [];
                 for (const m of nodeMatches.slice(0, 50)) {
@@ -722,7 +724,12 @@ INJECT_TOOLBAR_JS = r"""
                 min_level: Math.min(minLevel, maxLevel),
                 max_level: Math.max(minLevel, maxLevel),
                 skills: dedupSkills,
-                passives: [...new Set(passives)].slice(0, 25),
+                passives: (() => {
+                    const uniq = [...new Set(passives)];
+                    const idLines = uniq.filter(p => /Nodos Árbol IDs/i.test(String(p)));
+                    const rest = uniq.filter(p => !/Nodos Árbol IDs/i.test(String(p)));
+                    return idLines.concat(rest.slice(0, 25));
+                })(),
                 tree_summary: [...new Set(treeSummary)].slice(0, 6),
                 gear_notes: [...new Set(gearNotes)].slice(0, 24),
                 recommended_gear: recommendedGear,

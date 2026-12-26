@@ -154,9 +154,9 @@ def analyze_clipboard_waystone(text: str, build: Optional[BuildGuide] = None) ->
     if re.search(r"^(?:Corrupted|Corrupto)$", raw, re.I | re.M):
         corrupted = True
 
-    m_ws = re.search(r"(\d+)%\s*increased Waystones found", raw, re.I)
+    m_ws = re.search(r"(?:(\d+)%\s*increased Waystones found|Waystone Drop Chance:\s*\+?(\d+)%)", raw, re.I)
     if m_ws:
-        ws_drop = int(m_ws.group(1))
+        ws_drop = int(m_ws.group(1) or m_ws.group(2))
     m_ir = re.search(r"(\d+)%\s*increased Rarity of Items found", raw, re.I)
     if m_ir:
         item_rarity = int(m_ir.group(1))
@@ -306,8 +306,8 @@ WAYSTONE_AVOID_MODS: list[tuple[str, str, str]] = [
 ]
 
 VENDOR_FILTERS: list[tuple[str, str, str]] = [
-    ("ms_20", "Botas +20–35% Vel. Mov.", r"mov.*(2[05]|3[05])"),
-    ("ms_25", "Botas +25–35% Vel. Mov.", r"mov.*(25|3[05])"),
+    ("ms_20", "Botas +20–35% Vel. Mov.", r"(2[05]|3[05])%.*mov"),
+    ("ms_25", "Botas +25–35% Vel. Mov.", r"(25|3[05])%.*mov"),
     ("plus_skills", "+Niveles a habilidades", "level of all"),
     ("spirit", "+Espíritu (Spirit)", "spirit"),
     ("life", "+Vida máxima", "maximum life"),
@@ -372,13 +372,13 @@ def _tier_regex(min_tier: int) -> str:
 def _drop_pct_regex(min_drop_pct: int) -> str:
     p = max(0, int(min_drop_pct))
     if p >= 200:
-        return "found.*[2-9]\\d\\d%"
+        return "(?:found|chance).*\\+?([2-9]\\d\\d)%"
     if p >= 150:
-        return "found.*(1[5-9]\\d|[2-9]\\d\\d)%"
+        return "(?:found|chance).*\\+?(1[5-9]\\d|[2-9]\\d\\d)%"
     if p >= 100:
-        return "found.*([1-9]\\d\\d)%"
+        return "(?:found|chance).*\\+?([1-9]\\d\\d)%"
     if p >= 50:
-        return "found.*([5-9]\\d|\\d{3})%"
+        return "(?:found|chance).*\\+?([5-9]\\d|\\d{3})%"
     return ""
 
 

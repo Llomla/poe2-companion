@@ -1687,6 +1687,14 @@ class CraftingSimulatorWidget(QWidget):
         self._guided_recipe_id = str(self.cmb_guided.currentData() or "")
         self._guided_custom_steps = []
         self._guided_step_idx = 0
+        if self._guided_recipe_id == "essence_targeted":
+            cur_base = ITEM_BASES.get(str(self.cmb_base.currentData() or ""))
+            if cur_base is None or cur_base.slot_family.startswith("weapon"):
+                idx_b = self.cmb_base.findData("lizardscale_boots")
+                if idx_b >= 0:
+                    self.cmb_base.blockSignals(True)
+                    self.cmb_base.setCurrentIndex(idx_b)
+                    self.cmb_base.blockSignals(False)
         if self._guided_recipe_id:
             self._reset_white_base()
         else:
@@ -1715,6 +1723,19 @@ class CraftingSimulatorWidget(QWidget):
             return
         self._item = self._history.pop()
         self._last_highlighted_mod_id = ""
+        idx_b = self.cmb_base.findData(self._item.base_id)
+        if idx_b >= 0 and self.cmb_base.currentIndex() != idx_b:
+            self.cmb_base.blockSignals(True)
+            self.cmb_base.setCurrentIndex(idx_b)
+            self.cmb_base.blockSignals(False)
+        if self.spn_ilvl.value() != int(self._item.ilvl):
+            self.spn_ilvl.blockSignals(True)
+            self.spn_ilvl.setValue(max(1, min(84, int(self._item.ilvl))))
+            self.spn_ilvl.blockSignals(False)
+        slot = self._infer_slot_choice_for_base(self._item.base_id)
+        plan = generate_build_crafting_plan(self.get_active_build() if self.get_active_build else None, slot)
+        self._active_target_groups = set(plan.target_mod_groups)
+        self._refresh_instill_notables()
         self._add_log("↩️ Deshecho último cambio.", "#d1d5db")
         self._refresh_all()
 
@@ -1827,7 +1848,7 @@ class CraftingSimulatorWidget(QWidget):
     def _refresh_item_card(self, preview_note: str = "") -> None:
         active_preview_id = self._hovered_mat_id or self._held_cursor_mat_id or self._selected_mat_id
         whittling_idx: Optional[int] = None
-        if active_preview_id == "chaos" and "omen_whittling" in self._active_omens and self._item.rarity == "Rare":
+        if active_preview_id in ("chaos", "greater_chaos", "perfect_chaos") and "omen_whittling" in self._active_omens and self._item.rarity == "Rare":
             whittling_idx = get_whittling_target_index(self._item)
             if whittling_idx is not None and not preview_note:
                 preview_note = "🔥 Preview Omen of Whittling: el mod en naranja será reemplazado por Chaos Orb."
@@ -2369,15 +2390,25 @@ class CraftingSimulatorWidget(QWidget):
             return
         idx = self.cmb_base.findData(plan.base_id)
         if idx >= 0:
+            self.cmb_base.blockSignals(True)
             self.cmb_base.setCurrentIndex(idx)
+            self.cmb_base.blockSignals(False)
+        self.spn_ilvl.blockSignals(True)
         self.spn_ilvl.setValue(max(1, min(84, plan.ilvl_required)))
+        self.spn_ilvl.blockSignals(False)
         self._item = new_base_item(plan.base_id, ilvl=plan.ilvl_required)
+        self._history.clear()
+        self._active_omens.clear()
+        self._spent_cost_ex = 0.0
+        self._spent_count = 0
+        self._last_highlighted_mod_id = ""
         self._active_target_groups = {
             m["group"] for m in (plan.selected_prefixes + plan.selected_suffixes)
         }
-        self._guided_recipe_id = ""
+        self._guided_recipe_id = "__custom_build__"
         self._guided_custom_steps = list(plan.simulator_steps)
         self._guided_step_idx = 0
+        self._refresh_instill_notables()
         self.sub_tabs.setCurrentIndex(0)
         self._add_log(
             f"✨ Plan perfecto cargado ({len(plan.simulator_steps)} pasos) para {plan.base_name} iLvl {plan.ilvl_required}.",
@@ -2683,8 +2714,29 @@ class CraftingSimulatorWidget(QWidget):
             self._render_unique_hunting_detail(unique_name.strip())
 
     def _lookup_unique_online_for_hunt(self, unique_name: str) -> None:
+        import threading
+
+        if getattr(self, "_hunt_lookup_busy", False):
+            return
+        self._hunt_lookup_busy = True
         udb = get_unique_db()
-        info = udb.fetch_single_unique(unique_name)
+
+        def _worker() -> None:
+            info = None
+            try:
+                info = udb.fetch_single_unique(unique_name)
+            except Exception:
+                info = None
+            QTimer.singleShot(
+                0,
+                self,
+                lambda res=info, req_name=unique_name: self._on_hunt_online_lookup_done(req_name, res),
+            )
+
+        threading.Thread(target=_worker, daemon=True, name="poe2_unique_lookup").start()
+
+    def _on_hunt_online_lookup_done(self, unique_name: str, info: Any) -> None:
+        self._hunt_lookup_busy = False
         if info is not None:
             self._render_unique_hunting_detail(info.name)
             self._filter_hunt_catalog(self.txt_hunt_search.text() if hasattr(self, "txt_hunt_search") else "")

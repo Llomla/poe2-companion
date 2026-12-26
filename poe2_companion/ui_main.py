@@ -454,6 +454,7 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             on_reset_all_windows=self._reset_all_window_geometries,
             on_open_slot_in_forge=self._open_forge_from_paperdoll,
             on_craft_perfect_slot=self._open_slot_in_perfect_crafter,
+            on_open_unique_guide=self._open_unique_hunting_guide,
             on_preset_changed=self._on_overlay_preset_changed,
         )
         ov_op = float(self.settings.get("overlay_opacity", 0.90))
@@ -485,6 +486,9 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             self.overlay.clamp_to_visible_screens()
         if hasattr(self.overlay, "apply_section_visibility"):
             self.overlay.apply_section_visibility(dict(self.settings.get("overlay_sections") or {}))
+        saved_preset = str(self.settings.get("overlay_preset") or "").strip().lower()
+        if saved_preset in ("campaign", "farming", "trade") and hasattr(self.overlay, "apply_overlay_preset"):
+            self.overlay.apply_overlay_preset(saved_preset, emit_callback=False)
 
         self._build_ui()
         self._build_pro_status_bar()
@@ -1675,10 +1679,28 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         if not q:
             return
         if open_tab:
-            self.tabs.setCurrentIndex(TAB_MARKET)
+            self._open_main_at_tab(TAB_MARKET)
         self.txt_market_search.setText(q)
-        if mode == "unique":
-            self._execute_market_search(item_name=q, from_hotkey=not open_tab, append_eval=False)
+        if mode == "misc":
+            from .trade_api import SpecialMarketItem
+            spec = SpecialMarketItem(kind="currency_or_misc", name=q, base_type=q, rarity="Currency")
+            self._execute_market_search(special_item=spec, from_hotkey=not open_tab, append_eval=False)
+        elif mode == "unique":
+            # Si proviene de Estrategias de Atlas y no existe en UniqueDB, buscar como misceláneo/currency sin rarity=unique
+            udb = get_unique_db()
+            if udb.lookup(q) is None and any(
+                k in q.lower()
+                for k in (
+                    "orb", "stone", "essence", "omen", "waystone", "fragment", "splinter",
+                    "logbook", "audience", "barya", "ultimatum", "simulacrum", "tablet", "catalyst",
+                    "distilled", "emotion", "rune", "soul core", "mirror", "shard", "scroll",
+                )
+            ):
+                from .trade_api import SpecialMarketItem
+                spec = SpecialMarketItem(kind="currency_or_misc", name=q, base_type=q, rarity="Currency")
+                self._execute_market_search(special_item=spec, from_hotkey=not open_tab, append_eval=False)
+            else:
+                self._execute_market_search(item_name=q, from_hotkey=not open_tab, append_eval=False)
         else:
             self._execute_market_search(attribute_query=q, from_hotkey=not open_tab, append_eval=False)
 
@@ -1703,17 +1725,17 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
     # --------------------------------------------------------------------------
 
 
-    def _open_forge_from_paperdoll(self, slot_key: str, entry: Optional[dict]) -> None:
-        self.tabs.setCurrentIndex(TAB_CRAFTING)
+    def _open_forge_from_paperdoll(self, slot_key: str, entry: Optional[dict] = None) -> None:
+        self._open_main_at_tab(TAB_CRAFTING)
         self.crafting_tab.load_slot_or_equipped(slot_key, entry)
 
     def _open_slot_in_perfect_crafter(self, slot_key: str, rec: dict) -> None:
-        self.tabs.setCurrentIndex(TAB_CRAFTING)
+        self._open_main_at_tab(TAB_CRAFTING)
         if hasattr(self, "crafting_tab"):
             self.crafting_tab.load_perfect_item_from_entry(slot_key, rec)
 
     def _open_unique_hunting_guide(self, unique_name: str) -> None:
-        self.tabs.setCurrentIndex(TAB_CRAFTING)
+        self._open_main_at_tab(TAB_CRAFTING)
         if hasattr(self, "crafting_tab"):
             self.crafting_tab.open_unique_hunting_guide(unique_name)
 
@@ -1733,9 +1755,10 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         nm = (unique_name or "").strip()
         if not nm:
             return
+        entry = f"unique:{nm}"
         wl = list(self.settings.get("market_watchlist") or [])
-        if nm not in wl:
-            wl.append(nm)
+        if entry not in wl and nm not in wl:
+            wl.append(entry)
             self.settings["market_watchlist"] = wl[:6]
             save_settings(self.settings)
             if hasattr(self, "_rebuild_watchlist_pills"):
@@ -1808,7 +1831,9 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             self._refresh_all_views()
         fg = get_foreground_window_title()
         poe_focused = is_poe2_foreground(fg)
-        relevant_focus = poe_focused or ("poe 2 companion" in fg.lower())
+        app_inst = QApplication.instance()
+        qt_active = bool(app_inst is not None and app_inst.activeWindow() is not None)
+        relevant_focus = poe_focused or ("poe 2 companion" in fg.lower()) or qt_active
         if relevant_focus != self._last_relevant_focus:
             self._last_relevant_focus = relevant_focus
             self.hotkey_filter.set_price_hotkey_enabled(relevant_focus)
@@ -1881,8 +1906,11 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         self.session_tracker.record_loot_drop(label, float(equiv_ex))
         save_session_history(self.session_tracker.to_dict())
         self._refresh_farming_strip()
-        if hasattr(self, "character_hub") and hasattr(self.character_hub, "_refresh_session_tab"):
-            self.character_hub._refresh_session_tab()
+        if hasattr(self, "character_hub"):
+            if hasattr(self.character_hub, "_refresh_session"):
+                self.character_hub._refresh_session()
+            elif hasattr(self.character_hub, "_refresh_session_tab"):
+                self.character_hub._refresh_session_tab()
         self.statusBar().showMessage(f"💰 Sumado a sesión: {label} (+{equiv_ex:.1f} Ex)", 5000)
 
     def _on_toggle_auto_f9_loot(self, enabled: bool) -> None:
@@ -2437,9 +2465,24 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             self.builds = load_builds()
             self.characters = load_characters()
             self.session_tracker = SessionTracker.from_dict(load_session_history())
+            self._editing_build = None
+            self._editor_loaded_build_id = None
+            self._editing_stage = None
             if hasattr(self, "character_hub"):
                 self.character_hub.session_tracker = self.session_tracker
-            self._refresh_all_views(force_all=False)
+                self.character_hub._active_filter_char = ""
+            if hasattr(self, "log_tailer"):
+                self.log_tailer.set_filepath(str(self.settings.get("client_txt_path") or ""))
+            if hasattr(self, "txt_client_path"):
+                self.txt_client_path.setText(str(self.settings.get("client_txt_path") or ""))
+            if hasattr(self, "cmb_league"):
+                lg_val = str(self.settings.get("selected_league") or "")
+                idx_lg = self.cmb_league.findText(lg_val)
+                if idx_lg >= 0:
+                    self.cmb_league.blockSignals(True)
+                    self.cmb_league.setCurrentIndex(idx_lg)
+                    self.cmb_league.blockSignals(False)
+            self._refresh_all_views(force_all=True)
             self.show_snackbar(
                 f"✅ Backup restaurado ({len(restored)} archivos).",
                 kind="success",
@@ -2492,7 +2535,12 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         if cname and cname in self.characters:
             self.settings["active_character"] = cname
             self._maybe_auto_switch_build(self.characters[cname])
-            # Seguridad: el inventario escaneado es por personaje; no dejar modo lote activo al cambiar.
+            # Seguridad: el inventario y escaneo de equipo son por personaje; no dejar activos al cambiar.
+            if self._equip_scan_mode:
+                self._equip_scan_mode = False
+                self._equip_scan_session_slots.clear()
+                if hasattr(self, "overlay"):
+                    self.overlay.set_equip_scan_active(False)
             if self.settings.get("inventory_scan_mode"):
                 self.settings["inventory_scan_mode"] = False
                 if hasattr(self, "chk_inventory_scan_mode"):
@@ -2563,6 +2611,14 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             key=lambda c: (len(c.equipped_items or {}), len(c.allocated_passives or []), int(c.level or 1)),
         )
         self.settings["active_character"] = best.name
+        if getattr(self, "_equip_scan_mode", False):
+            self._equip_scan_mode = False
+            if hasattr(self, "_equip_scan_session_slots"):
+                self._equip_scan_session_slots.clear()
+        if self.settings.get("inventory_scan_mode"):
+            self.settings["inventory_scan_mode"] = False
+        if hasattr(self, "_maybe_auto_switch_build"):
+            self._maybe_auto_switch_build(best)
         save_characters(self.characters)
         save_settings(self.settings)
         if hasattr(self, "tree_viewer"):

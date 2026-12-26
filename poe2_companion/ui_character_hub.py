@@ -1653,7 +1653,7 @@ class CharacterHubWidget(QWidget):
             return
         setattr(r, field_name, chosen.name())
         self._load_custom_rule_to_editor()
-        save_filter_config(self._filter_cfg.to_dict())
+        self._save_filter_config_now()
         self._regenerate_filter_preview()
 
     def _on_custom_rule_edited(self, *_args) -> None:
@@ -1684,7 +1684,7 @@ class CharacterHubWidget(QWidget):
         ic = str(self.cmb_cr_ico_col.currentData() or "")
         r.minimap_icon = f"{ic} {self.cmb_cr_ico_shape.currentText()}" if ic else ""
         self.lst_custom_rules.item(idx).setText(f"{'🟢' if r.enabled else '⚪'} [{r.action}] {r.name}")
-        save_filter_config(self._filter_cfg.to_dict())
+        self._save_filter_config_now()
         self._regenerate_filter_preview()
 
     def _add_custom_rule(self) -> None:
@@ -1693,7 +1693,7 @@ class CharacterHubWidget(QWidget):
         )
         self._selected_custom_rule_idx = len(self._filter_cfg.custom_rules) - 1
         self._refresh_custom_rules_list()
-        save_filter_config(self._filter_cfg.to_dict())
+        self._save_filter_config_now()
         self._regenerate_filter_preview()
 
     def _delete_custom_rule(self) -> None:
@@ -1703,7 +1703,7 @@ class CharacterHubWidget(QWidget):
         self._filter_cfg.custom_rules.pop(idx)
         self._selected_custom_rule_idx = max(0, idx - 1)
         self._refresh_custom_rules_list()
-        save_filter_config(self._filter_cfg.to_dict())
+        self._save_filter_config_now()
         self._regenerate_filter_preview()
 
     def _move_custom_rule(self, delta: int) -> None:
@@ -1715,7 +1715,7 @@ class CharacterHubWidget(QWidget):
         rules[idx], rules[new_i] = rules[new_i], rules[idx]
         self._selected_custom_rule_idx = new_i
         self._refresh_custom_rules_list()
-        save_filter_config(self._filter_cfg.to_dict())
+        self._save_filter_config_now()
         self._regenerate_filter_preview()
 
     def _build_category_styles_subtab(self) -> QWidget:
@@ -1799,7 +1799,7 @@ class CharacterHubWidget(QWidget):
             return
         ov[field_name] = chosen.name()
         self._load_selected_category_style()
-        save_filter_config(self._filter_cfg.to_dict())
+        self._save_filter_config_now()
         self._regenerate_filter_preview()
 
     def _save_cat_style_fields(self, *_args) -> None:
@@ -1827,20 +1827,20 @@ class CharacterHubWidget(QWidget):
             ov.pop("beam_color", None)
         if not ov:
             self._filter_cfg.category_overrides.pop(cat_k, None)
-        save_filter_config(self._filter_cfg.to_dict())
+        self._save_filter_config_now()
         self._regenerate_filter_preview()
 
     def _reset_current_cat_style(self) -> None:
         cat_k = str(self.cmb_cat_style.currentData() or "tier_s")
         self._filter_cfg.category_overrides.pop(cat_k, None)
         self._load_selected_category_style()
-        save_filter_config(self._filter_cfg.to_dict())
+        self._save_filter_config_now()
         self._regenerate_filter_preview()
 
     def _reset_all_cat_styles(self) -> None:
         self._filter_cfg.category_overrides.clear()
         self._load_selected_category_style()
-        save_filter_config(self._filter_cfg.to_dict())
+        self._save_filter_config_now()
         self._regenerate_filter_preview()
 
     def _build_drop_simulator_subtab(self) -> QWidget:
@@ -1942,7 +1942,7 @@ class CharacterHubWidget(QWidget):
         preset = str(self.cmb_filter_strict.currentData() or "balanced")
         self._filter_cfg.apply_preset(preset)
         self._apply_filter_config_to_ui()
-        save_filter_config(self._filter_cfg.to_dict())
+        self._save_filter_config_now()
         self._regenerate_filter_preview()
 
     def _schedule_filter_sound_preview(self, sound_id: int = 1) -> None:
@@ -1989,8 +1989,11 @@ class CharacterHubWidget(QWidget):
         else:
             self._flush_filter_preview_and_save()
 
-    def _flush_filter_preview_and_save(self) -> None:
+    def _save_filter_config_now(self) -> None:
         save_filter_config(self._filter_cfg.to_dict(), character_name=self._active_filter_char)
+
+    def _flush_filter_preview_and_save(self) -> None:
+        self._save_filter_config_now()
         self._regenerate_filter_preview()
 
     def flush_pending_filter_save(self) -> None:
@@ -2015,7 +2018,7 @@ class CharacterHubWidget(QWidget):
                 setattr(self._filter_cfg, fname, val)
         finally:
             self._loading_filter_ui = False
-        save_filter_config(self._filter_cfg.to_dict())
+        self._save_filter_config_now()
         self._regenerate_filter_preview()
 
     def _import_extra_filter_rules(self) -> None:
@@ -2029,7 +2032,7 @@ class CharacterHubWidget(QWidget):
             raw, cleaned_notes = sanitize_legacy_poe2_filter_text(raw)
             ok, warns, cnt = validate_poe2_filter_text(raw)
             self._filter_cfg.extra_raw_rules = raw.strip()[:25000]
-            save_filter_config(self._filter_cfg.to_dict())
+            self._save_filter_config_now()
             self._regenerate_filter_preview()
             clean_msg = f" (Limpiado: {', '.join(cleaned_notes)})" if cleaned_notes else ""
             self.lbl_filter_status.setText(
@@ -2042,7 +2045,7 @@ class CharacterHubWidget(QWidget):
 
     def _clear_extra_filter_rules(self) -> None:
         self._filter_cfg.extra_raw_rules = ""
-        save_filter_config(self._filter_cfg.to_dict())
+        self._save_filter_config_now()
         self._regenerate_filter_preview()
         self.lbl_filter_status.setText("🗑️ Reglas extra eliminadas.")
 

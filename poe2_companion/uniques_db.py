@@ -12,6 +12,7 @@ import html as html_lib
 import json
 import re
 import threading
+import unicodedata
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -31,6 +32,26 @@ HEADERS_GZIP = {
 NON_CHANCEABLE_CLASSES = {
     "jewels", "relics", "life flasks", "mana flasks", "charms", "tablet", "waystones",
 }
+NON_CHANCEABLE_BASES = {
+    "ring", "garment", "diamond", "time-lost diamond", "timeless jewel",
+}
+SPECIAL_UNIQUE_OVERRIDES: dict[str, dict[str, Any]] = {
+    "original sin": {
+        "drop_source": "Jefe: Zarokh, the Temporal",
+        "drop_location": "Trial of the Sekhemas — Reliquia única de desafío (4.º Piso)",
+        "boss_exclusive": True,
+        "chanceable": False,
+    },
+}
+
+
+def _norm_unique_key(s: str) -> str:
+    txt = unicodedata.normalize("NFKD", s or "")
+    txt = "".join(ch for ch in txt if not unicodedata.combining(ch))
+    txt = txt.replace("\u2019", "'").replace("\u2018", "'").replace("`", "'")
+    txt = re.sub(r"\([^)]*\)", "", txt)
+    txt = re.sub(r"^(?:unique|único|unico):\s*", "", txt.strip(), flags=re.I)
+    return re.sub(r"\s+", " ", txt).strip().lower()
 
 PINNACLE_BOSS_SOURCES: list[tuple[str, str, str]] = [
     ("The_King_in_the_Mists", "Jefe: The King in the Mists", "Ritual — Audience with the King (Atlas)"),
@@ -229,6 +250,15 @@ class UniqueDatabase:
         for key, data in BUILTIN_POE2_1_0_UNIQUES.items():
             if key not in loaded:
                 loaded[key] = UniqueItemInfo.from_dict(data)
+        for nm_key, info in loaded.items():
+            if info.base_type.strip().lower() in NON_CHANCEABLE_BASES:
+                info.chanceable = False
+            ov = SPECIAL_UNIQUE_OVERRIDES.get(nm_key)
+            if ov:
+                info.drop_source = ov["drop_source"]
+                info.drop_location = ov["drop_location"]
+                info.boss_exclusive = bool(ov["boss_exclusive"])
+                info.chanceable = bool(ov["chanceable"])
         self._items = loaded
 
     def _save(self) -> None:
@@ -262,34 +292,47 @@ class UniqueDatabase:
         if raw_low in cache:
             return cache[raw_low]
 
-        # Quitar notas entre paréntesis como "Astramentis (BiS)" o prefijos
-        cleaned = re.sub(r"\([^)]*\)", "", raw).strip().lower()
-        cleaned = re.sub(r"^(?:unique|único|unico):\s*", "", cleaned).strip()
+        cleaned = _norm_unique_key(raw)
+        cleaned_no_apos = cleaned.replace("'", "")
         result: Optional[UniqueItemInfo] = None
         with self._lock:
             if cleaned in self._items:
                 result = self._items[cleaned]
             elif raw_low in self._items:
                 result = self._items[raw_low]
-            elif len(cleaned) >= 4:
+            else:
+                # Normalización de acentos, apóstrofes curvos/omitidos y singular/plural (ej. Lavianga's Spirit vs Spirits)
+                for k, v in self._items.items():
+                    kn = _norm_unique_key(k)
+                    kn_no_apos = kn.replace("'", "")
+                    if (
+                        kn == cleaned
+                        or kn_no_apos == cleaned_no_apos
+                        or (len(cleaned) >= 6 and (kn == cleaned + "s" or cleaned == kn + "s"))
+                        or (len(cleaned_no_apos) >= 6 and (kn_no_apos == cleaned_no_apos + "s" or cleaned_no_apos == kn_no_apos + "s"))
+                    ):
+                        result = v
+                        break
+            if result is None and len(cleaned) >= 4:
                 c_tokens = set(re.findall(r"[a-z0-9]+", cleaned))
                 best_match: Optional[tuple[int, UniqueItemInfo]] = None
                 for k, v in self._items.items():
-                    if cleaned == k:
+                    kn = _norm_unique_key(k)
+                    if cleaned == kn:
                         result = v
                         break
-                    k_tokens = set(re.findall(r"[a-z0-9]+", k))
+                    k_tokens = set(re.findall(r"[a-z0-9]+", kn))
                     matched = False
-                    if len(cleaned) >= 5 and cleaned in k and (
-                        c_tokens <= k_tokens or re.search(rf"(?<![a-z0-9]){re.escape(cleaned)}(?![a-z0-9])", k)
+                    if len(cleaned) >= 5 and cleaned in kn and (
+                        c_tokens <= k_tokens or re.search(rf"(?<![a-z0-9]){re.escape(cleaned)}(?![a-z0-9])", kn)
                     ):
                         matched = True
-                    elif len(k) >= 5 and k in cleaned and (
-                        k_tokens <= c_tokens or re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", cleaned)
+                    elif len(kn) >= 5 and kn in cleaned and (
+                        k_tokens <= c_tokens or re.search(rf"(?<![a-z0-9]){re.escape(kn)}(?![a-z0-9])", cleaned)
                     ):
                         matched = True
                     if matched:
-                        score = -1 if (c_tokens and c_tokens == k_tokens) else abs(len(k) - len(cleaned))
+                        score = -1 if (c_tokens and c_tokens == k_tokens) else abs(len(kn) - len(cleaned))
                         if best_match is None or score < best_match[0]:
                             best_match = (score, v)
                 if result is None and best_match is not None:
@@ -334,7 +377,11 @@ class UniqueDatabase:
                     mods.append(cm[:95])
 
             loc = f"Cualquier zona o mapa (Nv. ≥ {req_lvl})" if req_lvl > 0 else "Cualquier zona o mapa"
-            chanceable = item_class.strip().lower() not in NON_CHANCEABLE_CLASSES and bool(base_type)
+            chanceable = (
+                item_class.strip().lower() not in NON_CHANCEABLE_CLASSES
+                and base_type.strip().lower() not in NON_CHANCEABLE_BASES
+                and bool(base_type)
+            )
             parsed[uname.lower()] = UniqueItemInfo(
                 name=uname,
                 base_type=base_type,
@@ -372,9 +419,20 @@ class UniqueDatabase:
         if len(parsed) >= 100:
             for bk, bv in BUILTIN_POE2_1_0_UNIQUES.items():
                 if bk not in parsed:
-                    parsed[bk] = bv
+                    parsed[bk] = UniqueItemInfo.from_dict(bv)
+            for nm_key, info in parsed.items():
+                if info.base_type.strip().lower() in NON_CHANCEABLE_BASES:
+                    info.chanceable = False
+                ov = SPECIAL_UNIQUE_OVERRIDES.get(nm_key)
+                if ov:
+                    info.drop_source = ov["drop_source"]
+                    info.drop_location = ov["drop_location"]
+                    info.boss_exclusive = bool(ov["boss_exclusive"])
+                    info.chanceable = bool(ov["chanceable"])
             with self._lock:
                 self._items = parsed
+                if hasattr(self, "_lookup_cache"):
+                    self._lookup_cache.clear()
                 self._save()
         return len(parsed)
 
@@ -403,6 +461,8 @@ class UniqueDatabase:
         base_type = html_lib.unescape(m_bt.group(1)).strip() if m_bt else ""
         if not base_type:
             return None
+        m_cls = re.search(r'<div[^>]*class=["\'][^"\']*itemHeader[^"\']*["\'][^>]*>.*?<div>([^<]{2,40})</div>', h, re.S | re.I)
+        item_class = html_lib.unescape(m_cls.group(1)).strip() if m_cls else ""
         boss_src = "Drop Global (Campaña y Mapas)"
         boss_loc = "Cualquier zona o mapa"
         is_boss = False
@@ -414,17 +474,25 @@ class UniqueDatabase:
                 boss_loc = b_loc
                 is_boss = True
                 break
+        is_chanceable = (
+            (not is_boss)
+            and (item_class.strip().lower() not in NON_CHANCEABLE_CLASSES)
+            and (base_type.strip().lower() not in NON_CHANCEABLE_BASES)
+        )
         info = UniqueItemInfo(
             name=clean,
             base_type=base_type,
+            item_class=item_class,
             slug=f"/us/{matched_slug}",
             drop_source=boss_src,
             drop_location=boss_loc,
             boss_exclusive=is_boss,
-            chanceable=(not is_boss),
+            chanceable=is_chanceable,
         )
         with self._lock:
             self._items[clean.lower()] = info
+            if hasattr(self, "_lookup_cache"):
+                self._lookup_cache.clear()
             try:
                 self._save()
             except Exception:
@@ -611,7 +679,7 @@ def build_unique_hunting_guide(
         chance_odds_text = "0% — nunca sale tirando Orb of Chance sobre una base blanca."
         chance_notes.append(f"Solo cae derrotando a: {info.drop_source}.")
         chance_notes.append("No gastes Orbs of Chance en bases blancas de este ítem.")
-    elif cls_low in NON_CHANCEABLE_CLASSES or not info.chanceable:
+    elif cls_low in NON_CHANCEABLE_CLASSES or base_low in NON_CHANCEABLE_BASES or not info.chanceable:
         chance_status = "no"
         chance_title = f"❌ NO sirve Orb of Chance ({info.item_class or 'tipo no chanceable'})"
         chance_odds_text = "0% — en PoE 2 los Frascos, Joyas, Charms y Reliquias no aceptan Orb of Chance."

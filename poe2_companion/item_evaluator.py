@@ -40,6 +40,10 @@ SPANISH_CLASS_TO_ENGLISH: dict[str, str] = {
     "guantes": "gloves",
     "botas": "boots",
     "escudos": "shields",
+    "escudos de torre": "tower shields",
+    "escudos de blasón": "crest shields",
+    "escudos de blason": "crest shields",
+    "adargas": "targes",
     "rodelas": "bucklers",
     "focos": "foci",
     "carcajes": "quivers",
@@ -73,6 +77,9 @@ ITEM_CLASS_TO_TRADE_CATEGORY: dict[str, str] = {
     "gloves": "armour.gloves",
     "boots": "armour.boots",
     "shields": "armour.shield",
+    "tower shields": "armour.shield",
+    "crest shields": "armour.shield",
+    "targes": "armour.shield",
     "bucklers": "armour.buckler",
     "foci": "armour.focus",
     "quivers": "armour.quiver",
@@ -82,7 +89,7 @@ ITEM_CLASS_TO_TRADE_CATEGORY: dict[str, str] = {
     "jewels": "jewel",
     "life flasks": "flask.life",
     "mana flasks": "flask.mana",
-    "charms": "flask",
+    "charms": "",
 }
 
 WEAPON_CLASSES = {
@@ -123,6 +130,9 @@ ARMOUR_CLASSES = {
     "gloves",
     "boots",
     "shields",
+    "tower shields",
+    "crest shields",
+    "targes",
     "bucklers",
     "foci",
 }
@@ -194,6 +204,7 @@ class DetailedItem:
     aps: float = 0.0
     weapon_crit: float = 0.0
     mod_lines: list[str] = field(default_factory=list)
+    explicit_mod_lines: list[str] = field(default_factory=list)
     stats_extracted: dict[str, float] = field(default_factory=dict)
     raw_text: str = ""
     chaos_dps: float = 0.0
@@ -296,6 +307,15 @@ def parse_detailed_clipboard_item(clipboard_text: str) -> Optional[DetailedItem]
     base_type = title_lines[1] if len(title_lines) >= 2 else (title_lines[0] if title_lines else "")
 
     norm_class = SPANISH_CLASS_TO_ENGLISH.get(item_class.lower(), item_class.lower())
+    # Desambiguar 'Talismanes' en español: en PoE 2 puede ser Charm de cinturón o arma 2H Talisman
+    if norm_class == "talismans":
+        low_txt = txt.lower()
+        is_charm_like = (
+            ("ranuras de talism" in low_txt or "cargas" in low_txt or "charges" in low_txt or "used when" in low_txt)
+            and ("physical damage:" not in low_txt and "daño físico:" not in low_txt and "attacks per second:" not in low_txt)
+        )
+        if is_charm_like:
+            norm_class = "charms"
     if not norm_class:
         norm_class = _infer_item_class_from_title(f"{name} {base_type}")
     else:
@@ -455,6 +475,7 @@ def parse_detailed_clipboard_item(clipboard_text: str) -> Optional[DetailedItem]
     )
 
     affixes: list[ItemAffixInfo] = []
+    explicit_mod_lines: list[str] = []
     has_adv_info = False
 
     for blk in blocks[1:]:
@@ -481,9 +502,12 @@ def parse_detailed_clipboard_item(clipboard_text: str) -> Optional[DetailedItem]
                 continue
             if any(ln_low.startswith(p) for p in meta_prefixes):
                 continue
+            is_non_explicit = any(tag in ln_low for tag in ("(implicit)", "(enchant)", "(rune)"))
             clean_mod = _normalize_mod_line(ln)
             if len(clean_mod) >= 4:
                 mod_lines.append(clean_mod)
+                if not is_non_explicit:
+                    explicit_mod_lines.append(clean_mod)
                 if active_hdr is not None:
                     h_kind, h_name, h_tier, h_frac, h_desc = active_hdr
                     affixes.append(
@@ -500,7 +524,8 @@ def parse_detailed_clipboard_item(clipboard_text: str) -> Optional[DetailedItem]
 
     stats = _extract_semantic_stats(mod_lines)
     if header_spirit > 0:
-        stats["spirit"] = stats.get("spirit", 0.0) + float(header_spirit)
+        cur_sp = stats.get("spirit", 0.0)
+        stats["spirit"] = max(cur_sp, float(header_spirit)) if cur_sp > 0 else float(header_spirit)
 
     cap = 0
     if not unidentified and rarity in ("Rare", "Magic"):
@@ -529,10 +554,7 @@ def parse_detailed_clipboard_item(clipboard_text: str) -> Optional[DetailedItem]
             prefix_count = min(cap, prefix_count)
             suffix_count = min(cap, suffix_count)
     elif cap > 0:
-        for ml in mod_lines:
-            ml_low = ml.lower()
-            if any(tag in ml_low for tag in ("(implicit)", "(enchant)", "(rune)")):
-                continue
+        for ml in explicit_mod_lines:
             side = classify_mod_affix_side(ml)
             if side == "prefix":
                 if prefix_count < cap:
@@ -568,6 +590,7 @@ def parse_detailed_clipboard_item(clipboard_text: str) -> Optional[DetailedItem]
         aps=aps,
         weapon_crit=w_crit,
         mod_lines=mod_lines,
+        explicit_mod_lines=explicit_mod_lines,
         stats_extracted=stats,
         raw_text=txt,
         affixes=affixes,
@@ -741,8 +764,11 @@ def compute_character_global_stats(
             continue
         totals["equipped_count"] += 1.0
         st = dict(entry.get("stats") or {})
+        hdr_es = float(entry.get("energy_shield", 0.0) or 0.0)
+        if hdr_es > 0 and "es_flat" in st:
+            st["es_flat"] = 0.0
         _accumulate_stats_into(totals, st)
-        totals["es"] += float(entry.get("energy_shield", 0.0) or 0.0)
+        totals["es"] += hdr_es
     return totals
 
 
@@ -989,7 +1015,8 @@ def parse_ocr_tooltip_item(ocr_lines: list[str]) -> Optional[DetailedItem]:
         es = _extract_int(r"^(?:Energy Shield|Escudo de energía):?[ \t]+(\d[\d,.]*)(?!\s*%)", raw_join, multiline=True)
     header_spirit = _extract_int(r"^(?:Spirit|Espíritu|Espiritu):?[ \t]+(\d[\d,.]*)(?!\s*%)", raw_join, multiline=True)
     if header_spirit > 0:
-        stats["spirit"] = stats.get("spirit", 0.0) + float(header_spirit)
+        cur_sp = stats.get("spirit", 0.0)
+        stats["spirit"] = max(cur_sp, float(header_spirit)) if cur_sp > 0 else float(header_spirit)
 
     if _has_impossible_ocr_values(stats, armour, evasion, es):
         return None
@@ -1101,8 +1128,13 @@ def _extract_semantic_stats(mod_lines: list[str]) -> dict[str, float]:
             continue
         low = ln.lower()
 
-        # Ignorar modificadores que aplican a esbirros, enemigos, aliados o tótems (no al jugador).
-        if _NON_PLAYER_MOD_RE.search(low):
+        # Ignorar modificadores que aplican a esbirros, enemigos, aliados o tótems (no al jugador),
+        # salvo '+N to Level of all Minion Skills' que SÍ escala el ítem para builds de minions.
+        is_gem_level_line = (
+            "level of all" in low
+            or "nivel de todas las habilidades" in low
+        )
+        if not is_gem_level_line and _NON_PLAYER_MOD_RE.search(low):
             continue
 
         def _signed(sign_s: str, num_s: str) -> float:
@@ -1277,7 +1309,7 @@ def _extract_semantic_stats(mod_lines: list[str]) -> dict[str, float]:
             add("spell_or_ele_pct", v)
             continue
 
-        m = re.search(r"\+(\d+)\s+(?:to level of all\s+([a-z ]*?)\s*skills|al nivel de todas las habilidades(?:\s+de\s+([a-záéíóú ]+))?)", low)
+        m = re.search(r"\+(\d+)\s+(?:to level of all\s+([a-z ]*?)\s*skills|al nivel de todas las habilidades(?:\s+(?:de\s+)?([a-záéíóú ]+))?)", low)
         if m:
             lvl_v = float(m.group(1))
             kind = (m.group(2) or m.group(3) or "all").strip()
@@ -2165,7 +2197,7 @@ def infer_equipment_slot_family(item: DetailedItem) -> str:
         return "helmet"
     if cls_low == "body armours":
         return "chest"
-    if cls_low in ("shields", "bucklers", "foci", "quivers"):
+    if cls_low in ("shields", "tower shields", "crest shields", "targes", "bucklers", "foci", "quivers"):
         return "offhand"
     if cls_low in WEAPON_CLASSES or item.is_weapon:
         return "weapon"

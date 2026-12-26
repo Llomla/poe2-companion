@@ -367,8 +367,9 @@ class CustomFilterRule:
             conds.append(f'Class == "{self.item_class.replace(chr(34), "")}"')
         if self.base_types:
             conds.append(f"BaseType == {_quote_list(self.base_types)}")
-        if self.rarity and self.rarity_op in (">=", "==", "<="):
-            conds.append(f"Rarity {self.rarity_op} {self.rarity}")
+        if self.rarity:
+            r_op = self.rarity_op if self.rarity_op in (">=", "==", "<=", "=", "!=", ">", "<") else "=="
+            conds.append(f"Rarity {r_op} {self.rarity}")
         if self.min_ilvl > 0:
             conds.append(f"ItemLevel >= {self.min_ilvl}")
         if self.min_area_level > 0:
@@ -384,7 +385,7 @@ class CustomFilterRule:
         if not conds:
             return []
 
-        act = self.action if self.action in ("Show", "Hide", "Minimal") else "Show"
+        act = self.action if self.action in ("Show", "Hide") else "Show"
         out: list[str] = []
         if act == "Hide":
             _emit_rule(
@@ -929,7 +930,8 @@ def generate_poe2_loot_filter(
             "Show",
             [
                 'Class == "Uncut Skill Gems" "Uncut Spirit Gems" "Uncut Support Gems"',
-                'BaseType == "Uncut Skill Gem (Level 20)" "Uncut Spirit Gem (Level 20)" "Uncut Skill Gem (Level 19)" "Uncut Spirit Gem (Level 19)"',
+                'BaseType == "Uncut Skill Gem" "Uncut Spirit Gem"',
+                "ItemLevel >= 19",
             ],
             style_tuple=st_gh,
             font_size=f_gh,
@@ -1049,7 +1051,8 @@ def generate_poe2_loot_filter(
             "Show",
             [
                 'Class == "Body Armours" "Helmets" "Gloves" "Boots" "Daggers" "Two Hand Maces" "One Hand Maces" "Bows" "Crossbows" "Wands" "Sceptres" "Quarterstaves" "Staves" "Spears" "Foci"',
-                "Rarity Magic Rare",
+                "Rarity >= Magic",
+                "Rarity <= Rare",
                 f"UnidentifiedItemTier >= {cfg.min_unid_tier}",
             ],
             style_tuple=st_rt,
@@ -1094,7 +1097,7 @@ def generate_poe2_loot_filter(
             [
                 'Class == "Life Flasks" "Mana Flasks"',
                 'BaseType == "Ultimate Life Flask" "Ultimate Mana Flask"',
-                "Rarity Normal Magic Rare",
+                "Rarity <= Rare",
             ],
             font_size=32,
         )
@@ -1287,6 +1290,18 @@ def validate_poe2_filter_text(text: str) -> tuple[bool, list[str], int]:
                     warnings.append(
                         f"Línea {idx}: Class no válida en PoE 2 ('{cls_name}')."
                     )
+        elif kw == "Rarity":
+            valid_rarities = {"Normal", "Magic", "Rare", "Unique"}
+            valid_ops = {"=", "==", "!=", "<", "<=", ">", ">="}
+            args = parts[1:]
+            if len(args) == 1 and args[0] in valid_rarities:
+                pass
+            elif len(args) == 2 and args[0] in valid_ops and args[1] in valid_rarities:
+                pass
+            else:
+                warnings.append(
+                    f"Línea {idx}: sintaxis Rarity inválida en PoE 2 ('{s}') — usa un solo valor con operador (ej. 'Rarity <= Rare')."
+                )
         elif kw == "SetFontSize":
             try:
                 fv = int(parts[1])

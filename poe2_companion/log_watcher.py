@@ -88,11 +88,11 @@ RE_PLAYER_DEATH_ES = re.compile(
     re.IGNORECASE,
 )
 RE_TRADE_WHISPER = re.compile(
-    r"@From\s+(?:<[^>]+>\s*)?(?P<buyer>[^:\r\n]+):\s*Hi,\s*I would like to buy your\s+(?P<item>.+?)\s+listed for\s+(?P<price>[0-9.,]+\s+[a-zA-Z' -]+)\s+in\s+[^(\r\n]+(?:\(stash tab \"(?P<tab>[^\"]+)\";\s*position:\s*left\s*(?P<left>\d+),\s*top\s*(?P<top>\d+)\))?",
+    r"(?:@From|@Desde)\s+(?:<[^>]+>\s*)?(?P<buyer>[^:\r\n]+):\s*Hi,\s*I would like to buy your\s+(?P<item>.+?)\s+listed for\s+(?P<price>[0-9.,]+\s+[a-zA-Z' -]+)\s+in\s+[^(\r\n]+(?:\(stash tab \"(?P<tab>[^\"]+)\";\s*position:\s*left\s*(?P<left>\d+),\s*top\s*(?P<top>\d+)\))?",
     re.IGNORECASE,
 )
 RE_TRADE_WHISPER_ES = re.compile(
-    r"@Desde\s+(?:<[^>]+>\s*)?(?P<buyer>[^:\r\n]+):\s*Hola,\s*me gustar[íi]a comprar tu\s+(?P<item>.+?)\s+listad[oa] por\s+(?P<price>[0-9.,]+\s+[a-zA-Záéíóú' -]+)\s+en\s+[^(\r\n]+(?:\((?:pesta[ñn]a(?: de alijo)?|stash tab)\s+\"(?P<tab>[^\"]+)\";\s*(?:posici[óo]n|position):\s*(?:izquierda|left)\s*(?P<left>\d+),\s*(?:arriba|top)\s*(?P<top>\d+)\))?",
+    r"(?:@Desde|@From)\s+(?:<[^>]+>\s*)?(?P<buyer>[^:\r\n]+):\s*Hola,\s*me gustar[íi]a comprar tu\s+(?P<item>.+?)\s+listad[oa] por\s+(?P<price>[0-9.,]+\s+[a-zA-Záéíóú' -]+)\s+en\s+[^(\r\n]+(?:\((?:pesta[ñn]a(?: de alijo)?|stash tab)\s+\"(?P<tab>[^\"]+)\";\s*(?:posici[óo]n|position):\s*(?:izquierda|left)\s*(?P<left>\d+),\s*(?:arriba|top)\s*(?P<top>\d+)\))?",
     re.IGNORECASE,
 )
 
@@ -177,7 +177,7 @@ def parse_log_line(line: str) -> Optional[LogEvent]:
         tok in line
         for tok in (
             "level", "Level", "nivel", "Nivel", "alcanzado",
-            "entered", "entrado", "LoadingScreen", "Scene",
+            "entered", "entrado", "LOADING SCREEN", "LoadingScreen", "SCENE", "Scene",
             "Generating", "Generando",
             "allocated", "asignado", "desasignado",
             "Passive Skill", "slain", "asesinado", "muerto",
@@ -334,6 +334,19 @@ def scan_recent_history(
     if truncated_head and raw_lines:
         raw_lines = raw_lines[1:]
     other_players: set[str] = {str(x).strip().lower() for x in (ignored_characters or set()) if str(x).strip()}
+    # Detectar auto-susurros (@To X y @From X con el mismo mensaje) para no bloquear al propio personaje
+    to_msgs: set[tuple[str, str]] = set()
+    from_msgs: set[tuple[str, str]] = set()
+    for line in raw_lines:
+        m_wh = RE_WHISPER_PEER.search(line)
+        if m_wh and ":" in line:
+            peer = m_wh.group("name").strip().lower()
+            msg_body = line.split(":", 1)[1].strip().lower()
+            if "@To " in line or "@Para " in line:
+                to_msgs.add((peer, msg_body))
+            elif "@From " in line or "@Desde " in line:
+                from_msgs.add((peer, msg_body))
+    self_whisper_peers = {p for (p, m) in (to_msgs & from_msgs)}
     for line in raw_lines:
         m_other = RE_OTHER_PLAYER_AREA.search(line)
         if m_other and not any(tok in line for tok in ("@From ", "@To ", "@Desde ", "@Para ", "] #", "] $", "] %", "] &")):
@@ -341,7 +354,7 @@ def scan_recent_history(
         m_wh = RE_WHISPER_PEER.search(line)
         if m_wh:
             peer = m_wh.group("name").strip().lower()
-            if peer:
+            if peer and peer not in self_whisper_peers:
                 other_players.add(peer)
 
     # Estado temporal global en caso de que haya eventos de zona antes/después de un level up

@@ -873,8 +873,8 @@ class MarketAttributeSearchTests(unittest.TestCase):
         self.assertIn("Buscar por Atributos", main)
         self.assertIn("Atributos priorizados por la build", main)
         self.assertNotIn("Escribe un único en inglés", main)
-        # El único uso permitido de search_unique_market( es para entradas 'unique:' en Watchlist batch.
-        self.assertEqual(main.count("search_unique_market("), 1)
+        # Los únicos usos permitidos de search_unique_market( son live+fallback para entradas 'unique:' en Watchlist batch.
+        self.assertEqual(main.count("search_unique_market("), 2)
         self.assertIn('startswith("unique:")', main)
 
     def test_visible_strings_have_no_mojibake(self) -> None:
@@ -6472,6 +6472,62 @@ Item Level: 80
                 loaded_s = st.load_settings()
             self.assertEqual(loaded_s["selected_league"], "TestLeagueBak")
             self.assertIn("TestLeagueBak", bak.read_text(encoding="utf-8"))
+
+    def test_v215_market_price_shows_real_listing_currency_without_exalted_decimals(self) -> None:
+        from unittest.mock import patch
+        from poe2_companion.economy_cache import InstantPriceQuote, Poe2EconomyCache
+        from poe2_companion.trade_api import (
+            Poe2TradeClient,
+            SpecialMarketItem,
+            TradeListing,
+            TradeSearchResult,
+            _analyze_prices_with_fixer_detection,
+        )
+
+        rates = {"divine": 100.0, "chaos": 10.0, "exalted": 1.0}
+        # 1) Listados mayormente en Chaos -> mostrar en Chaos (NO Exalted con coma)
+        chaos_listings = [
+            TradeListing("X", "Base", amt, "chaos", "~price", 70, False, False, "a", "1m", equiv_exalted=amt * 10.0)
+            for amt in (3, 3, 4, 4)
+        ]
+        min_l, med_l, _w = _analyze_prices_with_fixer_detection(chaos_listings, rates)
+        self.assertEqual(min_l, "3 Chaos")
+        self.assertIn("Chaos", med_l)
+        self.assertNotIn("Exalted", med_l)
+        self.assertNotIn(".", med_l)
+
+        # 2) Listados mayormente en Exalted -> entero limpio sin decimales
+        ex_listings = [
+            TradeListing("Y", "Base", amt, "exalted", "~price", 70, False, False, "b", "1m", equiv_exalted=float(amt))
+            for amt in (10, 10, 12)
+        ]
+        _min_e, med_e, _we = _analyze_prices_with_fixer_detection(ex_listings, rates)
+        self.assertEqual(med_e, "~10 Exalted")
+
+        # 3) allow_instant_cache=False consulta Trade2 en vivo y adjunta sparkline de poe.ninja si existe
+        ec = Poe2EconomyCache(ttl_sec=600.0)
+        ec.store_quotes(
+            "LiveLg",
+            rates,
+            {"orb of annulment": InstantPriceQuote("Orb of Annulment", "Currency", 50.0, 0.5, sparkline_points=[1.0, 2.0, 3.0])},
+            now_ts=9_999_999_999.0,
+        )
+        client = Poe2TradeClient()
+        client.economy_cache = ec
+        live_res = TradeSearchResult(
+            item_query="Orb of Annulment", league="LiveLg", query_id="q1", total_found=10,
+            trade_url="https://example.test", min_price_label="3 Chaos", median_price_label="~3 Chaos",
+        )
+        with patch.object(client, "_run_search_and_fetch", return_value=live_res) as mock_live:
+            out = client.search_special_item_market(
+                SpecialMarketItem(kind="currency_or_misc", name="", base_type="Orb of Annulment"),
+                league="LiveLg",
+                allow_instant_cache=False,
+            )
+            mock_live.assert_called_once()
+        self.assertEqual(out.min_price_label, "3 Chaos")
+        self.assertEqual(out.median_price_label, "~3 Chaos")
+        self.assertEqual(out.sparkline_points, [1.0, 2.0, 3.0])
 
 
 if __name__ == "__main__":

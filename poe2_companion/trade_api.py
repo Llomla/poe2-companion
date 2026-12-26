@@ -1021,6 +1021,7 @@ class Poe2TradeClient:
         online_option: str = "online",
         corrupted_filter: str = "any",
         max_fetch: int = 10,
+        allow_instant_cache: bool = True,
     ) -> TradeSearchResult:
         """Busca en Trade2 ítems únicos y misceláneos (Djinn Barya, Ultimatum, Uncut Gems, Waystones, Currency)."""
         if special.kind == "unique":
@@ -1028,7 +1029,7 @@ class Poe2TradeClient:
                 special.unidentified
                 and (not special.name or special.name.strip().lower() == (special.base_type or "").strip().lower())
             )
-            return self.search_unique_market(
+            res_u = self.search_unique_market(
                 item_name="" if is_unid_base_only else special.name,
                 league=league,
                 online_option=online_option,
@@ -1036,7 +1037,13 @@ class Poe2TradeClient:
                 base_type_only=special.base_type if is_unid_base_only else "",
                 fallback_base_type=special.base_type,
                 max_fetch=max_fetch,
+                allow_instant_cache=allow_instant_cache,
             )
+            if not allow_instant_cache and not res_u.sparkline_points and not is_unid_base_only and special.name:
+                cached_u = self.economy_cache.lookup_instant_unique_price(special.name, league, allow_fetch=False)
+                if cached_u is not None and cached_u.sparkline_points:
+                    res_u.sparkline_points = list(cached_u.sparkline_points)
+            return res_u
 
         if special.kind == "area_level_key":
             attempts: list[int] = []
@@ -1197,8 +1204,8 @@ class Poe2TradeClient:
             )
 
         # currency_or_misc: Currency, Omens, Essences, Runes, Soul Cores, Tablets, Relics, Pinnacle Keys
-        # Primero probar caché instantánea poe.ninja (evita HTTP 429 en Trade2 y da tendencia 7d + volumen)
-        if corrupted_filter == "any" and special.base_type:
+        # Primero probar caché instantánea poe.ninja solo cuando allow_instant_cache=True
+        if allow_instant_cache and corrupted_filter == "any" and special.base_type:
             quote = self.economy_cache.lookup_instant_price(special.base_type, league, allow_fetch=False)
             if quote is None:
                 # Si la caché local aún no existe para esta liga, intentar refrescarla una sola vez
@@ -1233,7 +1240,7 @@ class Poe2TradeClient:
         }
         if corrupted_filter in ("true", "false"):
             q_obj["filters"] = {"misc_filters": {"filters": {"corrupted": {"option": corrupted_filter}}}}
-        return self._run_search_and_fetch(
+        res_m = self._run_search_and_fetch(
             label=special.display_label,
             league=league,
             payload={"query": q_obj, "sort": {"price": "asc"}},
@@ -1242,6 +1249,11 @@ class Poe2TradeClient:
             filters_summary=f"Misc/Currency: {special.base_type}",
             max_fetch=max_fetch,
         )
+        if not allow_instant_cache and not res_m.sparkline_points and special.base_type:
+            cached_m = self.economy_cache.lookup_instant_price(special.base_type, league, allow_fetch=False)
+            if cached_m is not None and cached_m.sparkline_points:
+                res_m.sparkline_points = list(cached_m.sparkline_points)
+        return res_m
 
     # --------------------------------------------------------------------------
     # BÚSQUEDA POR ATRIBUTOS (como el mercado de PoE: sin nombre/base del objeto)
@@ -1840,15 +1852,28 @@ def _analyze_prices_with_fixer_detection(
     med_ex = statistics.median(l.equiv_exalted for l in clean_pool)
     div_rate = rates.get("divine", 120.0)
 
-    if med_ex >= div_rate * 0.9 and div_rate > 0:
+    # Priorizar siempre la moneda REAL en la que está publicado el ítem (ej. "3 Chaos", "10 Exalted", "2 Divine")
+    # en vez de traducirlo todo a Exalted con decimales.
+    dom_curr, dom_cnt = Counter(l.price_currency.lower() for l in clean_pool).most_common(1)[0]
+    if dom_cnt >= len(clean_pool) / 2.0:
+        dom_vals = [l.price_amount for l in clean_pool if l.price_currency.lower() == dom_curr]
+        mv = statistics.median(dom_vals)
+        if float(mv).is_integer():
+            mv_fmt: int | float = int(mv)
+        elif dom_curr == "divine":
+            mv_fmt = round(mv, 1)
+        elif mv >= 1.0:
+            mv_fmt = int(round(mv))
+        else:
+            mv_fmt = round(mv, 1)
+        med_label = f"~{mv_fmt} {CURRENCY_NAMES.get(dom_curr, dom_curr)}"
+    elif med_ex >= div_rate * 0.9 and div_rate > 0:
         div_val = round(med_ex / div_rate, 1)
-        med_label = f"~{div_val} Divine ({int(round(med_ex))} Ex)"
+        div_fmt: int | float = int(div_val) if float(div_val).is_integer() else div_val
+        med_label = f"~{div_fmt} Divine"
     elif med_ex >= 1.0:
-        ex_fmt = int(round(med_ex)) if med_ex >= 5 else round(med_ex, 1)
-        med_label = f"~{ex_fmt} Exalted"
+        med_label = f"~{int(round(med_ex))} Exalted"
     else:
-        # Si vale menos de 1 Exalted, mostrar en la moneda dominante
-        dom_curr = Counter(l.price_currency.lower() for l in clean_pool).most_common(1)[0][0]
         dom_vals = [l.price_amount for l in clean_pool if l.price_currency.lower() == dom_curr]
         mv = statistics.median(dom_vals)
         mv_fmt = int(mv) if float(mv).is_integer() else round(mv, 1)

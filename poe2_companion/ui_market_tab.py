@@ -731,12 +731,22 @@ class MarketTabMixin:
                     try:
                         if q.lower().startswith("unique:"):
                             unm = q.split(":", 1)[1].strip()
-                            res = self.trade_client.search_unique_market(
-                                unique_name=unm,
-                                league=league,
-                                online_option=online_opt,
-                                max_fetch=5,
-                            )
+                            try:
+                                res = self.trade_client.search_unique_market(
+                                    item_name=unm,
+                                    league=league,
+                                    online_option=online_opt,
+                                    max_fetch=5,
+                                    allow_instant_cache=False,
+                                )
+                            except Exception:
+                                res = self.trade_client.search_unique_market(
+                                    item_name=unm,
+                                    league=league,
+                                    online_option=online_opt,
+                                    max_fetch=5,
+                                    allow_instant_cache=True,
+                                )
                         else:
                             res = self.trade_client.search_by_attributes(
                                 query_text=q,
@@ -1274,12 +1284,22 @@ class MarketTabMixin:
         def task() -> None:
             try:
                 if special_item is not None:
-                    res = self.trade_client.search_special_item_market(
-                        special=special_item,
-                        league=league,
-                        online_option=online_opt,
-                        corrupted_filter=corrupted_opt,
-                    )
+                    try:
+                        res = self.trade_client.search_special_item_market(
+                            special=special_item,
+                            league=league,
+                            online_option=online_opt,
+                            corrupted_filter=corrupted_opt,
+                            allow_instant_cache=False,
+                        )
+                    except Exception:
+                        res = self.trade_client.search_special_item_market(
+                            special=special_item,
+                            league=league,
+                            online_option=online_opt,
+                            corrupted_filter=corrupted_opt,
+                            allow_instant_cache=True,
+                        )
                 elif attribute_query:
                     # El mercado de PoE busca por atributos, no por nombre/base del objeto.
                     res = self.trade_client.search_by_attributes(
@@ -1312,12 +1332,22 @@ class MarketTabMixin:
                         rarity="Unique",
                         unidentified=bool(base_type_only and not item_name),
                     )
-                    res = self.trade_client.search_special_item_market(
-                        special=sp_u,
-                        league=league,
-                        online_option=online_opt,
-                        corrupted_filter=corrupted_opt,
-                    )
+                    try:
+                        res = self.trade_client.search_special_item_market(
+                            special=sp_u,
+                            league=league,
+                            online_option=online_opt,
+                            corrupted_filter=corrupted_opt,
+                            allow_instant_cache=False,
+                        )
+                    except Exception:
+                        res = self.trade_client.search_special_item_market(
+                            special=sp_u,
+                            league=league,
+                            online_option=online_opt,
+                            corrupted_filter=corrupted_opt,
+                            allow_instant_cache=True,
+                        )
                 else:
                     raise ValueError("Escribe al menos un atributo válido (ej.: spirit>=20 spell_gems>=2 all_attr>=10).")
                 if not self._shutting_down:

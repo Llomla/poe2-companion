@@ -88,7 +88,7 @@ from .models import BuildGuide, CharacterState
 from .storage import load_crafting_projects, save_crafting_projects
 from .theme import APP_STYLESHEET
 from .ui_text_utils import _clear_layout
-from .uniques_db import build_unique_hunting_guide, get_unique_db
+from .uniques_db import get_unique_db
 
 
 def render_material_icon(mat: CraftingMaterial, size: int = 40) -> QPixmap:
@@ -838,7 +838,6 @@ class CraftingSimulatorWidget(QWidget):
         self.sub_tabs.addTab(self._build_guide_for_build_tab(), "🎯 Cómo Craftear para mi Build")
         self.sub_tabs.addTab(self._build_perfect_item_builder_tab(), "✨ Armar Ítem Perfecto")
         self.sub_tabs.addTab(self._build_reforge_tab(), "🔥 Reforjas (3→1) && ♻️ Desguace")
-        self.sub_tabs.addTab(self._build_unique_hunting_tab(), "🎯 Guía de Únicos")
         root.addWidget(self.sub_tabs, 1)
 
     # ------------------------------------------------------------------
@@ -1316,8 +1315,6 @@ class CraftingSimulatorWidget(QWidget):
     def refresh_build_context(self) -> None:
         self._render_build_crafting_plan()
         self._refresh_instill_notables()
-        if hasattr(self, "lst_hunt_build_uniques"):
-            self._refresh_unique_hunt_lists()
         build = self.get_active_build() if self.get_active_build else None
         bid = str(build.id) if build is not None else ""
         if not self._active_target_groups or bid != getattr(self, "_last_target_build_id", ""):
@@ -2122,38 +2119,60 @@ class CraftingSimulatorWidget(QWidget):
         cl.setContentsMargins(10, 8, 10, 8)
         cl.setSpacing(6)
 
-        cl.addWidget(QLabel("<b>Base:</b>"), 0, 0)
-        self.cmb_perf_base = QComboBox()
-        for bid, bspec in ITEM_BASES.items():
-            if bspec.slot_family == "waystone":
-                continue
-            self.cmb_perf_base.addItem(bspec.label_es, bid)
-        self.cmb_perf_base.currentIndexChanged.connect(self._rebuild_perfect_mod_lists)
-        cl.addWidget(self.cmb_perf_base, 0, 1, 1, 2)
+        cl.addWidget(QLabel("<b>Categoría:</b>"), 0, 0)
+        self.cmb_perf_category = QComboBox()
+        for cat_lbl, cat_key in (
+            ("Todas las categorías", "all"),
+            ("Amuletos", "amulet"),
+            ("Anillos", "ring"),
+            ("Armas Cuerpo a Cuerpo", "weapon_melee"),
+            ("Arcos / Ballestas", "weapon_bow"),
+            ("Carcaj (Quivers)", "quiver"),
+            ("Varitas / Cetros", "weapon_caster"),
+            ("Focos (Offhand)", "focus"),
+            ("Pecheras / Escudos", "armour"),
+            ("Cascos", "helmet"),
+            ("Guantes", "gloves"),
+            ("Botas", "boots"),
+            ("Cinturones", "belt"),
+        ):
+            self.cmb_perf_category.addItem(cat_lbl, cat_key)
+        self.cmb_perf_category.currentIndexChanged.connect(lambda _=0: self._populate_perfect_base_combo())
+        cl.addWidget(self.cmb_perf_category, 0, 1, 1, 2)
 
-        cl.addWidget(QLabel("<b>Tier objetivo:</b>"), 1, 0)
+        cl.addWidget(QLabel("<b>Base:</b>"), 1, 0)
+        self.cmb_perf_base = QComboBox()
+        self.cmb_perf_base.currentIndexChanged.connect(self._rebuild_perfect_mod_lists)
+        cl.addWidget(self.cmb_perf_base, 1, 1, 1, 2)
+
+        self.lbl_perf_base_implicit = QLabel("")
+        self.lbl_perf_base_implicit.setWordWrap(True)
+        self.lbl_perf_base_implicit.setStyleSheet("color:#e5c07b; font-size:10.5px; padding:1px 2px;")
+        cl.addWidget(self.lbl_perf_base_implicit, 2, 0, 1, 3)
+
+        cl.addWidget(QLabel("<b>Tier objetivo:</b>"), 3, 0)
         self.cmb_perf_tier = QComboBox()
         self.cmb_perf_tier.addItem("Tier 1 (Endgame / Máximo)", 1)
         self.cmb_perf_tier.addItem("Tier 2 (Muy bueno / Equilibrado)", 2)
         self.cmb_perf_tier.addItem("Tier 3 (Económico)", 3)
         self.cmb_perf_tier.setCurrentIndex(1)
         self.cmb_perf_tier.currentIndexChanged.connect(self._rebuild_perfect_plan_preview)
-        cl.addWidget(self.cmb_perf_tier, 1, 1, 1, 2)
+        cl.addWidget(self.cmb_perf_tier, 3, 1, 1, 2)
 
         self.chk_perf_qual = QCheckBox("Incluir Calidad 20% && Engarces")
         self.chk_perf_qual.setChecked(True)
         self.chk_perf_qual.toggled.connect(self._rebuild_perfect_plan_preview)
-        cl.addWidget(self.chk_perf_qual, 2, 0, 1, 2)
+        cl.addWidget(self.chk_perf_qual, 4, 0, 1, 2)
 
         self.chk_perf_vaal = QCheckBox("Vaal Orb final")
         self.chk_perf_vaal.setChecked(False)
         self.chk_perf_vaal.toggled.connect(self._rebuild_perfect_plan_preview)
-        cl.addWidget(self.chk_perf_vaal, 2, 2)
+        cl.addWidget(self.chk_perf_vaal, 4, 2)
 
         btn_preload = QPushButton("🎯 Pre-cargar mods de mi Build")
         btn_preload.setObjectName("PrimaryBtn")
         btn_preload.clicked.connect(self._preload_perfect_mods_from_build)
-        cl.addWidget(btn_preload, 3, 0, 1, 3)
+        cl.addWidget(btn_preload, 5, 0, 1, 3)
 
         import_row = QHBoxLayout()
         import_row.setSpacing(6)
@@ -2170,7 +2189,7 @@ class CraftingSimulatorWidget(QWidget):
         )
         self.btn_perf_from_build.clicked.connect(self._open_build_slot_menu_for_perfect)
         import_row.addWidget(self.btn_perf_from_build)
-        cl.addLayout(import_row, 4, 0, 1, 3)
+        cl.addLayout(import_row, 6, 0, 1, 3)
 
         self.lbl_perf_import_note = QLabel("")
         self.lbl_perf_import_note.setWordWrap(True)
@@ -2179,12 +2198,20 @@ class CraftingSimulatorWidget(QWidget):
             "color:#a7f3d0; background:#0f261b; border:1px solid #34d399; border-radius:6px; padding:5px 8px; font-size:10.5px;"
         )
         self.lbl_perf_import_note.hide()
-        cl.addWidget(self.lbl_perf_import_note, 5, 0, 1, 3)
+        cl.addWidget(self.lbl_perf_import_note, 7, 0, 1, 3)
         ll.addWidget(cfg)
 
         self._perf_prefix_checks: dict[str, QCheckBox] = {}
         self._perf_suffix_checks: dict[str, QCheckBox] = {}
         self._current_perfect_plan: Optional[PerfectItemCraftPlan] = None
+
+        self.txt_perf_mod_filter = QLineEdit()
+        self.txt_perf_mod_filter.setPlaceholderText(
+            "🔎 Filtrar prefijos/sufijos (ej. projectile, melee, spirit, crit, res)..."
+        )
+        self.txt_perf_mod_filter.setClearButtonEnabled(True)
+        self.txt_perf_mod_filter.textChanged.connect(self._filter_perfect_mod_checkboxes)
+        ll.addWidget(self.txt_perf_mod_filter)
 
         mods_scroll = QScrollArea()
         mods_scroll.setWidgetResizable(True)
@@ -2254,12 +2281,48 @@ class CraftingSimulatorWidget(QWidget):
         splitter.setStretchFactor(1, 6)
         root.addWidget(splitter, 1)
 
-        self._rebuild_perfect_mod_lists()
+        self._populate_perfect_base_combo("gothic_dagger")
         return page
 
+    def _populate_perfect_base_combo(self, select_base_id: str = "") -> None:
+        if not hasattr(self, "cmb_perf_base"):
+            return
+        cat = str(self.cmb_perf_category.currentData() or "all") if hasattr(self, "cmb_perf_category") else "all"
+        prev = select_base_id or str(self.cmb_perf_base.currentData() or "")
+        self.cmb_perf_base.blockSignals(True)
+        self.cmb_perf_base.clear()
+        for bid, bspec in ITEM_BASES.items():
+            if bspec.slot_family == "waystone":
+                continue
+            if cat != "all" and bspec.slot_family != cat:
+                continue
+            self.cmb_perf_base.addItem(bspec.label_es, bid)
+        idx = self.cmb_perf_base.findData(prev)
+        self.cmb_perf_base.setCurrentIndex(idx if idx >= 0 else 0)
+        self.cmb_perf_base.blockSignals(False)
+        self._rebuild_perfect_mod_lists()
+
+    def _filter_perfect_mod_checkboxes(self, text: str) -> None:
+        q = (text or "").strip().lower()
+        for store in (self._perf_prefix_checks, self._perf_suffix_checks):
+            for cb in store.values():
+                if not q:
+                    cb.setVisible(True)
+                else:
+                    cb.setVisible(cb.isChecked() or q in cb.text().lower())
+
     def _rebuild_perfect_mod_lists(self) -> None:
+        if not hasattr(self, "_perf_pref_lay"):
+            return
         base_id = str(self.cmb_perf_base.currentData() or "gothic_dagger")
         base = ITEM_BASES.get(base_id) or next(iter(ITEM_BASES.values()))
+        if hasattr(self, "lbl_perf_base_implicit"):
+            if base.implicit:
+                self.lbl_perf_base_implicit.setText(f"Implícito: {base.implicit}")
+                self.lbl_perf_base_implicit.show()
+            else:
+                self.lbl_perf_base_implicit.setText(f"Clase: {base.item_class} (sin implícito fijo)")
+                self.lbl_perf_base_implicit.show()
         cap = 2 if base.slot_family == "jewel" else 3
         _clear_layout(self._perf_pref_lay)
         _clear_layout(self._perf_suff_lay)
@@ -2281,6 +2344,8 @@ class CraftingSimulatorWidget(QWidget):
                 lay.addWidget(cb)
                 store[md["group"]] = cb
 
+        if hasattr(self, "txt_perf_mod_filter") and self.txt_perf_mod_filter.text().strip():
+            self._filter_perfect_mod_checkboxes(self.txt_perf_mod_filter.text())
         self._rebuild_perfect_plan_preview()
 
     def _on_perf_mod_toggled(self, kind: str, cap: int, grp_box: QGroupBox) -> None:
@@ -2302,9 +2367,15 @@ class CraftingSimulatorWidget(QWidget):
             QMessageBox.information(self, "Sin build activa", "Activa o importa una build primero para pre-cargar sus mods.")
             return
         plan = generate_build_crafting_plan(build, "weapon", damage_types_override=self.get_damage_override() if self.get_damage_override else None)
-        idx = self.cmb_perf_base.findData(plan.recommended_base_id)
-        if idx >= 0:
-            self.cmb_perf_base.setCurrentIndex(idx)
+        if hasattr(self, "cmb_perf_category") and self.cmb_perf_category.currentData() != "all":
+            self.cmb_perf_category.blockSignals(True)
+            self.cmb_perf_category.setCurrentIndex(0)
+            self.cmb_perf_category.blockSignals(False)
+            self._populate_perfect_base_combo(plan.recommended_base_id)
+        else:
+            idx = self.cmb_perf_base.findData(plan.recommended_base_id)
+            if idx >= 0:
+                self.cmb_perf_base.setCurrentIndex(idx)
         for store in (self._perf_prefix_checks, self._perf_suffix_checks):
             for grp, cb in store.items():
                 cb.blockSignals(True)
@@ -2498,9 +2569,15 @@ class CraftingSimulatorWidget(QWidget):
         self._apply_parsed_perfect_target(parsed)
 
     def _apply_parsed_perfect_target(self, parsed: ParsedCraftTarget) -> None:
-        idx = self.cmb_perf_base.findData(parsed.base_id)
-        if idx >= 0:
-            self.cmb_perf_base.setCurrentIndex(idx)
+        if hasattr(self, "cmb_perf_category") and self.cmb_perf_category.currentData() != "all":
+            self.cmb_perf_category.blockSignals(True)
+            self.cmb_perf_category.setCurrentIndex(0)
+            self.cmb_perf_category.blockSignals(False)
+            self._populate_perfect_base_combo(parsed.base_id)
+        else:
+            idx = self.cmb_perf_base.findData(parsed.base_id)
+            if idx >= 0:
+                self.cmb_perf_base.setCurrentIndex(idx)
         idx_t = self.cmb_perf_tier.findData(parsed.target_tier)
         if idx_t >= 0:
             self.cmb_perf_tier.blockSignals(True)
@@ -2538,393 +2615,3 @@ class CraftingSimulatorWidget(QWidget):
             self.lbl_perf_import_note.show()
         self._rebuild_perfect_plan_preview()
 
-    # ------------------------------------------------------------------
-    # SUB-PESTAÑA 5: GUÍA DE OBTENCIÓN Y PROBABILIDADES DE ÚNICOS
-    # ------------------------------------------------------------------
-    def _build_unique_hunting_tab(self) -> QWidget:
-        page = QWidget()
-        root = QHBoxLayout(page)
-        root.setContentsMargins(6, 8, 6, 6)
-        root.setSpacing(10)
-
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setChildrenCollapsible(False)
-
-        # --- IZQUIERDA: Únicos de la Build Activa + Buscador Global ---
-        left = QWidget()
-        left.setMinimumWidth(290)
-        left.setMaximumWidth(390)
-        ll = QVBoxLayout(left)
-        ll.setContentsMargins(0, 0, 4, 0)
-        ll.setSpacing(6)
-
-        grp_build = QGroupBox("⭐ ÚNICOS DE TU BUILD ACTIVA")
-        gb_l = QVBoxLayout(grp_build)
-        gb_l.setContentsMargins(6, 10, 6, 6)
-        self.lst_hunt_build_uniques = QListWidget()
-        self.lst_hunt_build_uniques.setIconSize(QSize(26, 26))
-        self.lst_hunt_build_uniques.setMaximumHeight(220)
-        self.lst_hunt_build_uniques.setStyleSheet(
-            "QListWidget { background:#11131a; border:1px solid #353028; border-radius:6px; }"
-            "QListWidget::item { padding:5px 6px; border-bottom:1px solid #1e2029; }"
-            "QListWidget::item:selected { background:#2a2216; color:#ffd98a; }"
-        )
-        self.lst_hunt_build_uniques.currentItemChanged.connect(self._on_hunt_list_selection_changed)
-        self.lst_hunt_build_uniques.itemClicked.connect(
-            lambda it: self._render_unique_hunting_detail(str(it.data(Qt.ItemDataRole.UserRole) or ""))
-        )
-        gb_l.addWidget(self.lst_hunt_build_uniques)
-        ll.addWidget(grp_build)
-
-        grp_search = QGroupBox("🔎 BUSCAR CUALQUIER ÚNICO DE POE 2")
-        gs_l = QVBoxLayout(grp_search)
-        gs_l.setContentsMargins(6, 10, 6, 6)
-        gs_l.setSpacing(5)
-        self.txt_hunt_search = QLineEdit()
-        self.txt_hunt_search.setPlaceholderText("Nombre o base (ej. Mageblood, Winged Dagger...)")
-        self.txt_hunt_search.textChanged.connect(self._filter_hunt_catalog)
-        gs_l.addWidget(self.txt_hunt_search)
-        self.lst_hunt_catalog = QListWidget()
-        self.lst_hunt_catalog.setIconSize(QSize(24, 24))
-        self.lst_hunt_catalog.setStyleSheet(
-            "QListWidget { background:#11131a; border:1px solid #353028; border-radius:6px; }"
-            "QListWidget::item { padding:4px 6px; border-bottom:1px solid #1a1c24; }"
-            "QListWidget::item:selected { background:#2a2216; color:#ffd98a; }"
-        )
-        self.lst_hunt_catalog.currentItemChanged.connect(self._on_hunt_list_selection_changed)
-        self.lst_hunt_catalog.itemClicked.connect(
-            lambda it: self._render_unique_hunting_detail(str(it.data(Qt.ItemDataRole.UserRole) or ""))
-        )
-        gs_l.addWidget(self.lst_hunt_catalog, 1)
-        ll.addWidget(grp_search, 1)
-
-        splitter.addWidget(left)
-
-        # --- DERECHA: Guía detallada en tarjetas estilo ARPG ---
-        right_scroll = QScrollArea()
-        right_scroll.setWidgetResizable(True)
-        right_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        right_scroll.setStyleSheet("background: transparent;")
-        self._hunt_detail_container = QWidget()
-        self._hunt_detail_lay = QVBoxLayout(self._hunt_detail_container)
-        self._hunt_detail_lay.setContentsMargins(8, 2, 8, 10)
-        self._hunt_detail_lay.setSpacing(10)
-        self._hunt_detail_lay.addStretch(1)
-        right_scroll.setWidget(self._hunt_detail_container)
-        splitter.addWidget(right_scroll)
-
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        root.addWidget(splitter, 1)
-
-        self._refresh_unique_hunt_lists()
-        return page
-
-    def _on_hunt_list_selection_changed(
-        self, cur: Optional[QListWidgetItem], _prev: Optional[QListWidgetItem] = None
-    ) -> None:
-        if cur is None:
-            return
-        uname = str(cur.data(Qt.ItemDataRole.UserRole) or "").strip()
-        if uname:
-            self._render_unique_hunting_detail(uname)
-
-    def _refresh_unique_hunt_lists(self) -> None:
-        if not hasattr(self, "lst_hunt_build_uniques"):
-            return
-        udb = get_unique_db()
-        build = self.get_active_build() if self.get_active_build else None
-        build_uniques: list[str] = []
-        if build is not None:
-            seen_low: set[str] = set()
-            for u in build.all_unique_items():
-                clean = str(u or "").strip()
-                if clean and clean.lower() not in seen_low:
-                    seen_low.add(clean.lower())
-                    build_uniques.append(clean)
-
-        self.lst_hunt_build_uniques.blockSignals(True)
-        self.lst_hunt_build_uniques.clear()
-        if not build_uniques:
-            empty_it = QListWidgetItem("(Tu build activa no lista ítems únicos)")
-            empty_it.setFlags(Qt.ItemFlag.NoItemFlags)
-            self.lst_hunt_build_uniques.addItem(empty_it)
-        else:
-            for uname in build_uniques:
-                info = udb.lookup(uname)
-                chip = ""
-                if info is not None:
-                    guide = build_unique_hunting_guide(uname, db=udb)
-                    if info.boss_exclusive:
-                        chip = "  [👑 Jefe]"
-                    elif str(guide.get("rarity_tier") or "").startswith("T0"):
-                        chip = "  [🔥 T0]"
-                    elif info.chanceable:
-                        chip = "  [🎲 Chance]"
-                    else:
-                        chip = "  [🌍 Drop]"
-                it = QListWidgetItem(f"{uname}{chip}")
-                it.setData(Qt.ItemDataRole.UserRole, uname)
-                if self.icon_mgr is not None:
-                    it.setIcon(QIcon(self.icon_mgr.get_unique_pixmap(uname, size=26)))
-                self.lst_hunt_build_uniques.addItem(it)
-        self.lst_hunt_build_uniques.blockSignals(False)
-
-        self._filter_hunt_catalog(self.txt_hunt_search.text() if hasattr(self, "txt_hunt_search") else "")
-
-        if not self._current_hunt_unique_name:
-            if build_uniques:
-                self._render_unique_hunting_detail(build_uniques[0])
-            else:
-                self._render_unique_hunting_detail("Belmund's Bane")
-        else:
-            self._render_unique_hunting_detail(self._current_hunt_unique_name)
-
-    def _filter_hunt_catalog(self, text: str) -> None:
-        if not hasattr(self, "lst_hunt_catalog"):
-            return
-        q = (text or "").strip().lower()
-        udb = get_unique_db()
-        all_items = sorted(udb.all_uniques(), key=lambda u: u.name.lower())
-        matches = []
-        for u in all_items:
-            if not q or q in u.name.lower() or q in u.base_type.lower() or q in u.item_class.lower():
-                matches.append(u)
-            if len(matches) >= 60:
-                break
-
-        self.lst_hunt_catalog.blockSignals(True)
-        self.lst_hunt_catalog.clear()
-        for u in matches:
-            sub = f" — {u.base_type}" if u.base_type else ""
-            it = QListWidgetItem(f"{u.name}{sub}")
-            it.setData(Qt.ItemDataRole.UserRole, u.name)
-            if self.icon_mgr is not None:
-                it.setIcon(QIcon(self.icon_mgr.get_unique_pixmap(u.name, size=24)))
-            self.lst_hunt_catalog.addItem(it)
-        self.lst_hunt_catalog.blockSignals(False)
-
-    def open_unique_hunting_guide(self, unique_name: str = "") -> None:
-        """Abre la sub-pestaña '🎯 Guía de Únicos' enfocada en el único solicitado."""
-        idx = self.sub_tabs.count() - 1
-        if idx >= 0:
-            self.sub_tabs.setCurrentIndex(idx)
-        self._refresh_unique_hunt_lists()
-        if unique_name and unique_name.strip():
-            self._render_unique_hunting_detail(unique_name.strip())
-
-    def _lookup_unique_online_for_hunt(self, unique_name: str) -> None:
-        import threading
-
-        if getattr(self, "_hunt_lookup_busy", False):
-            return
-        self._hunt_lookup_busy = True
-        udb = get_unique_db()
-
-        def _worker() -> None:
-            info = None
-            try:
-                info = udb.fetch_single_unique(unique_name)
-            except Exception:
-                info = None
-            QTimer.singleShot(
-                0,
-                self,
-                lambda res=info, req_name=unique_name: self._on_hunt_online_lookup_done(req_name, res),
-            )
-
-        threading.Thread(target=_worker, daemon=True, name="poe2_unique_lookup").start()
-
-    def _on_hunt_online_lookup_done(self, unique_name: str, info: Any) -> None:
-        self._hunt_lookup_busy = False
-        if info is not None:
-            self._render_unique_hunting_detail(info.name)
-            self._filter_hunt_catalog(self.txt_hunt_search.text() if hasattr(self, "txt_hunt_search") else "")
-        else:
-            QMessageBox.information(
-                self,
-                "poe2db.tw",
-                f"No se encontró '{unique_name}' en poe2db.tw. Revisa el nombre exacto en inglés.",
-            )
-
-    def _render_unique_hunting_detail(self, unique_name: str) -> None:
-        if not hasattr(self, "_hunt_detail_lay"):
-            return
-        name = (unique_name or "").strip()
-        if not name:
-            return
-        self._current_hunt_unique_name = name
-        _clear_layout(self._hunt_detail_lay)
-
-        market_ex: Optional[float] = None
-        if self.get_unique_price_ex is not None:
-            try:
-                market_ex = self.get_unique_price_ex(name)
-            except Exception:
-                market_ex = None
-
-        g = build_unique_hunting_guide(name, db=get_unique_db(), market_price_ex=market_ex)
-
-        # 1. Cabecera del único
-        hdr_card = QFrame()
-        hdr_card.setStyleSheet(
-            "QFrame { background:#181410; border:1.5px solid #9a5628; border-radius:10px; }"
-            "QLabel { border:none; background:transparent; }"
-        )
-        hl = QHBoxLayout(hdr_card)
-        hl.setContentsMargins(14, 12, 14, 12)
-        hl.setSpacing(12)
-
-        lbl_ic = QLabel()
-        lbl_ic.setFixedSize(56, 56)
-        lbl_ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_ic.setStyleSheet("background:#0e0c0a; border:1px solid #4d351d; border-radius:8px;")
-        if self.icon_mgr is not None:
-            lbl_ic.setPixmap(self.icon_mgr.get_unique_pixmap(g["name"], size=48))
-        hl.addWidget(lbl_ic)
-
-        info_col = QVBoxLayout()
-        info_col.setSpacing(3)
-        lbl_nm = QLabel(f"<b style='color:#ff9e4a;font-size:17px;'>{_esc(g['name'])}</b>")
-        info_col.addWidget(lbl_nm)
-        meta_parts = []
-        if g["base_type"]:
-            meta_parts.append(f"Base: <b>{_esc(g['base_type'])}</b>")
-        if g["item_class"]:
-            meta_parts.append(_esc(g["item_class"]))
-        if g["req_level"]:
-            meta_parts.append(f"Req. Nv. {g['req_level']}")
-        lbl_meta = QLabel(f"<span style='color:#cbc2b2;font-size:11.5px;'>{' · '.join(meta_parts) or 'Sin base registrada'}</span>")
-        info_col.addWidget(lbl_meta)
-
-        badges = [
-            f"<span style='color:{g['rarity_color']};font-weight:800;'>● {_esc(g['rarity_tier'])}</span>"
-        ]
-        if market_ex is not None and market_ex > 0:
-            badges.append(f"<span style='color:#fde047;font-weight:700;'>💰 ~{market_ex:,.0f} Ex en caché</span>")
-        lbl_badge = QLabel("  ·  ".join(badges))
-        lbl_badge.setStyleSheet("font-size:11.5px;")
-        info_col.addWidget(lbl_badge)
-        hl.addLayout(info_col, 1)
-
-        btn_col = QVBoxLayout()
-        btn_col.setSpacing(5)
-        if self.on_search_unique is not None:
-            btn_mkt = QPushButton("🛒 Buscar en Mercado")
-            btn_mkt.setStyleSheet(
-                "QPushButton { background:#2a2013; color:#ffd98a; border:1px solid #c89b3c; border-radius:6px; padding:5px 10px; font-weight:700; }"
-                "QPushButton:hover { background:#3a2d1b; }"
-            )
-            btn_mkt.clicked.connect(lambda _=False, n=g["name"]: self.on_search_unique(n))
-            btn_col.addWidget(btn_mkt)
-        if self.on_add_watchlist is not None:
-            btn_wl = QPushButton("📌 Vigilar precio")
-            btn_wl.clicked.connect(lambda _=False, n=g["name"]: self.on_add_watchlist(n))
-            btn_col.addWidget(btn_wl)
-        if not g["found"]:
-            btn_onl = QPushButton("🔄 Consultar poe2db online")
-            btn_onl.clicked.connect(lambda _=False, n=g["name"]: self._lookup_unique_online_for_hunt(n))
-            btn_col.addWidget(btn_onl)
-        hl.addLayout(btn_col)
-        self._hunt_detail_lay.addWidget(hdr_card)
-
-        # 2. Mejor Estrategia Recomendada
-        strat_card = QFrame()
-        strat_card.setStyleSheet(
-            "QFrame { background:#111b18; border:1.5px solid #2b6b54; border-radius:9px; }"
-            "QLabel { border:none; background:transparent; }"
-        )
-        sl = QVBoxLayout(strat_card)
-        sl.setContentsMargins(12, 10, 12, 10)
-        sl.setSpacing(5)
-        sl.addWidget(QLabel("<span style='color:#6ee7b7;font-size:10.5px;font-weight:800;'>🏆 MEJOR ESTRATEGIA RECOMENDADA</span>"))
-        lbl_st_t = QLabel(f"<b style='color:#ecfdf5;font-size:13.5px;'>{_esc(g['best_strategy_title'])}</b>")
-        lbl_st_t.setWordWrap(True)
-        sl.addWidget(lbl_st_t)
-        lbl_st_s = QLabel(f"<span style='color:#cde7dc;font-size:11.5px;'>{_esc(g['best_strategy_summary'])}</span>")
-        lbl_st_s.setWordWrap(True)
-        sl.addWidget(lbl_st_s)
-        for m in g["methods"]:
-            lm = QLabel(
-                f"<span style='color:#fde68a;font-weight:700;'>{_esc(m['title'])}</span> "
-                f"<span style='color:#7ee0ec;'>[{_esc(m['verdict'])}]</span> — "
-                f"<span style='color:#d4d4d8;'>{_esc(m['detail'])}</span>"
-            )
-            lm.setWordWrap(True)
-            lm.setStyleSheet("font-size:11px; padding-left:4px;")
-            sl.addWidget(lm)
-        self._hunt_detail_lay.addWidget(strat_card)
-
-        # 3. Tarjeta Orb of Chance (semáforo)
-        ch_colors = {
-            "ok": ("#102016", "#2f855a", "#86efac"),
-            "warn": ("#241b0e", "#b7791f", "#fde68a"),
-            "no": ("#241114", "#9b2c2c", "#fca5a5"),
-        }
-        cbg, cbrd, cfg = ch_colors.get(g["chance_status"], ch_colors["warn"])
-        ch_card = QFrame()
-        ch_card.setStyleSheet(
-            f"QFrame {{ background:{cbg}; border:1.5px solid {cbrd}; border-radius:9px; }}"
-            "QLabel { border:none; background:transparent; }"
-        )
-        chl = QVBoxLayout(ch_card)
-        chl.setContentsMargins(12, 10, 12, 10)
-        chl.setSpacing(4)
-        chl.addWidget(QLabel("<span style='color:#e2e8f0;font-size:10.5px;font-weight:800;'>🎲 ¿SIRVE ORB OF CHANCE?</span>"))
-        lbl_ct = QLabel(f"<b style='color:{cfg};font-size:13px;'>{_esc(g['chance_title'])}</b>")
-        lbl_ct.setWordWrap(True)
-        chl.addWidget(lbl_ct)
-        lbl_co = QLabel(f"<span style='color:#ece5d8;font-size:11.5px;'>{_esc(g['chance_odds_text'])}</span>")
-        lbl_co.setWordWrap(True)
-        chl.addWidget(lbl_co)
-        for note in g["chance_notes"]:
-            ln = QLabel(f"• {note}")
-            ln.setWordWrap(True)
-            ln.setStyleSheet("color:#d6cfc2; font-size:11px; padding-left:4px;")
-            chl.addWidget(ln)
-        if g["shared_base_uniques"]:
-            sh_lbl = QLabel(
-                f"<span style='color:#fbbf24;font-size:11px;'><b>Otros únicos en '{_esc(g['base_type'])}':</b> "
-                f"{_esc(', '.join(g['shared_base_uniques']))}</span>"
-            )
-            sh_lbl.setWordWrap(True)
-            chl.addWidget(sh_lbl)
-        self._hunt_detail_lay.addWidget(ch_card)
-
-        # 4. Dónde cae y cómo invocar al Jefe (si aplica)
-        loc_card = QFrame()
-        loc_card.setStyleSheet(
-            "QFrame { background:#141620; border:1px solid #353b4d; border-radius:9px; }"
-            "QLabel { border:none; background:transparent; }"
-        )
-        ll2 = QVBoxLayout(loc_card)
-        ll2.setContentsMargins(12, 10, 12, 10)
-        ll2.setSpacing(4)
-        ll2.addWidget(QLabel("<span style='color:#93c5fd;font-size:10.5px;font-weight:800;'>🗺️ DÓNDE CAE Y CÓMO FARMEARLO</span>"))
-        lbl_src = QLabel(f"<b>Origen:</b> {_esc(g['drop_source'])}")
-        lbl_src.setWordWrap(True)
-        lbl_src.setStyleSheet("color:#f1f5f9; font-size:12px;")
-        ll2.addWidget(lbl_src)
-        lbl_loc = QLabel(f"<b>Ubicación:</b> {_esc(g['drop_location'])}")
-        lbl_loc.setWordWrap(True)
-        lbl_loc.setStyleSheet("color:#cbd5e1; font-size:11.5px;")
-        ll2.addWidget(lbl_loc)
-        boss_howto = g.get("boss_howto")
-        if isinstance(boss_howto, dict):
-            ll2.addWidget(QLabel(
-                f"<b style='color:#fde68a;font-size:11.5px;'>Cómo llegar a {_esc(boss_howto.get('title',''))}:</b>"
-            ))
-            for idx_s, st_txt in enumerate(boss_howto.get("steps") or [], start=1):
-                ls = QLabel(f"  <b>{idx_s}.</b> {_esc(st_txt)}")
-                ls.setWordWrap(True)
-                ls.setStyleSheet("color:#e2e8f0; font-size:11px;")
-                ll2.addWidget(ls)
-        if g["summary_mods"]:
-            ll2.addWidget(QLabel("<span style='color:#a78bfa;font-size:10.5px;font-weight:700;'>STATS CLAVE DEL ÚNICO:</span>"))
-            for sm in g["summary_mods"][:4]:
-                lsm = QLabel(f"• {sm}")
-                lsm.setWordWrap(True)
-                lsm.setStyleSheet("color:#d6cfc2; font-size:11px;")
-                ll2.addWidget(lsm)
-        self._hunt_detail_lay.addWidget(loc_card)
-        self._hunt_detail_lay.addStretch(1)

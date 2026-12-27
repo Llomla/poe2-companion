@@ -1747,6 +1747,8 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
 
     def _open_market_watchlist_focus(self) -> None:
         self._open_main_at_tab(TAB_MARKET)
+        if hasattr(self, "market_sub_tabs"):
+            self.market_sub_tabs.setCurrentIndex(0)
         if hasattr(self, "txt_item_name_search"):
             self.txt_item_name_search.setFocus()
             self.txt_item_name_search.selectAll()
@@ -1786,9 +1788,11 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             self.crafting_tab.load_perfect_item_from_entry(slot_key, rec)
 
     def _open_unique_hunting_guide(self, unique_name: str) -> None:
-        self._open_main_at_tab(TAB_CRAFTING)
-        if hasattr(self, "crafting_tab"):
-            self.crafting_tab.open_unique_hunting_guide(unique_name)
+        self._open_main_at_tab(TAB_MARKET)
+        if hasattr(self, "market_sub_tabs"):
+            self.market_sub_tabs.setCurrentIndex(1)
+        if hasattr(self, "unique_hunting_guide"):
+            self.unique_hunting_guide.open_unique_hunting_guide(unique_name)
 
     def _get_cached_unique_price_ex(self, unique_name: str) -> Optional[float]:
         try:
@@ -1802,19 +1806,34 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             pass
         return None
 
-    def _add_unique_to_watchlist(self, unique_name: str) -> None:
+    def _add_unique_to_watchlist(self, unique_name: str) -> tuple[bool, str]:
         nm = (unique_name or "").strip()
         if not nm:
-            return
+            return (False, "Nombre de objeto inválido.")
         entry = f"unique:{nm}"
         wl = list(self.settings.get("market_watchlist") or [])
-        if entry not in wl and nm not in wl:
-            wl.append(entry)
-            self.settings["market_watchlist"] = wl[:8]
-            save_settings(self.settings)
-            if hasattr(self, "_rebuild_watchlist_pills"):
-                self._rebuild_watchlist_pills()
-        self.statusBar().showMessage(f"📌 Único añadido a Watchlist: {nm}", 5000)
+        if hasattr(self, "_is_unique_in_watchlist") and self._is_unique_in_watchlist(nm):
+            msg = f"'{nm}' ya está en tu Watchlist (Mercado → Tasador & Watchlist)."
+            self.statusBar().showMessage(f"✅ {msg}", 6000)
+            if hasattr(self, "snackbar") and self.snackbar is not None:
+                self.snackbar.show_message(f"✅ {msg}", "info")
+            return (True, "Ya estaba en tu Watchlist.")
+        if len(wl) >= 8:
+            msg = "Watchlist llena (8/8). Quita algún ítem en Mercado → Tasador & Watchlist."
+            self.statusBar().showMessage(f"⚠️ {msg}", 8000)
+            if hasattr(self, "snackbar") and self.snackbar is not None:
+                self.snackbar.show_message(f"⚠️ {msg}", "warning")
+            return (False, msg)
+        wl.append(entry)
+        self.settings["market_watchlist"] = wl[:8]
+        save_settings(self.settings)
+        if hasattr(self, "_rebuild_watchlist_pills"):
+            self._rebuild_watchlist_pills()
+        msg = f"'{nm}' añadido a tu Watchlist (Mercado → Tasador & Watchlist)."
+        self.statusBar().showMessage(f"⭐ {msg}", 7000)
+        if hasattr(self, "snackbar") and self.snackbar is not None:
+            self.snackbar.show_message(f"⭐ {msg}", "success")
+        return (True, "Añadido a tu Watchlist.")
 
     def _on_overlay_preset_changed(self, preset: str) -> None:
         self.settings["overlay_preset"] = str(preset or "campaign")

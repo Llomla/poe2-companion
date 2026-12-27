@@ -6263,15 +6263,15 @@ Item Level: 80
         self.assertEqual(g_bb["base_type"], "Winged Dagger")
         self.assertEqual(g_bb["chance_status"], "ok")
 
-        # 5) UI en offscreen Qt
-        w = CraftingSimulatorWidget(
+        # 5) UI en offscreen Qt (widget movido a Mercado -> 🎯 Guía de Únicos)
+        from poe2_companion.ui_unique_guide import UniqueHuntingGuideWidget
+        w = UniqueHuntingGuideWidget(
             get_active_build=lambda: None,
             get_active_char=lambda: None,
             icon_mgr=None,
         )
         try:
             w.open_unique_hunting_guide("Belmund's Bane")
-            self.assertEqual(w.sub_tabs.currentIndex(), w.sub_tabs.count() - 1)
             self.assertEqual(w._current_hunt_unique_name, "Belmund's Bane")
             w.open_unique_hunting_guide("Sine Aequo")
             self.assertEqual(w._current_hunt_unique_name, "Sine Aequo")
@@ -6921,6 +6921,90 @@ Item Level: 80
         finally:
             hub.close()
             hub.deleteLater()
+
+    def test_v240_perfect_craft_expanded_and_market_unique_guide(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.crafting_engine import (
+            ITEM_BASES,
+            get_available_mods_for_base,
+            parse_item_for_perfect_craft,
+        )
+        from poe2_companion.ui_unique_guide import UniqueHuntingGuideWidget
+
+        # 1) Todas las bases clave presentes
+        for bid in (
+            "solar_amulet", "lunar_amulet", "stellar_amulet", "gold_amulet",
+            "amber_amulet", "jade_amulet", "lapis_amulet", "crimson_amulet",
+            "azure_amulet", "bloodstone_amulet",
+            "ruby_ring", "sapphire_ring", "topaz_ring", "amethyst_ring",
+            "prismatic_ring", "breach_ring", "iron_ring", "gold_ring", "unset_ring",
+            "gauze_wraps", "titan_gauntlets", "silk_gloves",
+            "heavy_belt", "fine_belt", "utility_belt", "double_belt",
+            "broadhead_quiver", "tasseled_focus", "tower_shield",
+        ):
+            self.assertIn(bid, ITEM_BASES, f"Falta base {bid}")
+
+        # 2) Sufijos +Level of Projectile / Melee / Minion / All Skills / All Ele Res en amuletos
+        pool = get_available_mods_for_base("lunar_amulet", ilvl=82)
+        suf_groups = {m["group"] for m in pool["suffixes"]}
+        for grp in (
+            "level_all_amu",
+            "level_proj_amu",
+            "level_melee_amu",
+            "level_minion_amu",
+            "level_all_skills_amu",
+            "all_ele_res",
+        ):
+            self.assertIn(grp, suf_groups, f"Falta sufijo {grp} en lunar_amulet")
+
+        # 3) Parser detecta Lunar Amulet + Projectile Skills + All Elemental Resistances
+        parsed = parse_item_for_perfect_craft(
+            "Lunar Amulet\n+45 to Spirit\n+3 to Level of all Projectile Skills\n+15% to all Elemental Resistances"
+        )
+        self.assertEqual(parsed.base_id, "lunar_amulet")
+        for grp in ("spirit_amu", "level_proj_amu", "all_ele_res"):
+            self.assertIn(grp, parsed.desired_mod_groups)
+
+        # 4) Sub-pestañas en Mercado y confirmación visual en botón 'Vigilar precio'
+        mkt_src = (ROOT / "poe2_companion" / "ui_market_tab.py").read_text(encoding="utf-8")
+        self.assertIn("self.market_sub_tabs", mkt_src)
+        self.assertIn("Tasador && Watchlist", mkt_src)
+        self.assertIn("Guía de Únicos", mkt_src)
+
+        _app = QApplication.instance() or QApplication([])
+        watched: set[str] = set()
+        opened_wl: list[str] = []
+
+        def _add_ok(nm: str):
+            watched.add(nm)
+            return (True, "Añadido a tu Watchlist.")
+
+        w = UniqueHuntingGuideWidget(
+            on_add_watchlist=_add_ok,
+            is_in_watchlist=lambda nm: nm in watched,
+            on_open_watchlist_for_item=lambda nm: opened_wl.append(nm),
+        )
+        try:
+            w.open_unique_hunting_guide("Belmund's Bane")
+            assert w._btn_hunt_wl is not None
+            self.assertIn("Vigilar precio", w._btn_hunt_wl.text())
+            w._btn_hunt_wl.click()
+            self.assertIn("Belmund's Bane", watched)
+            self.assertIn("En Watchlist", w._btn_hunt_wl.text())
+            self.assertFalse(w._lbl_hunt_wl_status.isHidden())
+            w._btn_hunt_wl.click()
+            self.assertEqual(opened_wl, ["Belmund's Bane"])
+
+            # Caso Watchlist llena (8/8)
+            w.on_add_watchlist = lambda _nm: (False, "Watchlist llena (8/8).")
+            w.open_unique_hunting_guide("Mageblood")
+            assert w._btn_hunt_wl is not None
+            w._btn_hunt_wl.click()
+            self.assertIn("Watchlist llena", w._lbl_hunt_wl_status.text())
+            self.assertIn("Vigilar precio", w._btn_hunt_wl.text())
+        finally:
+            w.close()
+            w.deleteLater()
 
 
 if __name__ == "__main__":

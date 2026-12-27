@@ -763,7 +763,65 @@ class MarketTabMixin:
         mkt_split.setStretchFactor(0, 7)
         mkt_split.setStretchFactor(1, 3)
         lay.addWidget(mkt_split, 1)
-        return page
+
+        from .ui_unique_guide import UniqueHuntingGuideWidget
+        wrapper = QWidget()
+        w_lay = QVBoxLayout(wrapper)
+        w_lay.setContentsMargins(0, 0, 0, 0)
+        w_lay.setSpacing(0)
+        self.market_sub_tabs = QTabWidget()
+        self.market_sub_tabs.setObjectName("GuideTabs")
+        self.market_sub_tabs.addTab(page, "💰 Tasador && Watchlist")
+        self.unique_hunting_guide = UniqueHuntingGuideWidget(
+            get_active_build=lambda: self._get_active_build() if hasattr(self, "_get_active_build") else None,
+            get_active_char=lambda: self._get_active_char() if hasattr(self, "_get_active_char") else None,
+            icon_mgr=getattr(self, "icon_mgr", None),
+            on_search_unique=lambda u: self._search_market_from_overlay("unique", u, open_tab=True),
+            on_add_watchlist=self._add_unique_to_watchlist,
+            is_in_watchlist=self._is_unique_in_watchlist,
+            on_open_watchlist_for_item=self._open_watchlist_for_unique,
+            get_unique_price_ex=self._get_cached_unique_price_ex,
+        )
+        self.market_sub_tabs.addTab(self.unique_hunting_guide, "🎯 Guía de Únicos")
+        self.market_sub_tabs.currentChanged.connect(
+            lambda idx: self.unique_hunting_guide.refresh_lists()
+            if idx == 1 and hasattr(self, "unique_hunting_guide")
+            else None
+        )
+        w_lay.addWidget(self.market_sub_tabs, 1)
+        return wrapper
+
+
+    def _is_unique_in_watchlist(self, unique_name: str) -> bool:
+        target = _norm_item_lookup_key(unique_name)
+        if not target:
+            return False
+        for raw in list(self.settings.get("market_watchlist") or []):
+            s = str(raw or "").strip()
+            if s.lower().startswith("unique:"):
+                s = s.split(":", 1)[1].strip()
+            if _norm_item_lookup_key(s) == target:
+                return True
+        return False
+
+
+    def _open_watchlist_for_unique(self, unique_name: str) -> None:
+        nm = (unique_name or "").strip()
+        if not nm:
+            return
+        if hasattr(self, "tabs"):
+            self.tabs.setCurrentIndex(TAB_MARKET)
+        if hasattr(self, "market_sub_tabs"):
+            self.market_sub_tabs.setCurrentIndex(0)
+        if hasattr(self, "txt_item_name_search"):
+            self.txt_item_name_search.setText(nm)
+        if hasattr(self, "spn_wl_budget"):
+            self.spn_wl_budget.setFocus()
+            self.spn_wl_budget.selectAll()
+        msg = f"⭐ Elige el tope + moneda para '{nm}' y pulsa '⭐ Guardar en Watchlist'."
+        self.statusBar().showMessage(msg, 8000)
+        if hasattr(self, "snackbar") and self.snackbar is not None:
+            self.snackbar.show_message(msg, "info")
 
 
     def _start_catalog_load(self, force_refresh: bool = False) -> None:
@@ -1670,6 +1728,8 @@ class MarketTabMixin:
         online_opt = (online_override or str(self.cmb_online.currentData() or "online")).strip()
         corrupted_opt = (corrupted_override or str(self.cmb_corrupted.currentData() or "any")).strip()
 
+        if not from_hotkey and hasattr(self, "market_sub_tabs"):
+            self.market_sub_tabs.setCurrentIndex(0)
         self.btn_market_search.setEnabled(False)
         self.btn_market_search.setText("⏳ Buscando...")
         if hasattr(self, "btn_item_name_search"):

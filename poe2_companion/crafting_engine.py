@@ -721,9 +721,224 @@ ITEM_BASES: dict[str, ItemBaseSpec] = {
         max_sockets=0, implicit="+28% to Fire Resistance",
     ),
     "solar_amulet": ItemBaseSpec(
-        id="solar_amulet", name="Solar Amulet", label_es="Amuleto Solar",
+        id="solar_amulet", name="Solar Amulet", label_es="Amuleto Solar (+Spirit)",
         item_class="Amulet", slot_family="amulet", quality_kind="none",
         max_sockets=0, implicit="+14 to Spirit",
+    ),
+    # --- AMULETOS ADICIONALES ---
+    "lunar_amulet": ItemBaseSpec(
+        id="lunar_amulet", name="Lunar Amulet", label_es="Amuleto Lunar (+ES)",
+        item_class="Amulet", slot_family="amulet", quality_kind="none",
+        max_sockets=0, implicit="+25 to maximum Energy Shield",
+    ),
+    "stellar_amulet": ItemBaseSpec(
+        id="stellar_amulet", name="Stellar Amulet", label_es="Amuleto Estelar (+All Attr)",
+        item_class="Amulet", slot_family="amulet", quality_kind="none",
+        max_sockets=0, implicit="+7 to all Attributes",
+    ),
+    "gold_amulet": ItemBaseSpec(
+        id="gold_amulet", name="Gold Amulet", label_es="Amuleto de Oro (+Rareza)",
+        item_class="Amulet", slot_family="amulet", quality_kind="none",
+        max_sockets=0, implicit="15% increased Rarity of Items found",
+    ),
+    "amber_amulet": ItemBaseSpec(
+        id="amber_amulet", name="Amber Amulet", label_es="Amuleto de Ámbar (+Fuerza)",
+        item_class="Amulet", slot_family="amulet", quality_kind="none",
+        max_sockets=0, implicit="+15 to Strength",
+    ),
+    "jade_amulet": ItemBaseSpec(
+        id="jade_amulet", name="Jade Amulet", label_es="Amuleto de Jade (+Destreza)",
+        item_class="Amulet", slot_family="amulet", quality_kind="none",
+        max_sockets=0, implicit="+15 to Dexterity",
+    ),
+    "lapis_amulet": ItemBaseSpec(
+        id="lapis_amulet", name="Lapis Amulet", label_es="Amuleto de Lapislázuli (+Inteligencia)",
+        item_class="Amulet", slot_family="amulet", quality_kind="none",
+        max_sockets=0, implicit="+15 to Intelligence",
+    ),
+    "crimson_amulet": ItemBaseSpec(
+        id="crimson_amulet", name="Crimson Amulet", label_es="Amuleto Carmesí (+Regen. Vida)",
+        item_class="Amulet", slot_family="amulet", quality_kind="none",
+        max_sockets=0, implicit="Regenerate 3 Life per second",
+    ),
+    "azure_amulet": ItemBaseSpec(
+        id="azure_amulet", name="Azure Amulet", label_es="Amuleto Azur (+Regen. Maná)",
+        item_class="Amulet", slot_family="amulet", quality_kind="none",
+        max_sockets=0, implicit="25% increased Mana Regeneration Rate",
+    ),
+    "bloodstone_amulet": ItemBaseSpec(
+        id="bloodstone_amulet", name="Bloodstone Amulet", label_es="Amuleto Piedra de Sangre (+Vida)",
+        item_class="Amulet", slot_family="amulet", quality_kind="none",
+        max_sockets=0, implicit="+45 to maximum Life",
+    ),
+    # --- ANILLOS ADICIONALES ---
+    "sapphire_ring": ItemBaseSpec(
+        id="sapphire_ring", name="Sapphire Ring", label_es="Anillo de Zafiro (+Res. Frío)",
+        item_class="Ring", slot_family="ring", quality_kind="none",
+        max_sockets=0, implicit="+28% to Cold Resistance",
+    ),
+    "topaz_ring": ItemBaseSpec(
+        id="topaz_ring", name="Topaz Ring", label_es="Anillo de Topacio (+Res. Rayo)",
+        item_class="Ring", slot_family="ring", quality_kind="none",
+        max_sockets=0, implicit="+28% to Lightning Resistance",
+    ),
+    "amethyst_ring": ItemBaseSpec(
+        id="amethyst_ring", name="Amethyst Ring", label_es="Anillo de Amatista (+Res. Caos)",
+        item_class="Ring", slot_family="ring", quality_kind="none",
+        max_sockets=0, implicit="+12% to Chaos Resistance",
+    ),
+    "prismatic_ring": ItemBaseSpec(
+        id="prismatic_ring", name="Prismatic Ring", label_es="Anillo Prismático (+All Ele Res)",
+        item_class="Ring", slot_family="ring", quality_kind="none",
+        max_sockets=0, implicit="+10% to all Elemental Resistances",
+    ),
+    "breach_ring": ItemBaseSpec(
+        id="breach_ring", name="Breach Ring", label_es="Anillo de Brecha (Calidad 40%)",
+        item_class="Ring", slot_family="ring", quality_kind="none",
+        max_sockets=0, implicit="Maximum Quality is 40%",
+    ),
+    "iron_ring": ItemBaseSpec(
+        id="iron_ring", name="Iron Ring", label_es="Anillo de Hierro (+Daño Fís.)",
+        item_class="Ring", slot_family="ring", quality_kind="none",
+        max_sockets=0, implicit="Adds 1 to 4 Physical Damage to Attacks",
+    ),
+    "emerald_ring": ItemBaseSpec(
+        id="emerald_ring", name="Emerald Ring", label_es="Anillo de Esmeralda (+Precisión)",
+        item_class="Ring", slot_family="ring", quality_kind="none",
+        max_sockets=0, implicit="+140 to Accuracy Rating",
+    ),
+    "gold_ring": ItemBaseSpec(
+        id="gold_ring", name="Gold Ring", label_es="Anillo de Oro (+Rareza)",
+        item_class="Ring", slot_family="ring", quality_kind="none",
+        max_sockets=0, implicit="12% increased Rarity of Items found",
+    ),
+    "unset_ring": ItemBaseSpec(
+        id="unset_ring", name="Unset Ring", label_es="Anillo Engastable (+1 Skill Slot)",
+        item_class="Ring", slot_family="ring", quality_kind="none",
+        max_sockets=0, implicit="Grants 1 additional Skill Slot",
+    ),
+    # --- GUANTES ---
+    "titan_gauntlets": ItemBaseSpec(
+        id="titan_gauntlets", name="Titan Gauntlets", label_es="Guantes (Armour)",
+        item_class="Gloves", slot_family="gloves", quality_kind="scrap",
+        max_sockets=1, base_armour=150,
+    ),
+    "gauze_wraps": ItemBaseSpec(
+        id="gauze_wraps", name="Gauze Wraps", label_es="Guantes (Evasion)",
+        item_class="Gloves", slot_family="gloves", quality_kind="scrap",
+        max_sockets=1, base_evasion=155,
+    ),
+    "silk_gloves": ItemBaseSpec(
+        id="silk_gloves", name="Silk Gloves", label_es="Guantes (Energy Shield)",
+        item_class="Gloves", slot_family="gloves", quality_kind="scrap",
+        max_sockets=1, base_es=75,
+    ),
+    "spined_bracers": ItemBaseSpec(
+        id="spined_bracers", name="Spined Bracers", label_es="Guantes (Arm/Eva)",
+        item_class="Gloves", slot_family="gloves", quality_kind="scrap",
+        max_sockets=1, base_armour=88, base_evasion=88,
+    ),
+    # --- CINTURONES ---
+    "heavy_belt": ItemBaseSpec(
+        id="heavy_belt", name="Heavy Belt", label_es="Cinturón Pesado (+Fuerza)",
+        item_class="Belt", slot_family="belt", quality_kind="none",
+        max_sockets=0, implicit="+25 to Strength",
+    ),
+    "fine_belt": ItemBaseSpec(
+        id="fine_belt", name="Fine Belt", label_es="Cinturón Fino (+Flask Charges)",
+        item_class="Belt", slot_family="belt", quality_kind="none",
+        max_sockets=0, implicit="Flasks gain 20% increased Charges",
+    ),
+    "utility_belt": ItemBaseSpec(
+        id="utility_belt", name="Utility Belt", label_es="Cinturón Utilitario (Flask instant)",
+        item_class="Belt", slot_family="belt", quality_kind="none",
+        max_sockets=0, implicit="20% of Flask Recovery applied Instantly",
+    ),
+    "double_belt": ItemBaseSpec(
+        id="double_belt", name="Double Belt", label_es="Cinturón Doble (+Charm Slot)",
+        item_class="Belt", slot_family="belt", quality_kind="none",
+        max_sockets=0, implicit="+1 Charm Slot",
+    ),
+    "mail_belt": ItemBaseSpec(
+        id="mail_belt", name="Mail Belt", label_es="Cinturón de Malla (+Armadura)",
+        item_class="Belt", slot_family="belt", quality_kind="none",
+        max_sockets=0, implicit="+15% reduced Flask Charges used",
+    ),
+    # --- ARMAS Y OFFHANDS ADICIONALES ---
+    "ritual_dagger": ItemBaseSpec(
+        id="ritual_dagger", name="Ritual Dagger", label_es="Daga Ritual (Crít. / Fís.)",
+        item_class="Dagger", slot_family="weapon_melee", quality_kind="whetstone",
+        max_sockets=2, implicit="25% increased Critical Hit Chance",
+        base_phys_min=22, base_phys_max=58, base_aps=1.60, base_crit=15.0,
+    ),
+    "bombard_crossbow": ItemBaseSpec(
+        id="bombard_crossbow", name="Bombard Crossbow", label_es="Ballesta (Bombard / Mercenario)",
+        item_class="Crossbow", slot_family="weapon_bow", quality_kind="whetstone",
+        max_sockets=2, implicit="Loads an additional Bolt",
+        base_phys_min=48, base_phys_max=96, base_aps=1.55, base_crit=5.0,
+    ),
+    "gothic_quarterstaff": ItemBaseSpec(
+        id="gothic_quarterstaff", name="Gothic Quarterstaff", label_es="Bastón de Guerra (Monje)",
+        item_class="Quarterstaff", slot_family="weapon_melee", quality_kind="whetstone",
+        max_sockets=2, implicit="+4% to Critical Hit Chance",
+        base_phys_min=52, base_phys_max=88, base_aps=1.40, base_crit=11.5,
+    ),
+    "seaglass_spear": ItemBaseSpec(
+        id="seaglass_spear", name="Seaglass Spear", label_es="Lanza (Huntress)",
+        item_class="Spear", slot_family="weapon_melee", quality_kind="whetstone",
+        max_sockets=2, implicit="+2% to Critical Hit Chance",
+        base_phys_min=36, base_phys_max=68, base_aps=1.50, base_crit=10.0,
+    ),
+    "broadhead_quiver": ItemBaseSpec(
+        id="broadhead_quiver", name="Broadhead Quiver", label_es="Carcaj / Quiver (Arcos)",
+        item_class="Quiver", slot_family="quiver", quality_kind="none",
+        max_sockets=0, implicit="Adds 1 to 3 Physical Damage to Attacks",
+    ),
+    "tasseled_focus": ItemBaseSpec(
+        id="tasseled_focus", name="Tasseled Focus", label_es="Foco Arcano (Hechizos / ES)",
+        item_class="Focus", slot_family="focus", quality_kind="etcher",
+        max_sockets=1, base_es=145,
+    ),
+    "tower_shield": ItemBaseSpec(
+        id="tower_shield", name="Tower Shield", label_es="Escudo Torre (Armour)",
+        item_class="Shield", slot_family="armour", quality_kind="scrap",
+        max_sockets=1, base_armour=410,
+    ),
+    # --- PECHERAS / CASCOS / BOTAS ADICIONALES ---
+    "falconer_jacket": ItemBaseSpec(
+        id="falconer_jacket", name="Falconer Jacket", label_es="Pechera (Evasion)",
+        item_class="Body Armour", slot_family="armour", quality_kind="scrap",
+        max_sockets=2, base_evasion=620,
+    ),
+    "reckoner_jacket": ItemBaseSpec(
+        id="reckoner_jacket", name="Reckoner Jacket", label_es="Pechera (Eva/ES)",
+        item_class="Body Armour", slot_family="armour", quality_kind="scrap",
+        max_sockets=2, base_evasion=340, base_es=130,
+    ),
+    "bladed_shoes": ItemBaseSpec(
+        id="bladed_shoes", name="Bladed Shoes", label_es="Botas (Eva/ES)",
+        item_class="Boots", slot_family="boots", quality_kind="scrap",
+        max_sockets=1, base_evasion=160, base_es=62,
+    ),
+    "expert_sandals": ItemBaseSpec(
+        id="expert_sandals", name="Wrapped Sandals", label_es="Botas (Energy Shield)",
+        item_class="Boots", slot_family="boots", quality_kind="scrap",
+        max_sockets=1, base_es=130,
+    ),
+    "faridun_mask": ItemBaseSpec(
+        id="faridun_mask", name="Faridun Mask", label_es="Casco (Evasion)",
+        item_class="Helmet", slot_family="helmet", quality_kind="scrap",
+        max_sockets=1, base_evasion=260,
+    ),
+    "tiara_helmet": ItemBaseSpec(
+        id="tiara_helmet", name="Kamasa Tiara", label_es="Casco (Energy Shield)",
+        item_class="Helmet", slot_family="helmet", quality_kind="scrap",
+        max_sockets=1, base_es=145,
+    ),
+    "greathelm_armour": ItemBaseSpec(
+        id="greathelm_armour", name="Soldier Greathelm", label_es="Casco (Armour)",
+        item_class="Helmet", slot_family="helmet", quality_kind="scrap",
+        max_sockets=1, base_armour=310,
     ),
     "waystone_t15": ItemBaseSpec(
         id="waystone_t15", name="Waystone (Tier 15)", label_es="Mapa / Waystone T15",
@@ -857,17 +1072,17 @@ MOD_DEFS: tuple[ModDef, ...] = (
     ModDef(
         "life_arm", "prefix", "+{v} to maximum Life",
         ((1, 74, 105, 130), (2, 56, 80, 104), (3, 38, 55, 79), (4, 20, 32, 54), (5, 1, 12, 31)),
-        ("life",), ("armour", "boots", "helmet"),
+        ("life",), ("armour", "boots", "helmet", "gloves"),
     ),
     ModDef(
         "def_pct", "prefix", "{v}% increased Armour, Evasion and Energy Shield",
         ((1, 75, 85, 105), (2, 56, 62, 84), (3, 36, 40, 61), (4, 1, 18, 39)),
-        ("defence",), ("armour", "boots", "helmet"),
+        ("defence",), ("armour", "boots", "helmet", "gloves", "focus"),
     ),
     ModDef(
         "def_flat", "prefix", "+{v} to Armour / Evasion / ES",
         ((1, 70, 85, 120), (2, 48, 55, 84), (3, 24, 30, 54), (4, 1, 10, 29)),
-        ("defence",), ("armour", "boots", "helmet"),
+        ("defence",), ("armour", "boots", "helmet", "gloves", "focus"),
     ),
     ModDef(
         "move_speed", "prefix", "{v}% increased Movement Speed",
@@ -882,58 +1097,68 @@ MOD_DEFS: tuple[ModDef, ...] = (
     ModDef(
         "mana_arm", "prefix", "+{v} to maximum Mana",
         ((1, 68, 70, 95), (2, 44, 45, 69), (3, 1, 18, 44)),
-        ("mana",), ("armour", "boots", "helmet"),
+        ("mana",), ("armour", "boots", "helmet", "gloves", "belt", "focus"),
     ),
     ModDef(
         "res_fire", "suffix", "+{v}% to Fire Resistance",
         ((1, 72, 36, 45), (2, 54, 28, 35), (3, 34, 20, 27), (4, 16, 12, 19), (5, 1, 6, 11)),
-        ("fire", "resistance"), ("armour", "boots", "helmet", "ring", "amulet"),
+        ("fire", "resistance"), ("armour", "boots", "helmet", "gloves", "belt", "ring", "amulet", "focus"),
     ),
     ModDef(
         "res_cold", "suffix", "+{v}% to Cold Resistance",
         ((1, 72, 36, 45), (2, 54, 28, 35), (3, 34, 20, 27), (4, 16, 12, 19), (5, 1, 6, 11)),
-        ("cold", "resistance"), ("armour", "boots", "helmet", "ring", "amulet"),
+        ("cold", "resistance"), ("armour", "boots", "helmet", "gloves", "belt", "ring", "amulet", "focus"),
     ),
     ModDef(
         "res_light", "suffix", "+{v}% to Lightning Resistance",
         ((1, 72, 36, 45), (2, 54, 28, 35), (3, 34, 20, 27), (4, 16, 12, 19), (5, 1, 6, 11)),
-        ("lightning", "resistance"), ("armour", "boots", "helmet", "ring", "amulet"),
+        ("lightning", "resistance"), ("armour", "boots", "helmet", "gloves", "belt", "ring", "amulet", "focus"),
     ),
     ModDef(
         "res_chaos", "suffix", "+{v}% to Chaos Resistance",
         ((1, 76, 22, 27), (2, 55, 16, 21), (3, 32, 10, 15)),
-        ("chaos", "resistance"), ("armour", "boots", "helmet", "ring", "amulet"),
+        ("chaos", "resistance"), ("armour", "boots", "helmet", "gloves", "belt", "ring", "amulet", "focus"),
+    ),
+    ModDef(
+        "all_ele_res", "suffix", "+{v}% to all Elemental Resistances",
+        ((1, 75, 14, 16), (2, 55, 11, 13), (3, 32, 8, 10), (4, 1, 5, 7)),
+        ("elemental", "resistance"), ("armour", "boots", "helmet", "gloves", "belt", "ring", "amulet", "focus"),
     ),
     ModDef(
         "attr_str", "suffix", "+{v} to Strength",
         ((1, 68, 28, 35), (2, 46, 20, 27), (3, 22, 12, 19), (4, 1, 6, 11)),
-        ("attribute", "physical"), ("armour", "boots", "helmet", "ring", "amulet"),
+        ("attribute", "physical"), ("armour", "boots", "helmet", "gloves", "belt", "ring", "amulet"),
     ),
     ModDef(
         "attr_dex", "suffix", "+{v} to Dexterity",
         ((1, 68, 28, 35), (2, 46, 20, 27), (3, 22, 12, 19), (4, 1, 6, 11)),
-        ("attribute", "speed"), ("armour", "boots", "helmet", "ring", "amulet"),
+        ("attribute", "speed"), ("armour", "boots", "helmet", "gloves", "quiver", "ring", "amulet"),
     ),
     ModDef(
         "attr_int", "suffix", "+{v} to Intelligence",
         ((1, 68, 28, 35), (2, 46, 20, 27), (3, 22, 12, 19), (4, 1, 6, 11)),
-        ("attribute", "caster"), ("armour", "boots", "helmet", "ring", "amulet"),
+        ("attribute", "caster"), ("armour", "boots", "helmet", "gloves", "ring", "amulet", "focus"),
     ),
     ModDef(
         "rarity_low", "suffix", "{v}% increased Rarity of Items found",
         ((1, 65, 18, 24), (2, 35, 11, 17), (3, 4, 5, 10)),
-        ("utility",), ("armour", "boots", "helmet", "ring", "amulet"),
+        ("utility",), ("armour", "boots", "helmet", "gloves", "belt", "ring", "amulet"),
     ),
     ModDef(
         "life_regen_low", "suffix", "Regenerate {v} Life per second",
         ((1, 55, 18, 28), (2, 1, 3, 9)),
-        ("life", "utility"), ("armour", "boots", "helmet", "ring"),
+        ("life", "utility"), ("armour", "boots", "helmet", "gloves", "belt", "ring"),
     ),
-    # --- JOYERÍA (Anillo / Amuleto) ---
+    # --- JOYERÍA / GUANTES / CINTURÓN / CARCAJ / FOCO ---
     ModDef(
         "life_jew", "prefix", "+{v} to maximum Life",
         ((1, 70, 70, 89), (2, 50, 50, 69), (3, 30, 32, 49), (4, 1, 14, 31)),
         ("life",), ("ring", "amulet"),
+    ),
+    ModDef(
+        "life_belt", "prefix", "+{v} to maximum Life",
+        ((1, 74, 105, 139), (2, 56, 80, 104), (3, 36, 52, 79), (4, 1, 20, 51)),
+        ("life",), ("belt", "quiver"),
     ),
     ModDef(
         "mana_jew", "prefix", "+{v} to maximum Mana",
@@ -941,14 +1166,54 @@ MOD_DEFS: tuple[ModDef, ...] = (
         ("mana", "caster"), ("ring", "amulet"),
     ),
     ModDef(
+        "es_flat_jew", "prefix", "+{v} to maximum Energy Shield",
+        ((1, 74, 55, 72), (2, 54, 38, 54), (3, 30, 22, 37), (4, 1, 8, 21)),
+        ("defence", "caster"), ("amulet", "ring", "belt", "focus"),
+    ),
+    ModDef(
+        "es_pct_amu", "prefix", "{v}% increased maximum Energy Shield",
+        ((1, 76, 38, 48), (2, 54, 26, 37), (3, 28, 14, 25)),
+        ("defence", "caster"), ("amulet", "focus"),
+    ),
+    ModDef(
+        "global_def_amu", "prefix", "{v}% increased Armour and Evasion",
+        ((1, 74, 36, 48), (2, 50, 24, 35), (3, 20, 12, 23)),
+        ("defence",), ("amulet",),
+    ),
+    ModDef(
+        "spell_dmg_amu", "prefix", "{v}% increased Spell Damage",
+        ((1, 74, 48, 62), (2, 52, 32, 47), (3, 24, 16, 31)),
+        ("caster", "damage"), ("amulet", "focus"),
+    ),
+    ModDef(
+        "rarity_prefix_jew", "prefix", "{v}% increased Rarity of Items found",
+        ((1, 70, 20, 26), (2, 45, 13, 19), (3, 12, 6, 12)),
+        ("utility",), ("amulet", "ring", "helmet"),
+    ),
+    ModDef(
         "flat_phys_jew", "prefix", "Adds {v} to Physical Damage to Attacks",
         ((1, 72, 12, 16), (2, 48, 8, 11), (3, 20, 4, 7)),
-        ("physical", "damage"), ("ring", "amulet"),
+        ("physical", "damage"), ("ring", "amulet", "gloves", "quiver"),
     ),
     ModDef(
         "flat_fire_jew", "prefix", "Adds {v} to Fire Damage to Attacks",
         ((1, 70, 16, 23), (2, 46, 10, 15), (3, 18, 4, 9)),
-        ("fire",), ("ring",),
+        ("fire", "elemental"), ("ring", "gloves", "quiver"),
+    ),
+    ModDef(
+        "flat_cold_jew", "prefix", "Adds {v} to Cold Damage to Attacks",
+        ((1, 70, 14, 21), (2, 46, 9, 13), (3, 18, 4, 8)),
+        ("cold", "elemental"), ("ring", "gloves", "quiver"),
+    ),
+    ModDef(
+        "flat_light_jew", "prefix", "Adds {v} to Lightning Damage to Attacks",
+        ((1, 70, 18, 26), (2, 46, 11, 17), (3, 18, 4, 10)),
+        ("lightning", "elemental"), ("ring", "gloves", "quiver"),
+    ),
+    ModDef(
+        "bow_dmg_quiver", "prefix", "{v}% increased Damage with Bow Skills",
+        ((1, 74, 34, 42), (2, 52, 24, 33), (3, 24, 12, 23)),
+        ("damage", "attack"), ("quiver",),
     ),
     ModDef(
         "spirit_amu", "prefix", "+{v} to Spirit",
@@ -958,17 +1223,82 @@ MOD_DEFS: tuple[ModDef, ...] = (
     ModDef(
         "all_attr_amu", "suffix", "+{v} to all Attributes",
         ((1, 74, 14, 18), (2, 50, 9, 13), (3, 20, 4, 8)),
-        ("attribute",), ("amulet", "ring"),
+        ("attribute",), ("amulet", "ring", "belt"),
     ),
     ModDef(
         "level_all_amu", "suffix", "+{v} to Level of all Spell Skills",
         ((1, 78, 3, 3), (2, 52, 2, 2), (3, 26, 1, 1)),
-        ("gem_level", "caster"), ("amulet",),
+        ("gem_level", "caster"), ("amulet", "focus"),
+    ),
+    ModDef(
+        "level_proj_amu", "suffix", "+{v} to Level of all Projectile Skills",
+        ((1, 75, 3, 3), (2, 52, 2, 2), (3, 26, 1, 1)),
+        ("gem_level", "attack"), ("amulet",),
+    ),
+    ModDef(
+        "level_melee_amu", "suffix", "+{v} to Level of all Melee Skills",
+        ((1, 75, 3, 3), (2, 52, 2, 2), (3, 26, 1, 1)),
+        ("gem_level", "physical"), ("amulet",),
+    ),
+    ModDef(
+        "level_minion_amu", "suffix", "+{v} to Level of all Minion Skills",
+        ((1, 75, 3, 3), (2, 52, 2, 2), (3, 26, 1, 1)),
+        ("gem_level", "caster"), ("amulet", "helmet"),
+    ),
+    ModDef(
+        "level_all_skills_amu", "suffix", "+{v} to Level of all Skill Gems",
+        ((1, 81, 3, 3), (2, 60, 2, 2), (3, 35, 1, 1)),
+        ("gem_level",), ("amulet",),
+    ),
+    ModDef(
+        "level_melee_gloves", "suffix", "+{v} to Level of all Melee Skills",
+        ((1, 72, 2, 2), (2, 36, 1, 1)),
+        ("gem_level", "physical"), ("gloves",),
+    ),
+    ModDef(
+        "level_proj_quiver", "suffix", "+{v} to Level of all Projectile Skills",
+        ((1, 75, 2, 2), (2, 36, 1, 1)),
+        ("gem_level", "attack"), ("quiver",),
     ),
     ModDef(
         "cast_speed_amu", "suffix", "{v}% increased Cast Speed",
         ((1, 68, 16, 22), (2, 42, 10, 15), (3, 1, 5, 9)),
-        ("speed", "caster"), ("amulet", "ring"),
+        ("speed", "caster"), ("amulet", "ring", "focus"),
+    ),
+    ModDef(
+        "attack_speed_gloves", "suffix", "{v}% increased Attack Speed",
+        ((1, 72, 12, 16), (2, 46, 8, 11), (3, 18, 4, 7)),
+        ("speed", "attack"), ("gloves", "quiver", "ring"),
+    ),
+    ModDef(
+        "crit_chance_jew", "suffix", "{v}% increased Critical Hit Chance",
+        ((1, 72, 28, 36), (2, 48, 18, 27), (3, 20, 10, 17)),
+        ("crit",), ("amulet", "quiver", "focus", "helmet"),
+    ),
+    ModDef(
+        "crit_bonus_jew", "suffix", "+{v}% to Critical Damage Bonus",
+        ((1, 73, 24, 32), (2, 50, 16, 23), (3, 24, 8, 15)),
+        ("crit",), ("amulet", "quiver", "gloves", "focus"),
+    ),
+    ModDef(
+        "mana_regen_jew", "suffix", "{v}% increased Mana Regeneration Rate",
+        ((1, 68, 45, 60), (2, 42, 28, 44), (3, 1, 12, 27)),
+        ("mana", "caster"), ("amulet", "ring", "focus"),
+    ),
+    ModDef(
+        "proj_speed_quiver", "suffix", "{v}% increased Projectile Speed",
+        ((1, 72, 28, 36), (2, 46, 18, 27), (3, 16, 8, 17)),
+        ("speed", "attack"), ("quiver",),
+    ),
+    ModDef(
+        "charm_slots_belt", "suffix", "+{v} Charm Slot",
+        ((1, 78, 2, 2), (2, 35, 1, 1)),
+        ("utility",), ("belt",),
+    ),
+    ModDef(
+        "flask_charges_belt", "suffix", "{v}% increased Flask Charges gained",
+        ((1, 68, 24, 32), (2, 42, 15, 23), (3, 1, 8, 14)),
+        ("utility",), ("belt",),
     ),
     # --- WAYSTONES (MAPAS DEL ATLAS: Prefijos = Recompensa / Sufijos = Peligro) ---
     ModDef(
@@ -1032,6 +1362,10 @@ CORRUPTED_IMPLICITS: dict[str, tuple[str, ...]] = {
     "helmet": ("+1 to Level of all Minion Skills", "+12% to Chaos Resistance", "+20 to Spirit"),
     "ring": ("+10% to all Elemental Resistances", "+10 to all Attributes", "10% increased Rarity of Items found"),
     "amulet": ("+12 to Spirit", "+12 to all Attributes", "+10% to all Elemental Resistances"),
+    "gloves": ("+1 to Level of all Melee Skills", "+10% to all Elemental Resistances", "8% increased Attack Speed"),
+    "belt": ("+1 Charm Slot", "+12% to all Elemental Resistances", "+10% to Chaos Resistance"),
+    "quiver": ("+1 to Level of all Projectile Skills", "+15% to Critical Damage Bonus", "10% increased Attack Speed"),
+    "focus": ("+1 to Level of all Spell Skills", "12% increased Cast Speed", "+10% to all Elemental Resistances"),
     "waystone": ("+1 to Waystone Tier", "Area contains an additional Breach", "20% increased Pack Size"),
 }
 
@@ -1056,7 +1390,8 @@ class CraftedMod:
     def render_text(self) -> str:
         # Emitir rangos realistas min-max para mods de daño plano (compatible con parse_detailed_clipboard_item)
         if "{v}" in self.template and self.group in (
-            "flat_phys", "flat_fire_w", "flat_cold_w", "flat_light_w", "flat_phys_jew", "flat_fire_jew"
+            "flat_phys", "flat_fire_w", "flat_cold_w", "flat_light_w",
+            "flat_phys_jew", "flat_fire_jew", "flat_cold_jew", "flat_light_jew",
         ):
             lo = max(1, int(round(self.value * 0.7)))
             hi = max(lo + 1, int(round(self.value * 1.3)))
@@ -3056,11 +3391,16 @@ def generate_perfect_item_craft_plan(
 
     # Construir query de mercado aproximada a partir de los grupos elegidos
     group_to_alias = {
-        "level_melee": "melee_gems", "level_proj": "proj_gems", "level_spell": "spell_gems",
-        "level_all_amu": "spell_gems", "spirit_arm": "spirit", "spirit_amu": "spirit",
-        "life_arm": "life", "life_jew": "life", "max_mana_c": "mana", "mana_c": "mana", "mana_arm": "mana",
-        "mana_jew": "mana", "attack_speed": "attack_speed", "cast_speed": "cast_speed",
-        "cast_speed_amu": "cast_speed", "move_speed": "move_speed", "crit_bonus_w": "crit",
+        "level_melee": "melee_gems", "level_melee_amu": "melee_gems", "level_melee_gloves": "melee_gems",
+        "level_proj": "proj_gems", "level_proj_amu": "proj_gems", "level_proj_quiver": "proj_gems",
+        "level_spell": "spell_gems", "level_all_amu": "spell_gems",
+        "level_minion_amu": "minion_gems",
+        "spirit_arm": "spirit", "spirit_amu": "spirit",
+        "life_arm": "life", "life_jew": "life", "life_belt": "life",
+        "max_mana_c": "mana", "mana_c": "mana", "mana_arm": "mana", "mana_jew": "mana",
+        "attack_speed": "attack_speed", "attack_speed_gloves": "attack_speed",
+        "cast_speed": "cast_speed", "cast_speed_amu": "cast_speed",
+        "move_speed": "move_speed", "crit_bonus_w": "crit", "crit_bonus_jew": "crit",
         "all_attr_amu": "all_attr", "attr_str": "str", "attr_dex": "dex", "attr_int": "int",
         "res_chaos": "chaos_res",
     }
@@ -3071,6 +3411,9 @@ def generate_perfect_item_craft_plan(
         g = m["group"]
         if g in ("res_fire", "res_cold", "res_light"):
             res_sum += int(m["min_val"])
+            continue
+        if g == "all_ele_res":
+            res_sum += int(m["min_val"]) * 3
             continue
         alias = group_to_alias.get(g)
         if alias and alias not in seen_q:
@@ -3114,70 +3457,116 @@ class ParsedCraftTarget:
 
 _SLOT_HINT_TO_BASE_ID: dict[str, str] = {
     "weapon": "gothic_dagger",
-    "offhand": "gothic_dagger",
+    "offhand": "tasseled_focus",
+    "quiver": "broadhead_quiver",
+    "focus": "tasseled_focus",
+    "shield": "tower_shield",
     "helmet": "hunter_hood",
     "chest": "vaal_cuirass",
     "body": "vaal_cuirass",
     "armour": "vaal_cuirass",
-    "gloves": "hunter_hood",
+    "gloves": "gauze_wraps",
     "boots": "lizardscale_boots",
     "ring": "ruby_ring",
     "ring1": "ruby_ring",
     "ring2": "ruby_ring",
     "amulet": "solar_amulet",
-    "belt": "ruby_ring",
+    "belt": "heavy_belt",
 }
 
 _CRAFT_KEYWORD_TO_BASE: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("midnight dirk", "obsidian dagger", "bloodletting dagger", "charged dirk", "hexed blade", "honed dagger", "ritual dagger", "crescent dagger", "dagger", "daga"), "gothic_dagger"),
-    (("ruination maul", "two hand mace", "mace", "maul", "hammer", "sword", "axe", "maza", "espada", "hacha", "spear", "lanza", "flail", "quarterstaff"), "crumbling_maul"),
-    (("gemini bow", "dualstring bow", "bow", "crossbow", "arco", "ballesta"), "dualstring_bow"),
+    (("ritual dagger", "crescent dagger"), "ritual_dagger"),
+    (("midnight dirk", "obsidian dagger", "bloodletting dagger", "charged dirk", "hexed blade", "honed dagger", "dagger", "daga"), "gothic_dagger"),
+    (("quarterstaff", "bastón de guerra"), "gothic_quarterstaff"),
+    (("spear", "lanza"), "seaglass_spear"),
+    (("crossbow", "ballesta"), "bombard_crossbow"),
+    (("quiver", "carcaj"), "broadhead_quiver"),
+    (("focus", "foco"), "tasseled_focus"),
+    (("tower shield", "shield", "escudo"), "tower_shield"),
+    (("ruination maul", "two hand mace", "mace", "maul", "hammer", "sword", "axe", "maza", "espada", "hacha", "flail"), "crumbling_maul"),
+    (("gemini bow", "dualstring bow", "bow", "arco"), "dualstring_bow"),
     (("attuned wand", "wand", "varita"), "attuned_wand"),
     (("omen sceptre", "sceptre", "cetro", "staff", "bastón", "baston"), "omen_sceptre"),
     (("vile robe", "silk robe", "energy shield robe", "robe", "vestment", "túnica", "tunica"), "hexer_robe"),
+    (("falconer jacket",), "falconer_jacket"),
+    (("reckoner jacket",), "reckoner_jacket"),
     (("utzaal cuirass", "cuirass", "plate", "body armour", "chest", "armadura corporal", "pechera", "brigandine", "coat", "vest"), "vaal_cuirass"),
-    (("dragonscale boots", "greaves", "slippers", "sandals", "shoes", "boots", "botas"), "lizardscale_boots"),
-    (("viper cap", "helmet", "hood", "helm", "crown", "circlet", "mask", "casco", "capucha", "gloves", "guantes", "wraps", "gauntlets", "mitts"), "hunter_hood"),
+    (("bladed shoes",), "bladed_shoes"),
+    (("wrapped sandals", "sandals"), "expert_sandals"),
+    (("dragonscale boots", "greaves", "slippers", "shoes", "boots", "botas"), "lizardscale_boots"),
+    (("gauze wraps", "titan gauntlets", "silk gloves", "spined bracers", "gloves", "guantes", "wraps", "gauntlets", "mitts", "bracers"), "gauze_wraps"),
+    (("heavy belt", "fine belt", "utility belt", "double belt", "mail belt", "belt", "cinturón", "cinturon"), "heavy_belt"),
+    (("faridun mask",), "faridun_mask"),
+    (("kamasa tiara", "tiara"), "tiara_helmet"),
+    (("greathelm",), "greathelm_armour"),
+    (("viper cap", "helmet", "hood", "helm", "crown", "circlet", "mask", "casco", "capucha"), "hunter_hood"),
+    (("lunar amulet",), "lunar_amulet"),
+    (("stellar amulet",), "stellar_amulet"),
+    (("gold amulet",), "gold_amulet"),
+    (("amber amulet",), "amber_amulet"),
+    (("jade amulet",), "jade_amulet"),
+    (("lapis amulet",), "lapis_amulet"),
+    (("crimson amulet",), "crimson_amulet"),
+    (("azure amulet",), "azure_amulet"),
+    (("bloodstone amulet",), "bloodstone_amulet"),
     (("solar amulet", "amulet", "amuleto"), "solar_amulet"),
-    (("ruby ring", "amethyst ring", "sapphire ring", "topaz ring", "iron ring", "gold ring", "prismatic ring", "ring", "anillo", "belt", "cinturón", "cinturon"), "ruby_ring"),
+    (("sapphire ring",), "sapphire_ring"),
+    (("topaz ring",), "topaz_ring"),
+    (("amethyst ring",), "amethyst_ring"),
+    (("prismatic ring",), "prismatic_ring"),
+    (("breach ring",), "breach_ring"),
+    (("iron ring",), "iron_ring"),
+    (("emerald ring",), "emerald_ring"),
+    (("gold ring",), "gold_ring"),
+    (("unset ring",), "unset_ring"),
+    (("ruby ring", "ring", "anillo"), "ruby_ring"),
 )
 
 _CRAFT_MOD_PATTERNS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     (re.compile(r"increased\s+physical\s+damage|daño\s+f[ií]sico\s+aumentado", re.I), ("phys_pct",)),
     (re.compile(r"(?:adds|añade|agrega)\b.*\b(?:physical\s+damage|daño\s+f[ií]sico)", re.I), ("flat_phys", "flat_phys_jew")),
     (re.compile(r"(?:adds|añade|agrega)\b.*\b(?:fire\s+damage|daño\s+de\s+fuego)", re.I), ("flat_fire_w", "flat_fire_jew")),
-    (re.compile(r"(?:adds|añade|agrega)\b.*\b(?:cold\s+damage|daño\s+de\s+fr[ií]o)", re.I), ("flat_cold_w",)),
-    (re.compile(r"(?:adds|añade|agrega)\b.*\b(?:lightning\s+damage|daño\s+de\s+rayo)", re.I), ("flat_light_w",)),
+    (re.compile(r"(?:adds|añade|agrega)\b.*\b(?:cold\s+damage|daño\s+de\s+fr[ií]o)", re.I), ("flat_cold_w", "flat_cold_jew")),
+    (re.compile(r"(?:adds|añade|agrega)\b.*\b(?:lightning\s+damage|daño\s+de\s+rayo)", re.I), ("flat_light_w", "flat_light_jew")),
+    (re.compile(r"damage\s+with\s+bow\s+skills|daño\s+con\s+habilidades\s+de\s+arco", re.I), ("bow_dmg_quiver",)),
+    (re.compile(r"projectile\s+speed|velocidad\s+de\s+proyectil", re.I), ("proj_speed_quiver",)),
     (re.compile(r"accuracy\s+rating|precisi[oó]n", re.I), ("accuracy",)),
-    (re.compile(r"attack\s+speed|velocidad\s+de\s+ataque", re.I), ("attack_speed",)),
+    (re.compile(r"attack\s+speed|velocidad\s+de\s+ataque", re.I), ("attack_speed", "attack_speed_gloves")),
     (re.compile(r"cast\s+speed|velocidad\s+de\s+lanzamiento", re.I), ("cast_speed", "cast_speed_amu")),
     (re.compile(r"critical\s+hit\s+chance\s+for\s+spells|cr[ií]tico.*hechiz", re.I), ("crit_spell",)),
-    (re.compile(r"critical\s+damage\s+bonus|bonificaci[oó]n\s+de\s+daño\s+cr[ií]tico|daño\s+cr[ií]tico", re.I), ("crit_bonus_w",)),
-    (re.compile(r"critical\s+hit\s+chance|probabilidad\s+de\s+(?:golpe|impacto)\s+cr[ií]tico", re.I), ("crit_chance_w",)),
-    (re.compile(r"level\s+of\s+all\s+melee\s+skills|nivel.*habilidades.*cuerpo\s+a\s+cuerpo", re.I), ("level_melee",)),
-    (re.compile(r"level\s+of\s+all\s+projectile\s+skills|nivel.*habilidades.*proyectil", re.I), ("level_proj",)),
-    (re.compile(r"level\s+of\s+all\s+(?:spell|minion|cold|fire|lightning|chaos)\s+skills|nivel.*habilidades.*hechiz", re.I), ("level_spell", "level_all_amu")),
-    (re.compile(r"spell\s+damage|daño\s+de\s+hechiz", re.I), ("spell_dmg",)),
+    (re.compile(r"critical\s+damage\s+bonus|bonificaci[oó]n\s+de\s+daño\s+cr[ií]tico|daño\s+cr[ií]tico", re.I), ("crit_bonus_w", "crit_bonus_jew")),
+    (re.compile(r"critical\s+hit\s+chance|probabilidad\s+de\s+(?:golpe|impacto)\s+cr[ií]tico", re.I), ("crit_chance_w", "crit_chance_jew")),
+    (re.compile(r"level\s+of\s+all\s+melee\s+skills|nivel.*habilidades.*cuerpo\s+a\s+cuerpo", re.I), ("level_melee", "level_melee_amu", "level_melee_gloves")),
+    (re.compile(r"level\s+of\s+all\s+projectile\s+skills|nivel.*habilidades.*proyectil", re.I), ("level_proj", "level_proj_amu", "level_proj_quiver")),
+    (re.compile(r"level\s+of\s+all\s+minion\s+skills|nivel.*habilidades.*esbirro", re.I), ("level_minion_amu",)),
+    (re.compile(r"level\s+of\s+all\s+skill\s+gems|nivel.*todas\s+las\s+gemas", re.I), ("level_all_skills_amu",)),
+    (re.compile(r"level\s+of\s+all\s+(?:spell|cold|fire|lightning|chaos)\s+skills|nivel.*habilidades.*hechiz", re.I), ("level_spell", "level_all_amu")),
+    (re.compile(r"spell\s+damage|daño\s+de\s+hechiz", re.I), ("spell_dmg", "spell_dmg_amu")),
     (re.compile(r"extra\s+cold\s+damage|daño\s+de\s+fr[ií]o\s+extra", re.I), ("gain_cold_c",)),
     (re.compile(r"extra\s+lightning\s+damage|daño\s+de\s+rayo\s+extra", re.I), ("gain_light_c",)),
     (re.compile(r"extra\s+fire\s+damage|daño\s+de\s+fuego\s+extra", re.I), ("gain_fire_c",)),
     (re.compile(r"movement\s+speed|velocidad\s+de\s+movimiento", re.I), ("move_speed",)),
     (re.compile(r"to\s+spirit|a\s+esp[ií]ritu|\bspirit\b", re.I), ("spirit_arm", "spirit_amu")),
-    (re.compile(r"mana\s+regeneration|regeneraci[oó]n\s+de\s+man[aá]", re.I), ("mana_regen_c",)),
-    (re.compile(r"maximum\s+life|vida\s+m[aá]xima", re.I), ("life_arm", "life_jew")),
+    (re.compile(r"mana\s+regeneration|regeneraci[oó]n\s+de\s+man[aá]", re.I), ("mana_regen_c", "mana_regen_jew")),
+    (re.compile(r"increased\s+maximum\s+energy\s+shield", re.I), ("es_pct_amu",)),
+    (re.compile(r"to\s+maximum\s+energy\s+shield", re.I), ("es_flat_jew", "def_flat")),
+    (re.compile(r"increased\s+armour\s+and\s+evasion", re.I), ("global_def_amu", "def_pct")),
+    (re.compile(r"maximum\s+life|vida\s+m[aá]xima", re.I), ("life_arm", "life_jew", "life_belt")),
     (re.compile(r"maximum\s+mana|man[aá]\s+m[aá]ximo", re.I), ("max_mana_c", "mana_arm", "mana_jew")),
     (re.compile(r"increased\s+(?:armour|evasion|energy\s+shield)|armadura,\s*evasi[oó]n", re.I), ("def_pct",)),
     (re.compile(r"to\s+(?:armour|evasion\s+rating|maximum\s+energy\s+shield)|(?:armadura|evasi[oó]n|escudo\s+de\s+energ[ií]a)", re.I), ("def_flat",)),
+    (re.compile(r"all\s+elemental\s+resistances|todas\s+las\s+resistencias", re.I), ("all_ele_res", "res_fire", "res_cold", "res_light")),
     (re.compile(r"fire\s+resistance|resistencia\s+al\s+fuego", re.I), ("res_fire",)),
     (re.compile(r"cold\s+resistance|resistencia\s+al\s+fr[ií]o", re.I), ("res_cold",)),
     (re.compile(r"lightning\s+resistance|resistencia\s+al\s+rayo", re.I), ("res_light",)),
     (re.compile(r"chaos\s+resistance|resistencia\s+al\s+caos", re.I), ("res_chaos",)),
-    (re.compile(r"all\s+elemental\s+resistances|todas\s+las\s+resistencias", re.I), ("res_fire", "res_cold", "res_light")),
     (re.compile(r"all\s+attributes|todos\s+los\s+atributos", re.I), ("all_attr_amu",)),
     (re.compile(r"to\s+strength|\bfuerza\b", re.I), ("attr_str",)),
     (re.compile(r"to\s+dexterity|\bdestreza\b", re.I), ("attr_dex",)),
     (re.compile(r"to\s+intelligence|\binteligencia\b", re.I), ("attr_int",)),
-    (re.compile(r"rarity\s+of\s+items|rareza\s+de\s+objetos", re.I), ("rarity_low",)),
+    (re.compile(r"charm\s+slot|ranura.*talism", re.I), ("charm_slots_belt",)),
+    (re.compile(r"flask\s+charges\s+gained|cargas\s+de\s+frasco", re.I), ("flask_charges_belt",)),
+    (re.compile(r"rarity\s+of\s+items|rareza\s+de\s+objetos", re.I), ("rarity_low", "rarity_prefix_jew")),
     (re.compile(r"regenerate\s+.*\blife\s+per\s+second|regeneraci[oó]n\s+de\s+vida", re.I), ("life_regen_low",)),
     (re.compile(r"light\s+radius|radio\s+de\s+luz", re.I), ("light_radius_w",)),
 )

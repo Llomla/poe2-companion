@@ -7006,6 +7006,86 @@ Item Level: 80
             w.close()
             w.deleteLater()
 
+    def test_v241_f9_fallback_ctrl_c_on_rings_and_normal_ring_base(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.item_evaluator import parse_detailed_clipboard_item
+        from poe2_companion.trade_api import Poe2TradeClient, TradeSearchResult
+        from poe2_companion.ui_main import MainWindow
+
+        # 1) Fallback automático Ctrl+Alt+C -> Ctrl+C plano cuando PoE 2 ignora Ctrl+Alt+C en un anillo
+        _app = QApplication.instance() or QApplication([])
+        clip = _app.clipboard()
+        clip.clear()
+        calls: list[bool] = []
+        evaluated: list[bool] = []
+        notified: list[str] = []
+
+        ring_clip = (
+            "Item Class: Rings\nRarity: Unique\nIcefang Orbit\nIron Ring\n--------\n"
+            "Item Level: 79\n--------\nAdds 1 to 4 Physical Damage to Attacks (implicit)\n"
+        )
+
+        def _fake_send_ctrl_c(include_alt: bool = False) -> None:
+            calls.append(include_alt)
+            if not include_alt:
+                clip.setText(ring_clip)
+
+        fake_win = SimpleNamespace(
+            _hover_capture_mode="eval",
+            _hover_capture_busy=True,
+            _hover_poll_attempts=0,
+            _hover_fallback_stage=0,
+            _saved_pre_capture_clip="",
+            settings={"price_check_hotkey": "F9"},
+            evaluate_and_price_clipboard=lambda from_hotkey=False: evaluated.append(from_hotkey),
+            _register_clipboard_as_equipped=lambda: None,
+            _register_clipboard_as_inventory_item=lambda: None,
+            _notify_price_message=lambda msg, force_floating=False: notified.append(msg),
+        )
+        fake_win._poll_auto_copied_item = lambda: MainWindow._poll_auto_copied_item(fake_win)  # type: ignore[arg-type]
+
+        with patch("poe2_companion.ui_main.send_ctrl_c_to_active_window", side_effect=_fake_send_ctrl_c), patch(
+            "poe2_companion.ui_main.QTimer.singleShot", lambda _ms, fn: fn()
+        ):
+            MainWindow._dispatch_auto_ctrl_c(fake_win)  # type: ignore[arg-type]
+
+        self.assertEqual(calls, [True, False])
+        self.assertEqual(evaluated, [True])
+        self.assertEqual(notified, [])
+        self.assertFalse(fake_win._hover_capture_busy)
+
+        # 2) Base blanca Normal (Breach Ring iLvl 82) busca por type + rarity=normal + ilvl.min=82
+        tc = Poe2TradeClient()
+        tc.stat_ids = {"total_life": "pseudo.pseudo_total_life"}
+        captured_payloads: list[dict] = []
+
+        def _fake_run(**kwargs):
+            captured_payloads.append(kwargs["payload"])
+            return TradeSearchResult(
+                item_query=kwargs["label"],
+                league=kwargs["league"],
+                query_id="q1",
+                total_found=10,
+                trade_url="https://example.com",
+                min_price_label="5 Chaos",
+                median_price_label="~6 Chaos",
+                listings=[],
+            )
+
+        tc._run_search_and_fetch = MagicMock(side_effect=_fake_run)  # type: ignore[method-assign]
+        breach = parse_detailed_clipboard_item(
+            "Item Class: Rings\nRarity: Normal\nBreach Ring\n--------\nItem Level: 82\n--------\nMaximum Quality is 50% (implicit)\n"
+        )
+        assert breach is not None
+        tc.search_rare_item_market(breach, league="Conquerors of Wraeclast", slot_family="ring")
+        self.assertEqual(len(captured_payloads), 1)
+        q = captured_payloads[0]["query"]
+        self.assertEqual(q["type"], "Breach Ring")
+        self.assertEqual(q["filters"]["type_filters"]["filters"]["rarity"]["option"], "normal")
+        self.assertEqual(q["filters"]["type_filters"]["filters"]["ilvl"]["min"], 82)
+
 
 if __name__ == "__main__":
     unittest.main()

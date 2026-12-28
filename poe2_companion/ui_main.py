@@ -399,6 +399,7 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         self._inventory_scan_warned_no_inv: bool = False
         self._saved_pre_capture_clip: str = ""
         self._hover_poll_attempts: int = 0
+        self._hover_fallback_stage: int = 0
         self._shutting_down: bool = False
         self._saw_poe2_running: bool = False
         self._proc_check_ticks: int = 0
@@ -2189,6 +2190,7 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         self._saved_pre_capture_clip = cb.text() or ""
         cb.clear()
         self._hover_poll_attempts = 0
+        self._hover_fallback_stage = 0
 
         QTimer.singleShot(15, self._dispatch_auto_ctrl_c)
 
@@ -2215,7 +2217,21 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             return
 
         self._hover_poll_attempts += 1
-        if self._hover_poll_attempts < 9:
+        # En anillos/únicos de PoE 2, Ctrl+Alt+C puede ser interceptado por ALT INSPECT / comparación doble.
+        # Si el portapapeles sigue vacío, reintentar automáticamente con Ctrl+C plano (sin Alt).
+        if self._hover_poll_attempts == 4 and self._hover_fallback_stage == 0:
+            self._hover_fallback_stage = 1
+            try:
+                send_ctrl_c_to_active_window(include_alt=False)
+            except Exception:
+                pass
+        elif self._hover_poll_attempts == 9 and self._hover_fallback_stage == 1:
+            self._hover_fallback_stage = 2
+            try:
+                send_ctrl_c_to_active_window(include_alt=False)
+            except Exception:
+                pass
+        if self._hover_poll_attempts < 14:
             QTimer.singleShot(30, self._poll_auto_copied_item)
             return
 

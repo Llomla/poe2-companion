@@ -1503,6 +1503,43 @@ class Poe2TradeClient:
         if int(min_ilvl or 0) > 0:
             type_filters["ilvl"] = {"min": int(min_ilvl)}
 
+        # Bases blancas Normal (ej. Breach Ring iLvl 82, bases de crafteo) sin mods explícitos: buscar por base + rareza normal
+        if (
+            (item.rarity or "").strip().lower() == "normal"
+            and not getattr(item, "explicit_mod_lines", None)
+            and (item.base_type or "").strip()
+            and not is_jewel
+        ):
+            n_type_flt: dict[str, Any] = {"rarity": {"option": "normal"}}
+            if cat:
+                n_type_flt["category"] = {"option": cat}
+            eff_ilvl = int(min_ilvl or 0) or (int(item.ilvl) if int(item.ilvl or 0) >= 78 else 0)
+            if eff_ilvl > 0:
+                n_type_flt["ilvl"] = {"min": eff_ilvl}
+            n_flt: dict[str, Any] = {"type_filters": {"filters": n_type_flt}}
+            if corrupted_filter in ("true", "false"):
+                n_flt["misc_filters"] = {"filters": {"corrupted": {"option": corrupted_filter}}}
+            n_query: dict[str, Any] = {
+                "type": item.base_type.strip(),
+                "status": {"option": online_option},
+                "stats": [{"type": "and", "filters": []}],
+                "filters": n_flt,
+            }
+            n_summary = f"Base blanca: {item.base_type.strip()}"
+            if eff_ilvl > 0:
+                n_summary += f" | iLvl ≥ {eff_ilvl}"
+            if cat:
+                n_summary += f"  •  Ranura: {slot_family} ({cat})"
+            return self._run_search_and_fetch(
+                label=f"[Base] {item.base_type.strip()}",
+                league=league,
+                payload={"query": n_query, "sort": {"price": "asc"}},
+                allow_term_fallback=False,
+                online_option=online_option,
+                filters_summary=n_summary,
+                max_fetch=10,
+            )
+
         # Joyas (Rubí, Esmeralda, Zafiro, Time-Lost) y fallback universal de mods explícitos contra /data/stats
         if is_jewel or (not stat_candidates and not equip_filters and item.mod_lines):
             if not self.explicit_stat_map:

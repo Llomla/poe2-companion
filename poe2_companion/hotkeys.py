@@ -23,7 +23,9 @@ MOD_CONTROL = 0x0002
 MOD_NOREPEAT = 0x4000
 
 VK_CONTROL = 0x11
+VK_LCONTROL = 0xA2
 VK_ALT = 0x12
+VK_LMENU = 0xA4
 VK_SPACE = 0x20
 VK_C = 0x43
 VK_D = 0x44
@@ -236,7 +238,7 @@ def send_ctrl_c_to_active_window(include_alt: bool = False) -> None:
         return
     _ensure_win32_signatures()
     user32 = ctypes.windll.user32
-    trigger_vks = (VK_F6, VK_F9, VK_F10, VK_F11, VK_ALT, VK_D, VK_E)
+    trigger_vks = (VK_F6, VK_F9, VK_F10, VK_F11, VK_D, VK_E) + (() if include_alt else (VK_ALT,))
     for _ in range(10):
         if any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in trigger_vks):
             time.sleep(0.012)
@@ -250,30 +252,25 @@ def send_ctrl_c_to_active_window(include_alt: bool = False) -> None:
 
     try:
         if not ctrl_already_down:
-            _send_key_event(VK_CONTROL, key_up=False)
+            _send_key_event(VK_LCONTROL, key_up=False)
             pressed_ctrl = True
-            time.sleep(0.018)
-        elif not bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000):
-            ctrl_already_down = False
-            _send_key_event(VK_CONTROL, key_up=False)
-            pressed_ctrl = True
-            time.sleep(0.018)
+            time.sleep(0.022)
 
         if include_alt and not alt_already_down:
-            _send_key_event(VK_ALT, key_up=False)
+            _send_key_event(VK_LMENU, key_up=False)
             pressed_alt = True
-            time.sleep(0.018)
+            time.sleep(0.022)
 
         _send_key_event(VK_C, key_up=False)
-        time.sleep(0.018)
+        time.sleep(0.020)
         _send_key_event(VK_C, key_up=True)
-        time.sleep(0.010)
+        time.sleep(0.012)
     finally:
         if pressed_alt:
-            _send_key_event(VK_ALT, key_up=True)
+            _send_key_event(VK_LMENU, key_up=True)
             time.sleep(0.008)
         if pressed_ctrl:
-            _send_key_event(VK_CONTROL, key_up=True)
+            _send_key_event(VK_LCONTROL, key_up=True)
 
 
 def get_foreground_window_title() -> str:

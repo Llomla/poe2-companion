@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
@@ -492,46 +493,57 @@ class CharacterHubWidget(QWidget):
         # Barra superior: perfil, tema y acciones en 1 clic
         bar = QFrame()
         bar.setObjectName("Card")
-        bl = QHBoxLayout(bar)
-        bl.setContentsMargins(10, 7, 10, 7)
-        bl.setSpacing(7)
+        bl = QVBoxLayout(bar)
+        bl.setContentsMargins(10, 6, 10, 6)
+        bl.setSpacing(5)
 
-        bl.addWidget(QLabel("<b>Perfil:</b>"))
+        bar_r1 = QHBoxLayout()
+        bar_r1.setSpacing(7)
+        bar_r1.addWidget(QLabel("<b>Perfil:</b>"))
         self.cmb_filter_strict = QComboBox()
+        self.cmb_filter_strict.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_filter_strict.setMinimumContentsLength(10)
         self.cmb_filter_strict.addItem("🌟 Progresivo 1→T15+ (Auto)", "dynamic")
         self.cmb_filter_strict.addItem("Campaña (Nv.1-45)", "campaign")
         self.cmb_filter_strict.addItem("Mapas (T1-T10)", "balanced")
         self.cmb_filter_strict.addItem("Endgame (T11-T15)", "endgame")
         self.cmb_filter_strict.addItem("Uber Estricto", "uber")
         self.cmb_filter_strict.currentIndexChanged.connect(self._on_filter_preset_changed)
-        bl.addWidget(self.cmb_filter_strict)
+        bar_r1.addWidget(self.cmb_filter_strict, 1)
 
-        bl.addWidget(QLabel("<b>Tema:</b>"))
+        bar_r1.addWidget(QLabel("<b>Tema:</b>"))
         self.cmb_filter_theme = QComboBox()
+        self.cmb_filter_theme.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_filter_theme.setMinimumContentsLength(10)
         for tid, tdata in FILTER_THEMES.items():
             self.cmb_filter_theme.addItem(tdata["label"], tid)
         self.cmb_filter_theme.currentIndexChanged.connect(self._on_filter_control_changed)
-        bl.addWidget(self.cmb_filter_theme)
+        bar_r1.addWidget(self.cmb_filter_theme, 1)
+        bl.addLayout(bar_r1)
 
-        bl.addStretch(1)
-        btn_install = QPushButton("⚡ Instalar en PoE 2 (1 Clic)")
+        bar_r2 = QHBoxLayout()
+        bar_r2.setSpacing(6)
+        btn_install = QPushButton("⚡ Instalar en PoE 2")
         btn_install.setObjectName("PrimaryBtn")
-        btn_install.setToolTip("Guarda directamente en Documents\\My Games\\Path of Exile 2\\ sin diálogo.")
+        btn_install.setToolTip("Guarda en 1 clic en Documents\\My Games\\Path of Exile 2\\ sin diálogo.")
         btn_install.clicked.connect(self._install_filter_one_click)
-        bl.addWidget(btn_install)
+        bar_r2.addWidget(btn_install)
 
-        btn_save = QPushButton("💾 Guardar como…")
+        btn_save = QPushButton("💾 Guardar…")
+        btn_save.setToolTip("Guardar el archivo .filter en la carpeta que elijas")
         btn_save.clicked.connect(self._save_filter_file)
-        bl.addWidget(btn_save)
+        bar_r2.addWidget(btn_save)
 
         btn_copy = QPushButton("📋 Copiar")
         btn_copy.clicked.connect(self._copy_filter_text)
-        bl.addWidget(btn_copy)
+        bar_r2.addWidget(btn_copy)
 
         btn_open_dir = QPushButton("📂 Carpeta")
         btn_open_dir.setToolTip("Abre la carpeta de filtros de Path of Exile 2")
         btn_open_dir.clicked.connect(self._open_poe2_filter_dir)
-        bl.addWidget(btn_open_dir)
+        bar_r2.addWidget(btn_open_dir)
+        bar_r2.addStretch(1)
+        bl.addLayout(bar_r2)
         lay.addWidget(bar)
 
         # Cuerpo principal: izquierda = Checklist y ajustes | derecha = Vista previa visual / código
@@ -541,7 +553,7 @@ class CharacterHubWidget(QWidget):
         left_scroll = QScrollArea()
         left_scroll.setWidgetResizable(True)
         left_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         left_scroll.setStyleSheet("background: transparent;")
         left_inner = QWidget()
         ll = QVBoxLayout(left_inner)
@@ -555,69 +567,75 @@ class CharacterHubWidget(QWidget):
         fg.setVerticalSpacing(4)
         fg.addWidget(QLabel("Arma:"), 0, 0)
         self.cmb_filter_weapon = QComboBox()
+        self.cmb_filter_weapon.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_filter_weapon.setMinimumContentsLength(10)
         for wk, wl in WEAPON_FOCUS_OPTIONS:
             self.cmb_filter_weapon.addItem(wl, wk)
         self.cmb_filter_weapon.currentIndexChanged.connect(self._on_filter_control_changed)
         fg.addWidget(self.cmb_filter_weapon, 0, 1)
 
-        fg.addWidget(QLabel("Defensa:"), 0, 2)
+        fg.addWidget(QLabel("Defensa:"), 1, 0)
         self.cmb_filter_defense = QComboBox()
+        self.cmb_filter_defense.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_filter_defense.setMinimumContentsLength(10)
         for dk, dl in DEFENSE_FOCUS_OPTIONS:
             self.cmb_filter_defense.addItem(dl, dk)
         self.cmb_filter_defense.currentIndexChanged.connect(self._on_filter_control_changed)
-        fg.addWidget(self.cmb_filter_defense, 0, 3)
+        fg.addWidget(self.cmb_filter_defense, 1, 1)
 
         self.lbl_filter_auto_focus = QLabel("Auto detectó: Todas las armas · Todas las defensas")
+        self.lbl_filter_auto_focus.setWordWrap(True)
+        self.lbl_filter_auto_focus.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_filter_auto_focus.setStyleSheet("color:#93c5fd; font-size:10.5px;")
-        fg.addWidget(self.lbl_filter_auto_focus, 1, 0, 1, 4)
+        fg.addWidget(self.lbl_filter_auto_focus, 2, 0, 1, 2)
         ll.addWidget(grp_focus)
 
         # Umbrales y sonido
         grp_thr = QGroupBox("⚙️ Umbrales y Sonido")
         tg = QGridLayout(grp_thr)
         tg.setHorizontalSpacing(8)
-        tg.setVerticalSpacing(5)
+        tg.setVerticalSpacing(4)
         tg.addWidget(QLabel("iLvl crafteo ≥"), 0, 0)
         self.spn_filter_ilvl = QSpinBox()
         self.spn_filter_ilvl.setRange(1, 84)
         self.spn_filter_ilvl.valueChanged.connect(self._on_filter_control_changed)
         tg.addWidget(self.spn_filter_ilvl, 0, 1)
 
-        tg.addWidget(QLabel("Waystone T ≥"), 0, 2)
+        tg.addWidget(QLabel("Waystone T ≥"), 1, 0)
         self.spn_filter_ws = QSpinBox()
         self.spn_filter_ws.setRange(1, 16)
         self.spn_filter_ws.valueChanged.connect(self._on_filter_control_changed)
-        tg.addWidget(self.spn_filter_ws, 0, 3)
+        tg.addWidget(self.spn_filter_ws, 1, 1)
 
-        tg.addWidget(QLabel("Oro mín."), 1, 0)
+        tg.addWidget(QLabel("Oro mín."), 2, 0)
         self.spn_filter_gold = QSpinBox()
         self.spn_filter_gold.setRange(0, 5000)
         self.spn_filter_gold.setSingleStep(50)
         self.spn_filter_gold.valueChanged.connect(self._on_filter_control_changed)
-        tg.addWidget(self.spn_filter_gold, 1, 1)
+        tg.addWidget(self.spn_filter_gold, 2, 1)
 
-        tg.addWidget(QLabel("Tier Unid ≥"), 1, 2)
+        tg.addWidget(QLabel("Tier Unid ≥"), 3, 0)
         self.spn_filter_unid = QSpinBox()
         self.spn_filter_unid.setRange(1, 5)
         self.spn_filter_unid.valueChanged.connect(self._on_filter_control_changed)
-        tg.addWidget(self.spn_filter_unid, 1, 3)
+        tg.addWidget(self.spn_filter_unid, 3, 1)
 
-        tg.addWidget(QLabel("Calidad Excep. ≥"), 2, 0)
+        tg.addWidget(QLabel("Calidad Excep. ≥"), 4, 0)
         self.spn_filter_exc_qual = QSpinBox()
         self.spn_filter_exc_qual.setRange(15, 30)
         self.spn_filter_exc_qual.setSuffix("%")
         self.spn_filter_exc_qual.valueChanged.connect(self._on_filter_control_changed)
-        tg.addWidget(self.spn_filter_exc_qual, 2, 1)
+        tg.addWidget(self.spn_filter_exc_qual, 4, 1)
 
-        tg.addWidget(QLabel("Cambio defensa Nv."), 2, 2)
+        tg.addWidget(QLabel("Cambio defensa Nv."), 5, 0)
         self.spn_filter_trans_area = QSpinBox()
         self.spn_filter_trans_area.setRange(1, 80)
         self.spn_filter_trans_area.valueChanged.connect(self._on_filter_control_changed)
-        tg.addWidget(self.spn_filter_trans_area, 2, 3)
+        tg.addWidget(self.spn_filter_trans_area, 5, 1)
 
         self.chk_filter_sounds = QCheckBox("🔊 Sonidos")
         self.chk_filter_sounds.toggled.connect(self._on_filter_sounds_toggled)
-        tg.addWidget(self.chk_filter_sounds, 3, 0, 1, 1)
+        tg.addWidget(self.chk_filter_sounds, 6, 0, 1, 2)
 
         vol_row = QHBoxLayout()
         vol_row.setSpacing(6)
@@ -634,20 +652,20 @@ class CharacterHubWidget(QWidget):
         self.btn_test_filter_sound.setToolTip("Reproducir sonido de ejemplo al volumen actual")
         self.btn_test_filter_sound.clicked.connect(self._play_test_filter_sound)
         vol_row.addWidget(self.btn_test_filter_sound)
-        tg.addLayout(vol_row, 3, 1, 1, 3)
+        tg.addLayout(vol_row, 7, 0, 1, 2)
         ll.addWidget(grp_thr)
 
-        # Checklist de categorías (19 opciones)
+        # Checklist de categorías (1 columna limpia para evitar recorte horizontal)
         def _add_checklist_group(title: str, items: list[tuple[str, str]]) -> None:
             grp = QGroupBox(title)
-            gl = QGridLayout(grp)
-            gl.setHorizontalSpacing(10)
-            gl.setVerticalSpacing(4)
-            for i, (field_name, label) in enumerate(items):
+            gl = QVBoxLayout(grp)
+            gl.setContentsMargins(8, 6, 8, 6)
+            gl.setSpacing(3)
+            for field_name, label in items:
                 cb = QCheckBox(label)
                 cb.toggled.connect(self._on_filter_control_changed)
                 self._filter_checks[field_name] = cb
-                gl.addWidget(cb, i // 2, i % 2)
+                gl.addWidget(cb)
             ll.addWidget(grp)
 
         _add_checklist_group(
@@ -700,7 +718,7 @@ class CharacterHubWidget(QWidget):
         )
 
         # Bases personalizadas
-        grp_custom = QGroupBox("⭐ Bases personalizadas (separadas por coma)")
+        grp_custom = QGroupBox("⭐ Bases personalizadas (por coma)")
         cg = QVBoxLayout(grp_custom)
         cg.setSpacing(4)
         self.txt_filter_custom_show = QLineEdit()
@@ -715,32 +733,33 @@ class CharacterHubWidget(QWidget):
         cg.addWidget(QLabel("<span style='color:#fca5a5;font-size:10.5px;'>Ocultar siempre:</span>"))
         cg.addWidget(self.txt_filter_custom_hide)
 
-        qrow = QHBoxLayout()
-        qrow.setSpacing(5)
+        qrow = QGridLayout()
+        qrow.setHorizontalSpacing(5)
+        qrow.setVerticalSpacing(4)
         b_all = QPushButton("✅ Todo")
         b_all.setStyleSheet("font-size:10.5px; padding:3px 7px;")
         b_all.clicked.connect(self._filter_check_all)
-        qrow.addWidget(b_all)
+        qrow.addWidget(b_all, 0, 0)
         b_rec = QPushButton("🎯 Recomendado")
         b_rec.setStyleSheet("font-size:10.5px; padding:3px 7px;")
         b_rec.clicked.connect(self._on_filter_preset_changed)
-        qrow.addWidget(b_rec)
+        qrow.addWidget(b_rec, 0, 1)
         b_imp = QPushButton("📥 Importar reglas…")
         b_imp.setStyleSheet("font-size:10.5px; padding:3px 7px;")
         b_imp.clicked.connect(self._import_extra_filter_rules)
-        qrow.addWidget(b_imp)
+        qrow.addWidget(b_imp, 1, 0)
         b_clr = QPushButton("🗑️ Extras")
         b_clr.setStyleSheet("font-size:10.5px; padding:3px 7px;")
         b_clr.setToolTip("Limpia reglas extra importadas")
         b_clr.clicked.connect(self._clear_extra_filter_rules)
-        qrow.addWidget(b_clr)
+        qrow.addWidget(b_clr, 1, 1)
         cg.addLayout(qrow)
 
-        pack_row = QHBoxLayout()
-        pack_row.setSpacing(4)
+        pack_row = QVBoxLayout()
+        pack_row.setSpacing(3)
         for pk_id, (pk_lbl, pk_bases) in FILTER_QUICK_BASE_PACKS.items():
             bp = QPushButton(f"+ {pk_lbl}")
-            bp.setStyleSheet("font-size:10px; padding:2px 6px;")
+            bp.setStyleSheet("font-size:10px; padding:3px 6px; text-align:left;")
             bp.setToolTip(f"Añade: {', '.join(pk_bases[:6])}")
             bp.clicked.connect(lambda _=False, bs=pk_bases, lbl=pk_lbl: self._append_base_pack(bs, lbl))
             pack_row.addWidget(bp)
@@ -751,6 +770,7 @@ class CharacterHubWidget(QWidget):
         left_scroll.setWidget(left_inner)
 
         self.filter_left_tabs = QTabWidget()
+        self.filter_left_tabs.setMinimumWidth(280)
         self.filter_left_tabs.addTab(left_scroll, "☑️ Checklist")
         self.filter_left_tabs.addTab(self._build_custom_rules_subtab(), "🧩 Reglas Propias")
         self.filter_left_tabs.addTab(self._build_category_styles_subtab(), "🎨 Colores y Prioridad")
@@ -758,12 +778,15 @@ class CharacterHubWidget(QWidget):
 
         # Panel derecho: Vista previa visual (tipo suelo PoE 2) + Código .filter + Probar Drop
         right_tabs = QTabWidget()
+        right_tabs.setMinimumWidth(280)
 
         vis_wrap = QWidget()
         vw_lay = QVBoxLayout(vis_wrap)
         vw_lay.setContentsMargins(6, 6, 6, 6)
         vw_lay.setSpacing(6)
         self.lbl_filter_validation = QLabel("✅ Sintaxis PoE 2 válida")
+        self.lbl_filter_validation.setWordWrap(True)
+        self.lbl_filter_validation.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_filter_validation.setTextFormat(Qt.TextFormat.RichText)
         self.lbl_filter_validation.setStyleSheet("color:#6ee7b7; font-size:11px; font-weight:700;")
         vw_lay.addWidget(self.lbl_filter_validation)
@@ -792,12 +815,14 @@ class CharacterHubWidget(QWidget):
         split.addWidget(right_tabs)
         split.setStretchFactor(0, 5)
         split.setStretchFactor(1, 5)
-        split.setSizes([585, 600])
+        split.setSizes([500, 500])
         lay.addWidget(split, 1)
 
         self.lbl_filter_status = QLabel(
             f"Perfil: <b>Global</b> · Carpeta PoE 2: <code>{_esc(str(detect_poe2_filter_dir()))}</code>"
         )
+        self.lbl_filter_status.setWordWrap(True)
+        self.lbl_filter_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_filter_status.setTextFormat(Qt.TextFormat.RichText)
         self.lbl_filter_status.setStyleSheet("color:#a9a192; font-size:11px;")
         lay.addWidget(self.lbl_filter_status)
@@ -1706,6 +1731,8 @@ class CharacterHubWidget(QWidget):
 
         gl.addWidget(QLabel("Clase:"), 2, 0)
         self.cmb_cr_class = QComboBox()
+        self.cmb_cr_class.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_cr_class.setMinimumContentsLength(12)
         for c in FILTER_ITEM_CLASSES:
             self.cmb_cr_class.addItem(c or "(Cualquiera)", c)
         self.cmb_cr_class.currentIndexChanged.connect(self._on_custom_rule_edited)
@@ -1970,8 +1997,13 @@ class CharacterHubWidget(QWidget):
         lay = QVBoxLayout(page)
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(8)
-        lay.addWidget(QLabel("Personaliza colores, tamaño, sonido, rayo e icono de cualquier categoría:"))
+        lbl_cat_intro = QLabel("Personaliza colores, tamaño, sonido, rayo e icono de cualquier categoría:")
+        lbl_cat_intro.setWordWrap(True)
+        lbl_cat_intro.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lay.addWidget(lbl_cat_intro)
         self.cmb_cat_style = QComboBox()
+        self.cmb_cat_style.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_cat_style.setMinimumContentsLength(14)
         for k, lbl in FILTER_CATEGORY_LABELS.items():
             self.cmb_cat_style.addItem(lbl, k)
         self.cmb_cat_style.currentIndexChanged.connect(self._load_selected_category_style)
@@ -2194,14 +2226,23 @@ class CharacterHubWidget(QWidget):
         self._regenerate_filter_preview()
 
     def _build_drop_simulator_subtab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("background:transparent;")
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
-        lay.addWidget(QLabel("Simula un drop real para comprobar si tu filtro actual lo muestra o lo oculta:"))
+        lbl_sim_intro = QLabel("Simula un drop real para comprobar si tu filtro actual lo muestra o lo oculta:")
+        lbl_sim_intro.setWordWrap(True)
+        lbl_sim_intro.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lay.addWidget(lbl_sim_intro)
         gl = QGridLayout()
         self.txt_sim_base = QLineEdit("Midnight Dirk")
         self.cmb_sim_class = QComboBox()
+        self.cmb_sim_class.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_sim_class.setMinimumContentsLength(10)
         for c in FILTER_ITEM_CLASSES:
             self.cmb_sim_class.addItem(c or "(Auto)", c)
         self.cmb_sim_class.setCurrentIndex(max(0, self.cmb_sim_class.findData("Daggers")))
@@ -2245,13 +2286,15 @@ class CharacterHubWidget(QWidget):
 
         self.lbl_sim_result = QLabel("Pulsa 'Probar Drop' para ver el resultado.")
         self.lbl_sim_result.setWordWrap(True)
+        self.lbl_sim_result.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_sim_result.setTextFormat(Qt.TextFormat.RichText)
         self.lbl_sim_result.setStyleSheet(
             "background:#0c0d12; border:1px solid #352f24; border-radius:8px; padding:12px; color:#d6cfc2;"
         )
         lay.addWidget(self.lbl_sim_result)
         lay.addStretch(1)
-        return page
+        scroll.setWidget(page)
+        return scroll
 
     def _run_drop_simulator(self) -> None:
         sim = simulate_drop_in_filter(

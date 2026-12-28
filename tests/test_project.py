@@ -7280,6 +7280,45 @@ Item Level: 80
         self.assertTrue(len(hub.lbl_sim_result.text()) > 20)
         hub.deleteLater()
 
+    def test_v251_filter_tab_layout_no_horizontal_overflow(self) -> None:
+        from PySide6.QtWidgets import QApplication, QTabWidget
+        from poe2_companion.session_tracker import SessionTracker
+        from poe2_companion.ui_character_hub import CharacterHubWidget
+
+        app = QApplication.instance()
+        assert app is not None
+        hub = CharacterHubWidget(session_tracker=SessionTracker())
+        hub.resize(1050, 680)
+        hub.show()
+        hub.sub_tabs.setCurrentIndex(2)
+        app.processEvents()
+
+        flt_page = hub.sub_tabs.widget(2)
+        self.assertLessEqual(
+            flt_page.minimumSizeHint().width(),
+            850,
+            f"flt_page overflow: {flt_page.minimumSizeHint()}",
+        )
+        left_inner = hub.filter_left_tabs.widget(0).widget()
+        self.assertLessEqual(
+            left_inner.minimumSizeHint().width(),
+            540,
+            f"left_inner overflow: {left_inner.minimumSizeHint()}",
+        )
+        right_tabs = [tw for tw in flt_page.findChildren(QTabWidget) if tw is not hub.filter_left_tabs][0]
+        self.assertTrue(right_tabs.isVisible())
+        self.assertEqual(right_tabs.count(), 3)
+        tab_titles = [right_tabs.tabText(i) for i in range(right_tabs.count())]
+        self.assertTrue(any("Probar Drop" in t for t in tab_titles), tab_titles)
+        self.assertLessEqual(
+            right_tabs.geometry().right(),
+            flt_page.width() + 4,
+            f"right_tabs clipped: {right_tabs.geometry()} vs {flt_page.width()}",
+        )
+        self.assertTrue(hub.cmb_filter_weapon.isVisible())
+        self.assertTrue(hub.cmb_filter_defense.isVisible())
+        hub.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main()

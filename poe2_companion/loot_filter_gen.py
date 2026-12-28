@@ -149,7 +149,7 @@ WEAPON_CLASS_MAP: dict[str, list[str]] = {
 }
 
 WEAPON_TOP_CRAFT_BASES: dict[str, list[str]] = {
-    "daggers": ["Midnight Dirk", "Ritual Dagger", "Plate Piercer", "Ornate Knife", "Crescent Dagger", "Obsidian Dagger", "Cinquedea"],
+    "daggers": ["Obsidian Dagger", "Cinquedea", "Midnight Dirk", "Ritual Dagger"],
     "bows": ["Gemini Bow", "Warmonger Bow", "Obliterator Bow", "Primed Quiver", "Visceral Quiver"],
     "crossbows": ["Siege Crossbow", "Desolate Crossbow", "Dyad Crossbow", "Gemini Crossbow"],
     "maces": ["Ruination Maul", "Leaden Greathammer", "Massive Greathammer", "Marauding Mace", "Execratus Hammer"],
@@ -1192,6 +1192,19 @@ def _collect_build_bases(build: Optional[BuildGuide]) -> tuple[list[str], list[s
                     seen_c.add(dbl)
                     craft_bases.append(db_name)
 
+    if build:
+        for st in (build.stages or []):
+            for _sk, rec in (st.recommended_gear or {}).items():
+                if not isinstance(rec, dict):
+                    continue
+                bt = str(rec.get("base_type") or "").strip()
+                if bt:
+                    bt = _POE2_BASE_ALIAS_FIX.get(bt, bt)
+                    btl = bt.lower()
+                    if btl not in seen_c:
+                        seen_c.add(btl)
+                        craft_bases.append(bt)
+
     unique_drop_bases: list[str] = []
     seen_u: set[str] = set()
     chance_bases: list[str] = []
@@ -1332,6 +1345,27 @@ def generate_poe2_loot_filter(
     off_wep_classes = [c for c in ALL_WEAPON_OFFHAND_CLASSES if c not in eff_wep_classes]
     build_wep_top_bases = WEAPON_TOP_CRAFT_BASES.get(eff_wep, [])
     build_arm_top_bases = ARMOUR_DEFENSE_BASES.get(eff_def, [])
+    explicit_build_bases: list[str] = []
+    if build:
+        seen_eb: set[str] = set()
+        for st in (build.stages or []):
+            for _sk, rec in (st.recommended_gear or {}).items():
+                if not isinstance(rec, dict):
+                    continue
+                bt = str(rec.get("base_type") or "").strip()
+                if bt:
+                    bt = _POE2_BASE_ALIAS_FIX.get(bt, bt)
+                    btl = bt.lower()
+                    if btl not in seen_eb:
+                        seen_eb.add(btl)
+                        explicit_build_bases.append(bt)
+    top_white_craft_bases: list[str] = []
+    seen_tw: set[str] = set()
+    for nm in list(build_wep_top_bases) + list(build_arm_top_bases) + explicit_build_bases:
+        nl = nm.lower()
+        if nm and nl not in seen_tw:
+            seen_tw.add(nl)
+            top_white_craft_bases.append(nm)
     combined_craft_bases: list[str] = []
     seen_cb: set[str] = set()
     for nm in list(craft_bases) + list(build_wep_top_bases) + list(build_arm_top_bases):
@@ -2265,21 +2299,35 @@ def generate_poe2_loot_filter(
         )
 
     def _emit_build_gear(out: list[str]) -> None:
-        if cfg.show_build_craft_bases and combined_craft_bases:
-            st_cb, f_cb, s_cb = _style_for("craft_base", 39, 1)
-            _emit_rule(
-                out,
-                f"[9] BASES DE CRAFTEO PARA TU BUILD (iLvl >= {cfg.min_craft_ilvl})",
-                "Show",
-                [f"ItemLevel >= {cfg.min_craft_ilvl}", f"BaseType == {_quote_list(combined_craft_bases)}"],
-                style_tuple=st_cb,
-                font_size=f_cb,
-                sound_id=s_cb,
-                sound_vol=int(vol * 0.75),
-                sounds_enabled=snd_on,
-            )
+        if cfg.show_build_craft_bases:
+            st_cb, f_cb, s_cb = _style_for("craft_base", 36, 1)
+            txt_cb, brd_cb, bg_cb, beam_cb, ico_cb = st_cb
+            if top_white_craft_bases:
+                top_ilvl = max(82, int(cfg.min_craft_ilvl))
+                _emit_rule(
+                    out,
+                    f"[9] BASES BLANCAS/AZULES TOP DE TU BUILD (iLvl >= {top_ilvl})",
+                    "Show",
+                    [f"ItemLevel >= {top_ilvl}", "Rarity <= Magic", f"BaseType == {_quote_list(top_white_craft_bases)}"],
+                    style_tuple=(txt_cb, brd_cb, bg_cb, beam_cb, ico_cb),
+                    font_size=min(37, f_cb),
+                    sound_id=s_cb,
+                    sound_vol=int(vol * 0.65),
+                    sounds_enabled=snd_on,
+                    beam_temp=True,
+                )
+            if combined_craft_bases:
+                _emit_rule(
+                    out,
+                    f"[9a] BASES DE CRAFTEO PARA TU BUILD (RARO, iLvl >= {cfg.min_craft_ilvl})",
+                    "Show",
+                    [f"ItemLevel >= {cfg.min_craft_ilvl}", "Rarity == Rare", f"BaseType == {_quote_list(combined_craft_bases)}"],
+                    style_tuple=(txt_cb, brd_cb, bg_cb, "", ""),
+                    font_size=max(33, min(35, f_cb - 2)),
+                )
 
         st_bg, f_bg, s_bg = _style_for("build_gear", 36, 2)
+        txt_bg, brd_bg, bg_bg, beam_bg, ico_bg = st_bg
         arm_def_conds = _defense_stat_conditions(eff_def)
         area_cond = [f"AreaLevel >= {cfg.leveling_transition_area}"] if cfg.dynamic_leveling_rules and eff_def != "all" else []
         for ut_cond, lbl_t, f_add, s_use in (
@@ -2296,18 +2344,19 @@ def generate_poe2_loot_filter(
                     "Rarity <= Rare",
                     ut_cond,
                 ] + (arm_def_conds if eff_def != "all" else []),
-                style_tuple=st_bg,
+                style_tuple=(txt_bg, brd_bg, bg_bg, beam_bg, ico_bg),
                 font_size=min(45, f_bg + f_add),
                 sound_id=s_use,
-                sound_vol=int(vol * 0.65),
+                sound_vol=int(vol * 0.6),
                 sounds_enabled=snd_on,
+                beam_temp=True,
             )
         _emit_rule(
             out,
             "[9c] ARMAS DE TU BUILD (RARO)",
             "Show",
             [f"Class == {_quote_list(eff_wep_classes)}", "Rarity == Rare"],
-            style_tuple=st_bg,
+            style_tuple=(txt_bg, brd_bg, bg_bg, "", ""),
             font_size=max(32, f_bg - 2),
         )
         if eff_def != "all":
@@ -2316,7 +2365,7 @@ def generate_poe2_loot_filter(
                 f"[9d] ARMADURA DE TU BUILD ({def_label}, RARO)",
                 "Show",
                 area_cond + [f"Class == {_quote_list(ARMOUR_CLASSES)}", "Rarity == Rare"] + arm_def_conds,
-                style_tuple=st_bg,
+                style_tuple=(txt_bg, brd_bg, bg_bg, "", ""),
                 font_size=max(32, f_bg - 2),
             )
 

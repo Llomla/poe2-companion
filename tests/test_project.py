@@ -7400,6 +7400,52 @@ Item Level: 80
                         saw_flux_sub = True
         self.assertTrue(saw_flux_sub)
 
+    def test_v254_white_dagger_crafting_not_noisy_and_only_top_bases(self) -> None:
+        from poe2_companion.loot_filter_gen import (
+            FilterConfig,
+            generate_poe2_loot_filter,
+            simulate_drop_in_filter,
+            validate_poe2_filter_text,
+        )
+        from poe2_companion.models import BuildGuide, BuildStage
+
+        shadow = BuildGuide(
+            title="Shadow Daggers",
+            class_name="Shadow",
+            ascendancy="Infiltrator",
+            stages=[BuildStage(name="Endgame")],
+        )
+        cfg = FilterConfig()
+        cfg.apply_preset("endgame")
+        txt = generate_poe2_loot_filter(shadow, config=cfg)
+        ok, warns, _cnt = validate_poe2_filter_text(txt)
+        self.assertTrue(ok, warns)
+
+        # Superior Honed Dagger blanca (iLvl 78, Qual 5%) NO debe llevar rayo ni sonido ni destacarse
+        sim_honed = simulate_drop_in_filter(
+            txt, item_class="Daggers", base_type="Honed Dagger", rarity="Normal",
+            ilvl=78, area_level=79, drop_level=65, quality=5,
+        )
+        self.assertEqual(sim_honed["action"], "Hide")
+        self.assertEqual(sim_honed["beam"], "")
+        self.assertEqual(sim_honed["sound"], "")
+
+        # Obsidian Dagger blanca iLvl 82 SÍ se muestra con rayo Temp limpio
+        sim_obs = simulate_drop_in_filter(
+            txt, item_class="Daggers", base_type="Obsidian Dagger", rarity="Normal",
+            ilvl=82, area_level=82, drop_level=70, quality=0,
+        )
+        self.assertEqual(sim_obs["action"], "Show")
+        self.assertIn("Temp", sim_obs["beam"])
+
+        # Daga rara genérica sin T3/T4 NO lleva rayo PlayEffect
+        sim_rare_plain = simulate_drop_in_filter(
+            txt, item_class="Daggers", base_type="Honed Dagger", rarity="Rare",
+            ilvl=76, area_level=79, drop_level=65, unid_tier=0,
+        )
+        self.assertEqual(sim_rare_plain["action"], "Show")
+        self.assertEqual(sim_rare_plain["beam"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

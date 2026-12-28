@@ -95,6 +95,8 @@ POE2_1_0_DAGGER_ENDGAME_BASES: list[str] = [
     "Spectral Kris",
     "Honed Dagger",
     "Hexed Blade",
+    "Obsidian Dagger",
+    "Cinquedea",
 ]
 
 DEFAULT_CHANCE_BASES: list[str] = [
@@ -147,7 +149,7 @@ WEAPON_CLASS_MAP: dict[str, list[str]] = {
 }
 
 WEAPON_TOP_CRAFT_BASES: dict[str, list[str]] = {
-    "daggers": ["Midnight Dirk", "Ritual Dagger", "Plate Piercer", "Ornate Knife", "Crescent Dagger"],
+    "daggers": ["Midnight Dirk", "Ritual Dagger", "Plate Piercer", "Ornate Knife", "Crescent Dagger", "Obsidian Dagger", "Cinquedea"],
     "bows": ["Gemini Bow", "Warmonger Bow", "Obliterator Bow", "Prime Quiver", "Visceral Quiver"],
     "crossbows": ["Siege Crossbow", "Desolate Crossbow", "Dyad Crossbow", "Gemini Crossbow"],
     "maces": ["Ruination Maul", "Leaden Greathammer", "Massive Greathammer", "Brigand Mace", "Execratus Hammer"],
@@ -1226,7 +1228,8 @@ def _emit_rule(
     disable_sound: bool = False,
 ) -> None:
     if comment:
-        lines.append(f"# {comment}")
+        clean_comment = re.sub(r"[\r\n]+", " ", str(comment)).strip()
+        lines.append(f"# {clean_comment}")
     lines.append(action)
     for c in conditions:
         lines.append(f"    {c}")
@@ -1299,7 +1302,7 @@ def generate_poe2_loot_filter(
         cfg = config
 
     theme = FILTER_THEMES.get(cfg.color_theme, FILTER_THEMES["poe2_classic"])
-    title = build.title if build else "PoE 2 Build Genérica"
+    title = re.sub(r"\s+", " ", build.title).strip() if (build and build.title) else "PoE 2 Build Genérica"
     vol = max(0, min(300, int(cfg.sound_volume)))
     snd_on = bool(cfg.sounds_enabled and vol > 0)
     craft_bases, unique_drop_bases, chance_bases = _collect_build_bases(build)

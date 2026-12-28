@@ -7319,6 +7319,39 @@ Item Level: 80
         self.assertTrue(hub.cmb_filter_defense.isVisible())
         hub.deleteLater()
 
+    def test_v252_dagger_bases_and_multiline_title_sanitization(self) -> None:
+        from poe2_companion.loot_filter_gen import (
+            FilterConfig,
+            generate_poe2_loot_filter,
+            validate_poe2_filter_text,
+        )
+        from poe2_companion.models import BuildGuide, BuildStage
+
+        wyvern = BuildGuide(
+            title="PoE 2\nWyvern Druid (Leveling & Endgame)",
+            class_name="Druid",
+            ascendancy="Oracle",
+            stages=[BuildStage(name="Endgame")],
+        )
+        cfg = FilterConfig()
+        cfg.apply_preset("dynamic")
+        txt_w = generate_poe2_loot_filter(wyvern, config=cfg)
+        ok_w, warns_w, _cnt_w = validate_poe2_filter_text(txt_w)
+        self.assertTrue(ok_w, warns_w)
+        self.assertIn("PoE 2 Wyvern Druid", txt_w)
+
+        shadow = BuildGuide(
+            title="Shadow Daggers",
+            class_name="Shadow",
+            ascendancy="Infiltrator",
+            stages=[BuildStage(name="Endgame")],
+        )
+        txt_s = generate_poe2_loot_filter(shadow, config=cfg)
+        ok_s, warns_s, _cnt_s = validate_poe2_filter_text(txt_s)
+        self.assertTrue(ok_s, warns_s)
+        self.assertIn("Obsidian Dagger", txt_s)
+        self.assertIn("Cinquedea", txt_s)
+
 
 if __name__ == "__main__":
     unittest.main()

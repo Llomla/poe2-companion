@@ -7352,6 +7352,54 @@ Item Level: 80
         self.assertIn("Obsidian Dagger", txt_s)
         self.assertIn("Cinquedea", txt_s)
 
+    def test_v253_all_generated_basetypes_valid_poe2_1_0_1(self) -> None:
+        import re
+        from poe2_companion.loot_filter_gen import (
+            DEFENSE_FOCUS_OPTIONS,
+            WEAPON_FOCUS_OPTIONS,
+            FilterConfig,
+            generate_poe2_loot_filter,
+            validate_poe2_filter_text,
+        )
+
+        forbidden_exact = {
+            "Thaumaturgic Flux",
+            "Refined Alloy",
+            "Driftwood Club",
+            "Rusty Sword",
+            "Brigand Mace",
+            "Broad Sword",
+            "Plumed Focus",
+            "Prime Quiver",
+            "Slicing Quarterstaff",
+            "Greater Vision Rune",
+            "Kamasa Tiara",
+            "Falconer Jacket",
+            "Titan Gauntlets",
+            "Tasseled Focus",
+            "Silk Gloves",
+        }
+        saw_flux_sub = False
+        for wf, _ in WEAPON_FOCUS_OPTIONS:
+            if wf == "auto":
+                continue
+            for df, _ in DEFENSE_FOCUS_OPTIONS:
+                if df == "auto":
+                    continue
+                cfg = FilterConfig(weapon_focus=wf, defense_focus=df)
+                cfg.apply_preset("dynamic")
+                txt = generate_poe2_loot_filter(None, config=cfg)
+                ok, warns, _cnt = validate_poe2_filter_text(txt)
+                self.assertTrue(ok, f"wf={wf} df={df} warns={warns}")
+                for ln in txt.splitlines():
+                    s = ln.strip()
+                    if s.startswith("BaseType =="):
+                        for tok in re.findall(r'"([^"]+)"', s):
+                            self.assertNotIn(tok, forbidden_exact, f"Token inválido '{tok}' en wf={wf} df={df}")
+                    elif s == 'BaseType "Thaumaturgic Flux"':
+                        saw_flux_sub = True
+        self.assertTrue(saw_flux_sub)
+
 
 if __name__ == "__main__":
     unittest.main()

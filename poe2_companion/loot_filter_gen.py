@@ -150,13 +150,13 @@ WEAPON_CLASS_MAP: dict[str, list[str]] = {
 
 WEAPON_TOP_CRAFT_BASES: dict[str, list[str]] = {
     "daggers": ["Midnight Dirk", "Ritual Dagger", "Plate Piercer", "Ornate Knife", "Crescent Dagger", "Obsidian Dagger", "Cinquedea"],
-    "bows": ["Gemini Bow", "Warmonger Bow", "Obliterator Bow", "Prime Quiver", "Visceral Quiver"],
+    "bows": ["Gemini Bow", "Warmonger Bow", "Obliterator Bow", "Primed Quiver", "Visceral Quiver"],
     "crossbows": ["Siege Crossbow", "Desolate Crossbow", "Dyad Crossbow", "Gemini Crossbow"],
-    "maces": ["Ruination Maul", "Leaden Greathammer", "Massive Greathammer", "Brigand Mace", "Execratus Hammer"],
-    "quarterstaves": ["Barrier Quarterstaff", "Gothic Quarterstaff", "Slicing Quarterstaff", "Bolting Quarterstaff"],
+    "maces": ["Ruination Maul", "Leaden Greathammer", "Massive Greathammer", "Marauding Mace", "Execratus Hammer"],
+    "quarterstaves": ["Barrier Quarterstaff", "Gothic Quarterstaff", "Razor Quarterstaff", "Bolting Quarterstaff"],
     "spears": ["Grand Spear", "Akoyan Spear", "Seaglass Spear", "Spiked Spear"],
-    "swords": ["Broad Sword", "Falchion", "Claymore", "Greatsword"],
-    "wands": ["Siphoning Wand", "Attuned Wand", "Volatile Wand", "Galvanic Wand", "Tasalian Focus", "Plumed Focus"],
+    "swords": ["Imperial Sword", "Falchion", "Claymore", "Greatsword"],
+    "wands": ["Siphoning Wand", "Attuned Wand", "Volatile Wand", "Galvanic Wand", "Tasalian Focus", "Runed Focus"],
     "sceptres": ["Rattling Sceptre", "Omen Sceptre", "Stoic Sceptre", "Shrine Sceptre"],
     "staves": ["Chiming Staff", "Voltaic Staff", "Gelid Staff", "Pyrophyte Staff"],
     "talismans": ["Jade Talisman", "Ashbark Talisman", "Fang Talisman"],
@@ -202,8 +202,13 @@ POE2_1_0_1_WOMBGIFT_TIER_B: list[str] = [
     "Banded Wombgift", "Lavish Wombgift", "Ornate Wombgift", "Signet Wombgift",
 ]
 POE2_1_0_1_ALLOY_TIER_S: list[str] = ["Celestial Alloy", "Swift Alloy", "Transcendent Alloy"]
-POE2_1_0_1_ALLOY_TIER_A: list[str] = ["Sovereign Alloy", "Refined Alloy"]
-POE2_1_0_1_FLUX: list[str] = ["Perfect Flux", "Void Flux", "Thaumaturgic Flux"]
+POE2_1_0_1_ALLOY_TIER_A: list[str] = [
+    "Sovereign Alloy", "Adaptive Alloy", "Prismatic Alloy", "Runic Alloy",
+    "The Runebinder's Alloy", "The Runefather's Alloy",
+]
+POE2_1_0_1_FLUX: list[str] = [
+    "Perfect Flux", "Void Flux", "Blazing Flux", "Chilling Flux", "Crackling Flux",
+]
 POE2_1_0_1_IDOLS: list[str] = [
     "Idol of Sirrius", "Idol of Eeshta", "Idol of Ralakesh", "Idol of Estazunti",
     "Rabbit Idol", "Fox Idol", "Hawk Idol",
@@ -294,7 +299,8 @@ POE2_1_0_1_SOUL_CORES_S: list[str] = [
 POE2_1_0_1_GREATER_RUNES: list[str] = [
     "Greater Iron Rune", "Greater Storm Rune", "Greater Desert Rune", "Greater Glacial Rune",
     "Greater Body Rune", "Greater Mind Rune", "Greater Rebirth Rune",
-    "Greater Inspiration Rune", "Greater Stone Rune", "Greater Vision Rune",
+    "Greater Inspiration Rune", "Greater Stone Rune", "Greater Ward Rune",
+    "Greater Adept Rune", "Greater Resolve Rune", "Greater Robust Rune",
 ]
 
 HIGH_VALUE_UNIQUE_BASES: list[str] = [
@@ -308,9 +314,8 @@ HIGH_VALUE_UNIQUE_BASES: list[str] = [
 LOW_VALUE_UNIQUE_BASES: list[str] = [
     "Twig Focus", "Wicker Tiara", "Suede Bracers", "Rough Greaves",
     "Laced Boots", "Straw Sandals", "Rusted Cuirass", "Leather Vest",
-    "Tattered Robe", "Driftwood Club", "Wooden Club", "Crude Bow",
+    "Tattered Robe", "Wooden Club", "Crude Bow",
     "Makeshift Crossbow", "Ashen Staff", "Withered Wand", "Splintered Tower Shield",
-    "Rusty Sword",
 ]
 
 SPECIAL_JEWELLERY_BASES: list[str] = [
@@ -1156,6 +1161,15 @@ def _quote_list(items: list[str]) -> str:
     return " ".join(f'"{x.replace(chr(34), "")}"' for x in items if x.strip())
 
 
+_POE2_BASE_ALIAS_FIX: dict[str, str] = {
+    "Kamasa Tiara": "Kamasan Tiara",
+    "Falconer Jacket": "Falconer's Jacket",
+    "Titan Gauntlets": "Titan Mitts",
+    "Tasseled Focus": "Tasalian Focus",
+    "Silk Gloves": "Sirenscale Gloves",
+}
+
+
 def _collect_build_bases(build: Optional[BuildGuide]) -> tuple[list[str], list[str], list[str]]:
     """Devuelve (craft_bases, unique_drop_bases, chanceable_normal_bases) usando la BD de únicos."""
     craft_bases: list[str] = []
@@ -1166,6 +1180,7 @@ def _collect_build_bases(build: Optional[BuildGuide]) -> tuple[list[str], list[s
         if not base:
             continue
         for variant in (base.name, re.sub(r"^(?:Expert|Advanced)\s+", "", base.name).strip()):
+            variant = _POE2_BASE_ALIAS_FIX.get(variant, variant)
             vl = variant.lower()
             if variant and vl not in seen_c:
                 seen_c.add(vl)
@@ -1559,6 +1574,17 @@ def generate_poe2_loot_filter(
             font_size=f_cs,
             sound_id=s_cs,
             sound_vol=min(300, vol + 25),
+            sounds_enabled=snd_on,
+        )
+        _emit_rule(
+            out,
+            "[1.0.1] THAUMATURGIC FLUX (NIVELES 5-20)",
+            "Show",
+            ['BaseType "Thaumaturgic Flux"'],
+            style_tuple=st_cs,
+            font_size=f_cs,
+            sound_id=s_cs,
+            sound_vol=min(300, vol + 15),
             sounds_enabled=snd_on,
         )
         _emit_rule(

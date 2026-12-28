@@ -7086,6 +7086,200 @@ Item Level: 80
         self.assertEqual(q["filters"]["type_filters"]["filters"]["rarity"]["option"], "normal")
         self.assertEqual(q["filters"]["type_filters"]["filters"]["ilvl"]["min"], 82)
 
+    def test_v250_pro_poe2_1_0_1_loot_filter_generator(self) -> None:
+        from poe2_companion.loot_filter_gen import (
+            FILTER_CATEGORY_LABELS,
+            FILTER_SECTION_ORDER_DEFAULT,
+            FILTER_THEMES,
+            CustomFilterRule,
+            FilterConfig,
+            generate_poe2_loot_filter,
+            get_filter_preview_samples,
+            infer_build_focus_summary,
+            simulate_drop_in_filter,
+            validate_poe2_filter_text,
+        )
+        from poe2_companion.models import BuildGuide, BuildStage, SkillGroup
+        from poe2_companion.session_tracker import SessionTracker
+        from poe2_companion.ui_character_hub import CharacterHubWidget
+
+        shadow = BuildGuide(
+            title="Screamheart Shadow Daggers",
+            class_name="Shadow",
+            ascendancy="Infiltrator",
+            stages=[BuildStage(name="Endgame", skills=[SkillGroup(main_skill="Whirling Blades")], unique_items=["Belmund's Bane", "Lavianga's Spirits"])],
+        )
+        warrior = BuildGuide(
+            title="Titan Maul Slam",
+            class_name="Warrior",
+            ascendancy="Titan",
+            stages=[BuildStage(name="Endgame", skills=[SkillGroup(main_skill="Rolling Slam")])],
+        )
+
+        # 1) Todos los perfiles (incluido dynamic) x todos los temas generan sintaxis válida
+        for preset in ("dynamic", "campaign", "balanced", "endgame", "uber"):
+            for theme_id, theme_data in FILTER_THEMES.items():
+                for cat_k in FILTER_CATEGORY_LABELS:
+                    self.assertIn(cat_k, theme_data, f"Falta categoría {cat_k} en tema {theme_id}")
+                cfg = FilterConfig(color_theme=theme_id)
+                cfg.apply_preset(preset)
+                txt = generate_poe2_loot_filter(shadow, config=cfg)
+                ok, warns, count = validate_poe2_filter_text(txt)
+                self.assertTrue(ok, f"preset={preset} theme={theme_id} warns={warns}")
+                self.assertGreaterEqual(count, 20)
+                self.assertNotIn("Rarity Magic Rare", txt)
+                self.assertNotIn("Rarity Normal Magic Rare", txt)
+                self.assertNotIn('"Distilled"', txt)
+                self.assertNotIn("Expert ", txt)
+                self.assertNotIn("Advanced ", txt)
+
+        # 2) Inferencia automática y override manual de arma/defensa
+        wk_s, _, dk_s, _ = infer_build_focus_summary(shadow)
+        self.assertEqual((wk_s, dk_s), ("daggers", "ev_es"))
+        wk_w, _, dk_w, _ = infer_build_focus_summary(warrior)
+        self.assertEqual((wk_w, dk_w), ("maces", "armour"))
+
+        cfg_auto = FilterConfig()
+        cfg_auto.apply_preset("dynamic")
+        txt_shadow = generate_poe2_loot_filter(shadow, config=cfg_auto)
+        self.assertIn("Enfoque: Arma=Dagas | Defensa=Evasión / ES (EV+ES)", txt_shadow)
+        self.assertIn("BaseArmour == 0", txt_shadow)
+        self.assertIn("AreaLevel >= 79", txt_shadow)
+
+        cfg_manual = FilterConfig(weapon_focus="bows", defense_focus="es")
+        cfg_manual.apply_preset("dynamic")
+        txt_manual = generate_poe2_loot_filter(shadow, config=cfg_manual)
+        self.assertIn("Enfoque: Arma=Arcos + Carcaj | Defensa=Escudo Energía (ES)", txt_manual)
+
+        # 3) Características PoE 2 1.0.1 y personalización (overrides + section_order + round-trip)
+        for token in (
+            "Bloodvial of Sevira",
+            "Revelatory Wombgift",
+            "Celestial Alloy",
+            "Sevira's Malice",
+            "Verisium",
+            "Djinn Barya",
+            "StackSize >= 10",
+            "Quality >= 24",
+            "Width <= 2",
+            "HasVaalUniqueMod True",
+            "GemLevel >= 20",
+        ):
+            self.assertIn(token, txt_shadow)
+
+        cfg_custom = FilterConfig(
+            weapon_focus="daggers",
+            defense_focus="ev_es",
+            min_exceptional_quality=23,
+            leveling_transition_area=55,
+            compact_salvage_only=True,
+            fade_low_value_uniques=True,
+            fade_offbuild_rares=True,
+            show_1_0_1_content=True,
+            scale_by_stack_size=True,
+            progressive_uncut_gems=True,
+            hide_low_runes_endgame=True,
+            category_overrides={
+                "exceptional": {
+                    "border_hex": "#11ff22",
+                    "font_size": 42,
+                    "sound_id": 9,
+                    "beam_color": "Pink",
+                    "minimap_icon": "Pink Star",
+                }
+            },
+            section_order=["uniques", "currency"] + [k for k in FILTER_SECTION_ORDER_DEFAULT if k not in ("uniques", "currency")],
+            custom_rules=[
+                CustomFilterRule(
+                    name="No Corruptos Act 1",
+                    action="Hide",
+                    item_class="Daggers",
+                    max_area_level=30,
+                    min_unid_tier=2,
+                    corrupted_filter="True",
+                )
+            ],
+        )
+        rt = FilterConfig.from_dict(cfg_custom.to_dict())
+        self.assertEqual(rt.weapon_focus, "daggers")
+        self.assertEqual(rt.defense_focus, "ev_es")
+        self.assertEqual(rt.min_exceptional_quality, 23)
+        self.assertEqual(rt.leveling_transition_area, 55)
+        self.assertEqual(rt.section_order[0], "uniques")
+        self.assertEqual(rt.custom_rules[0].max_area_level, 30)
+        self.assertEqual(rt.custom_rules[0].corrupted_filter, "True")
+
+        txt_custom = generate_poe2_loot_filter(shadow, config=rt)
+        ok_c, warns_c, _ = validate_poe2_filter_text(txt_custom)
+        self.assertTrue(ok_c, warns_c)
+        self.assertIn("SetBorderColor 17 255 34 255", txt_custom)
+        self.assertIn("PlayEffect Pink", txt_custom)
+        self.assertIn("Pink Star", txt_custom)
+        self.assertIn("AreaLevel <= 30", txt_custom)
+        self.assertIn("Corrupted True", txt_custom)
+        self.assertLess(txt_custom.index("[8] ÚNICOS"), txt_custom.index("[1] CURRENCY"))
+
+        # 4) Simulador de drops: AreaLevel, DropLevel, Calidad excepcional, Bloodvial y Width/Height
+        sim_low_act1 = simulate_drop_in_filter(
+            txt_shadow, item_class="Body Armours", base_type="Leather Vest", rarity="Normal",
+            ilvl=10, area_level=10, drop_level=5, sockets=0, quality=0,
+        )
+        sim_low_end = simulate_drop_in_filter(
+            txt_shadow, item_class="Body Armours", base_type="Leather Vest", rarity="Normal",
+            ilvl=75, area_level=79, drop_level=5, sockets=0, quality=0,
+        )
+        self.assertEqual(sim_low_end["action"], "Hide")
+        self.assertIn("RETIRAR BASES OBSOLETAS", sim_low_end["rule_comment"])
+        self.assertNotIn("RETIRAR BASES OBSOLETAS", sim_low_act1["rule_comment"])
+
+        sim_exc = simulate_drop_in_filter(
+            txt_shadow, item_class="Daggers", base_type="Midnight Dirk", rarity="Normal",
+            ilvl=78, area_level=79, quality=22,
+        )
+        self.assertEqual(sim_exc["action"], "Show")
+        self.assertIn("EXCEPCIONAL", sim_exc["rule_comment"])
+
+        sim_bv = simulate_drop_in_filter(
+            txt_shadow, item_class="Stackable Currency", base_type="Bloodvial of Sevira", rarity="Normal",
+            ilvl=80, area_level=80,
+        )
+        self.assertEqual(sim_bv["action"], "Show")
+        self.assertIn("BLOODVIALS", sim_bv["rule_comment"])
+
+        sim_bulky_salv = simulate_drop_in_filter(
+            txt_shadow, item_class="Body Armours", base_type="Austere Garb", rarity="Normal",
+            ilvl=60, area_level=65, drop_level=60, sockets=1, width=2, height=3, base_evasion=100, base_es=50,
+        )
+        sim_compact_salv = simulate_drop_in_filter(
+            txt_shadow, item_class="Gloves", base_type="Secured Wraps", rarity="Normal",
+            ilvl=60, area_level=65, drop_level=60, sockets=1, width=2, height=2, base_evasion=50, base_es=30,
+        )
+        self.assertEqual(sim_bulky_salv["action"], "Hide")
+        self.assertEqual(sim_compact_salv["action"], "Show")
+        self.assertIn("DESGUACE COMPACTO", sim_compact_salv["rule_comment"])
+
+        sim_vaal_u = simulate_drop_in_filter(
+            txt_shadow, item_class="Gloves", base_type="Suede Bracers", rarity="Unique",
+            ilvl=75, area_level=79, has_vaal_unique_mod=True,
+        )
+        self.assertEqual(sim_vaal_u["action"], "Show")
+        self.assertIn("ESPECIALES PROTEGIDOS", sim_vaal_u["rule_comment"])
+
+        samples = get_filter_preview_samples(rt, shadow)
+        self.assertGreaterEqual(len(samples), 16)
+
+        # 5) Smoke check UI offscreen en CharacterHubWidget
+        hub = CharacterHubWidget(session_tracker=SessionTracker())
+        hub.refresh_view(None, shadow, None)
+        idx_dyn = hub.cmb_filter_strict.findData("dynamic")
+        self.assertGreaterEqual(idx_dyn, 0)
+        hub.cmb_filter_strict.setCurrentIndex(idx_dyn)
+        self.assertIn("Dagas", hub.lbl_filter_auto_focus.text())
+        self.assertEqual(hub.lst_section_order.count(), len(FILTER_SECTION_ORDER_DEFAULT))
+        hub._run_drop_simulator()
+        self.assertTrue(len(hub.lbl_sim_result.text()) > 20)
+        hub.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,19 +50,25 @@ from .item_evaluator import EQUIPMENT_SLOT_LABELS, detect_free_gear_upgrades
 from .progression_advisor import ATLAS_PROGRESSION_TRACKS, POE2_SPIRIT_BUFFS, compute_spirit_budget
 from .ui_ingame_widgets import Poe2CheatsheetWidget, RegexBuilderWidget, TradeQueueWidget
 from .loot_filter_gen import (
+    DEFENSE_FOCUS_OPTIONS,
     FILTER_BEAM_COLORS,
     FILTER_CATEGORY_LABELS,
     FILTER_ICON_COLORS,
     FILTER_ICON_SHAPES,
     FILTER_ITEM_CLASSES,
     FILTER_QUICK_BASE_PACKS,
+    FILTER_SECTION_LABELS,
+    FILTER_SECTION_ORDER_DEFAULT,
     FILTER_THEMES,
+    WEAPON_FOCUS_OPTIONS,
     CustomFilterRule,
     FilterConfig,
+    _normalize_section_order,
     _rgba_to_hex,
     detect_poe2_filter_dir,
     generate_poe2_loot_filter,
     get_filter_preview_samples,
+    infer_build_focus_summary,
     sanitize_legacy_poe2_filter_text,
     simulate_drop_in_filter,
     validate_poe2_filter_text,
@@ -492,6 +498,7 @@ class CharacterHubWidget(QWidget):
 
         bl.addWidget(QLabel("<b>Perfil:</b>"))
         self.cmb_filter_strict = QComboBox()
+        self.cmb_filter_strict.addItem("🌟 Progresivo 1→T15+ (Auto)", "dynamic")
         self.cmb_filter_strict.addItem("Campaña (Nv.1-45)", "campaign")
         self.cmb_filter_strict.addItem("Mapas (T1-T10)", "balanced")
         self.cmb_filter_strict.addItem("Endgame (T11-T15)", "endgame")
@@ -541,6 +548,30 @@ class CharacterHubWidget(QWidget):
         ll.setContentsMargins(2, 2, 6, 2)
         ll.setSpacing(8)
 
+        # Enfoque de Build (Auto o manual)
+        grp_focus = QGroupBox("🎯 Enfoque de Build (Auto / Manual)")
+        fg = QGridLayout(grp_focus)
+        fg.setHorizontalSpacing(8)
+        fg.setVerticalSpacing(4)
+        fg.addWidget(QLabel("Arma:"), 0, 0)
+        self.cmb_filter_weapon = QComboBox()
+        for wk, wl in WEAPON_FOCUS_OPTIONS:
+            self.cmb_filter_weapon.addItem(wl, wk)
+        self.cmb_filter_weapon.currentIndexChanged.connect(self._on_filter_control_changed)
+        fg.addWidget(self.cmb_filter_weapon, 0, 1)
+
+        fg.addWidget(QLabel("Defensa:"), 0, 2)
+        self.cmb_filter_defense = QComboBox()
+        for dk, dl in DEFENSE_FOCUS_OPTIONS:
+            self.cmb_filter_defense.addItem(dl, dk)
+        self.cmb_filter_defense.currentIndexChanged.connect(self._on_filter_control_changed)
+        fg.addWidget(self.cmb_filter_defense, 0, 3)
+
+        self.lbl_filter_auto_focus = QLabel("Auto detectó: Todas las armas · Todas las defensas")
+        self.lbl_filter_auto_focus.setStyleSheet("color:#93c5fd; font-size:10.5px;")
+        fg.addWidget(self.lbl_filter_auto_focus, 1, 0, 1, 4)
+        ll.addWidget(grp_focus)
+
         # Umbrales y sonido
         grp_thr = QGroupBox("⚙️ Umbrales y Sonido")
         tg = QGridLayout(grp_thr)
@@ -571,9 +602,22 @@ class CharacterHubWidget(QWidget):
         self.spn_filter_unid.valueChanged.connect(self._on_filter_control_changed)
         tg.addWidget(self.spn_filter_unid, 1, 3)
 
+        tg.addWidget(QLabel("Calidad Excep. ≥"), 2, 0)
+        self.spn_filter_exc_qual = QSpinBox()
+        self.spn_filter_exc_qual.setRange(15, 30)
+        self.spn_filter_exc_qual.setSuffix("%")
+        self.spn_filter_exc_qual.valueChanged.connect(self._on_filter_control_changed)
+        tg.addWidget(self.spn_filter_exc_qual, 2, 1)
+
+        tg.addWidget(QLabel("Cambio defensa Nv."), 2, 2)
+        self.spn_filter_trans_area = QSpinBox()
+        self.spn_filter_trans_area.setRange(1, 80)
+        self.spn_filter_trans_area.valueChanged.connect(self._on_filter_control_changed)
+        tg.addWidget(self.spn_filter_trans_area, 2, 3)
+
         self.chk_filter_sounds = QCheckBox("🔊 Sonidos")
         self.chk_filter_sounds.toggled.connect(self._on_filter_sounds_toggled)
-        tg.addWidget(self.chk_filter_sounds, 2, 0, 1, 1)
+        tg.addWidget(self.chk_filter_sounds, 3, 0, 1, 1)
 
         vol_row = QHBoxLayout()
         vol_row.setSpacing(6)
@@ -590,7 +634,7 @@ class CharacterHubWidget(QWidget):
         self.btn_test_filter_sound.setToolTip("Reproducir sonido de ejemplo al volumen actual")
         self.btn_test_filter_sound.clicked.connect(self._play_test_filter_sound)
         vol_row.addWidget(self.btn_test_filter_sound)
-        tg.addLayout(vol_row, 2, 1, 1, 3)
+        tg.addLayout(vol_row, 3, 1, 1, 3)
         ll.addWidget(grp_thr)
 
         # Checklist de categorías (19 opciones)
@@ -606,6 +650,20 @@ class CharacterHubWidget(QWidget):
                 gl.addWidget(cb, i // 2, i % 2)
             ll.addWidget(grp)
 
+        _add_checklist_group(
+            "⚡ Motor Pro PoE 2 (1.0.1)",
+            [
+                ("dynamic_leveling_rules", "Progresión por AreaLevel / DropLevel"),
+                ("show_exceptional_bases", "Excepcionales (Qual ≥21% / Sockets)"),
+                ("compact_salvage_only", "Desguace compacto (≤2x2 / 1x4)"),
+                ("fade_offbuild_rares", "Atenuar raros fuera de build"),
+                ("fade_low_value_uniques", "Atenuar únicos comunes (salva Vaal/T0)"),
+                ("show_1_0_1_content", "Contenido 1.0.1 (Bloodvials, Alloys)"),
+                ("scale_by_stack_size", "Escalar alertas por StackSize"),
+                ("progressive_uncut_gems", "Uncut Gems progresivas (18–20 + zona)"),
+                ("hide_low_runes_endgame", "Ocultar runas básicas en T15+"),
+            ],
+        )
         _add_checklist_group(
             "🪙 Currency && Crafteo",
             [
@@ -695,7 +753,7 @@ class CharacterHubWidget(QWidget):
         self.filter_left_tabs = QTabWidget()
         self.filter_left_tabs.addTab(left_scroll, "☑️ Checklist")
         self.filter_left_tabs.addTab(self._build_custom_rules_subtab(), "🧩 Reglas Propias")
-        self.filter_left_tabs.addTab(self._build_category_styles_subtab(), "🎨 Colores")
+        self.filter_left_tabs.addTab(self._build_category_styles_subtab(), "🎨 Colores y Prioridad")
         split.addWidget(self.filter_left_tabs)
 
         # Panel derecho: Vista previa visual (tipo suelo PoE 2) + Código .filter + Probar Drop
@@ -1515,10 +1573,20 @@ class CharacterHubWidget(QWidget):
             idx_t = self.cmb_filter_theme.findData(cfg.color_theme)
             if idx_t >= 0:
                 self.cmb_filter_theme.setCurrentIndex(idx_t)
+            if hasattr(self, "cmb_filter_weapon"):
+                idx_w = self.cmb_filter_weapon.findData(cfg.weapon_focus)
+                self.cmb_filter_weapon.setCurrentIndex(idx_w if idx_w >= 0 else 0)
+            if hasattr(self, "cmb_filter_defense"):
+                idx_d = self.cmb_filter_defense.findData(cfg.defense_focus)
+                self.cmb_filter_defense.setCurrentIndex(idx_d if idx_d >= 0 else 0)
             self.spn_filter_ilvl.setValue(cfg.min_craft_ilvl)
             self.spn_filter_ws.setValue(cfg.min_waystone_tier)
             self.spn_filter_gold.setValue(cfg.min_gold_stack)
             self.spn_filter_unid.setValue(cfg.min_unid_tier)
+            if hasattr(self, "spn_filter_exc_qual"):
+                self.spn_filter_exc_qual.setValue(cfg.min_exceptional_quality)
+            if hasattr(self, "spn_filter_trans_area"):
+                self.spn_filter_trans_area.setValue(cfg.leveling_transition_area)
             self.chk_filter_sounds.setChecked(cfg.sounds_enabled)
             self.sld_filter_vol.setValue(cfg.sound_volume)
             if hasattr(self, "lbl_filter_vol"):
@@ -1529,6 +1597,8 @@ class CharacterHubWidget(QWidget):
             self.txt_filter_custom_hide.setText(", ".join(cfg.custom_hide_bases))
             self._refresh_custom_rules_list()
             self._load_selected_category_style()
+            self._refresh_section_order_list()
+            self._update_auto_focus_hint()
         finally:
             self._loading_filter_ui = False
 
@@ -1695,6 +1765,24 @@ class CharacterHubWidget(QWidget):
         self.cmb_cr_ico_shape.currentIndexChanged.connect(self._on_custom_rule_edited)
         gl.addWidget(self.cmb_cr_ico_shape, 9, 2, 1, 2)
 
+        gl.addWidget(QLabel("AreaLevel ≥"), 10, 0)
+        self.spn_cr_area_min = QSpinBox(); self.spn_cr_area_min.setRange(0, 100); self.spn_cr_area_min.valueChanged.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.spn_cr_area_min, 10, 1)
+        gl.addWidget(QLabel("AreaLevel ≤"), 10, 2)
+        self.spn_cr_area_max = QSpinBox(); self.spn_cr_area_max.setRange(0, 100); self.spn_cr_area_max.valueChanged.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.spn_cr_area_max, 10, 3)
+
+        gl.addWidget(QLabel("Unid Tier ≥"), 11, 0)
+        self.spn_cr_unid = QSpinBox(); self.spn_cr_unid.setRange(0, 5); self.spn_cr_unid.valueChanged.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.spn_cr_unid, 11, 1)
+        gl.addWidget(QLabel("Corrupto:"), 11, 2)
+        self.cmb_cr_corrupted = QComboBox()
+        self.cmb_cr_corrupted.addItem("(Cualquiera)", "")
+        self.cmb_cr_corrupted.addItem("No (False)", "False")
+        self.cmb_cr_corrupted.addItem("Sí (True)", "True")
+        self.cmb_cr_corrupted.currentIndexChanged.connect(self._on_custom_rule_edited)
+        gl.addWidget(self.cmb_cr_corrupted, 11, 3)
+
         col_row = QHBoxLayout()
         self.btn_cr_txt_col = QPushButton("Texto")
         self.btn_cr_brd_col = QPushButton("Borde")
@@ -1705,7 +1793,7 @@ class CharacterHubWidget(QWidget):
         col_row.addWidget(self.btn_cr_txt_col)
         col_row.addWidget(self.btn_cr_brd_col)
         col_row.addWidget(self.btn_cr_bg_col)
-        gl.addLayout(col_row, 10, 0, 1, 4)
+        gl.addLayout(col_row, 12, 0, 1, 4)
 
         lay.addWidget(grp)
         lay.addStretch(1)
@@ -1756,6 +1844,15 @@ class CharacterHubWidget(QWidget):
             self.spn_cr_qual.setValue(r.min_quality)
             self.spn_cr_ws.setValue(r.min_waystone_tier)
             self.spn_cr_stack.setValue(r.min_stack)
+            if hasattr(self, "spn_cr_area_min"):
+                self.spn_cr_area_min.setValue(r.min_area_level)
+            if hasattr(self, "spn_cr_area_max"):
+                self.spn_cr_area_max.setValue(r.max_area_level)
+            if hasattr(self, "spn_cr_unid"):
+                self.spn_cr_unid.setValue(r.min_unid_tier)
+            if hasattr(self, "cmb_cr_corrupted"):
+                ci = self.cmb_cr_corrupted.findData(r.corrupted_filter)
+                self.cmb_cr_corrupted.setCurrentIndex(ci if ci >= 0 else 0)
             self.spn_cr_font.setValue(r.font_size)
             self.spn_cr_sound.setValue(r.sound_id)
             bi = self.cmb_cr_beam.findData(r.beam_color)
@@ -1813,6 +1910,14 @@ class CharacterHubWidget(QWidget):
         r.min_quality = self.spn_cr_qual.value()
         r.min_waystone_tier = self.spn_cr_ws.value()
         r.min_stack = self.spn_cr_stack.value()
+        if hasattr(self, "spn_cr_area_min"):
+            r.min_area_level = self.spn_cr_area_min.value()
+        if hasattr(self, "spn_cr_area_max"):
+            r.max_area_level = self.spn_cr_area_max.value()
+        if hasattr(self, "spn_cr_unid"):
+            r.min_unid_tier = self.spn_cr_unid.value()
+        if hasattr(self, "cmb_cr_corrupted"):
+            r.corrupted_filter = str(self.cmb_cr_corrupted.currentData() or "")
         r.font_size = self.spn_cr_font.value()
         prev_snd = r.sound_id
         r.sound_id = self.spn_cr_sound.value()
@@ -1857,11 +1962,15 @@ class CharacterHubWidget(QWidget):
         self._regenerate_filter_preview()
 
     def _build_category_styles_subtab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("background:transparent;")
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(8)
-        lay.addWidget(QLabel("Personaliza colores, tamaño, sonido y rayo de cualquier categoría:"))
+        lay.addWidget(QLabel("Personaliza colores, tamaño, sonido, rayo e icono de cualquier categoría:"))
         self.cmb_cat_style = QComboBox()
         for k, lbl in FILTER_CATEGORY_LABELS.items():
             self.cmb_cat_style.addItem(lbl, k)
@@ -1893,6 +2002,19 @@ class CharacterHubWidget(QWidget):
             self.cmb_cat_beam.addItem(bc or "(Sin rayo)", bc)
         self.cmb_cat_beam.currentIndexChanged.connect(self._save_cat_style_fields)
         gl.addWidget(self.cmb_cat_beam, 3, 1, 1, 2)
+
+        gl.addWidget(QLabel("Icono mapa:"), 4, 0)
+        self.cmb_cat_ico_col = QComboBox()
+        self.cmb_cat_ico_col.addItem("(Tema)", None)
+        self.cmb_cat_ico_col.addItem("(Sin icono)", "")
+        for ic in FILTER_ICON_COLORS:
+            self.cmb_cat_ico_col.addItem(ic, ic)
+        self.cmb_cat_ico_col.currentIndexChanged.connect(self._save_cat_style_fields)
+        gl.addWidget(self.cmb_cat_ico_col, 4, 1)
+        self.cmb_cat_ico_shape = QComboBox()
+        self.cmb_cat_ico_shape.addItems(FILTER_ICON_SHAPES)
+        self.cmb_cat_ico_shape.currentIndexChanged.connect(self._save_cat_style_fields)
+        gl.addWidget(self.cmb_cat_ico_shape, 4, 2)
         lay.addWidget(grp)
 
         brow = QHBoxLayout()
@@ -1903,8 +2025,77 @@ class CharacterHubWidget(QWidget):
         brow.addWidget(b_rst1)
         brow.addWidget(b_rst_all)
         lay.addLayout(brow)
+
+        grp_ord = QGroupBox("📊 Prioridad de Secciones (orden de arriba hacia abajo)")
+        ol = QVBoxLayout(grp_ord)
+        ol.setSpacing(5)
+        self.lst_section_order = QListWidget()
+        self.lst_section_order.setMinimumHeight(185)
+        self.lst_section_order.setMaximumHeight(230)
+        ol.addWidget(self.lst_section_order)
+        orow = QHBoxLayout()
+        b_up = QPushButton("⬆️ Subir")
+        b_up.setStyleSheet("font-size:10.5px; padding:3px 8px;")
+        b_up.clicked.connect(lambda: self._move_section_order(-1))
+        b_dn = QPushButton("⬇️ Bajar")
+        b_dn.setStyleSheet("font-size:10.5px; padding:3px 8px;")
+        b_dn.clicked.connect(lambda: self._move_section_order(1))
+        b_rst_ord = QPushButton("↩️ Orden recomendado")
+        b_rst_ord.setStyleSheet("font-size:10.5px; padding:3px 8px;")
+        b_rst_ord.clicked.connect(self._reset_section_order)
+        orow.addWidget(b_up)
+        orow.addWidget(b_dn)
+        orow.addStretch(1)
+        orow.addWidget(b_rst_ord)
+        ol.addLayout(orow)
+        lay.addWidget(grp_ord)
+
         lay.addStretch(1)
-        return page
+        scroll.setWidget(page)
+        return scroll
+
+    def _refresh_section_order_list(self) -> None:
+        if not hasattr(self, "lst_section_order"):
+            return
+        cur_row = self.lst_section_order.currentRow()
+        self.lst_section_order.clear()
+        order = _normalize_section_order(self._filter_cfg.section_order)
+        self._filter_cfg.section_order = order
+        for i, k in enumerate(order, 1):
+            self.lst_section_order.addItem(f"{i}. {FILTER_SECTION_LABELS.get(k, k)}")
+        if 0 <= cur_row < len(order):
+            self.lst_section_order.setCurrentRow(cur_row)
+        elif order:
+            self.lst_section_order.setCurrentRow(0)
+
+    def _move_section_order(self, delta: int) -> None:
+        if not hasattr(self, "lst_section_order"):
+            return
+        idx = self.lst_section_order.currentRow()
+        order = _normalize_section_order(self._filter_cfg.section_order)
+        new_i = idx + delta
+        if not (0 <= idx < len(order)) or not (0 <= new_i < len(order)):
+            return
+        order[idx], order[new_i] = order[new_i], order[idx]
+        self._filter_cfg.section_order = order
+        self._refresh_section_order_list()
+        self.lst_section_order.setCurrentRow(new_i)
+        self._save_filter_config_now()
+        self._regenerate_filter_preview()
+
+    def _reset_section_order(self) -> None:
+        self._filter_cfg.section_order = list(FILTER_SECTION_ORDER_DEFAULT)
+        self._refresh_section_order_list()
+        self._save_filter_config_now()
+        self._regenerate_filter_preview()
+
+    def _update_auto_focus_hint(self) -> None:
+        if not hasattr(self, "lbl_filter_auto_focus"):
+            return
+        _wk, w_lbl, _dk, d_lbl = infer_build_focus_summary(self._last_build)
+        self.lbl_filter_auto_focus.setText(
+            f"Auto detectó de tu build: {w_lbl} · {d_lbl}"
+        )
 
     def _load_selected_category_style(self, *_args) -> None:
         if not hasattr(self, "cmb_cat_style"):
@@ -1926,6 +2117,19 @@ class CharacterHubWidget(QWidget):
                 self.cmb_cat_beam.setCurrentIndex(bi if bi >= 0 else 0)
             else:
                 self.cmb_cat_beam.setCurrentIndex(0)
+            if hasattr(self, "cmb_cat_ico_col"):
+                if "minimap_icon" in ov:
+                    mv = str(ov["minimap_icon"] or "").strip()
+                    if not mv:
+                        self.cmb_cat_ico_col.setCurrentIndex(1)
+                    else:
+                        parts = mv.split()
+                        ci = self.cmb_cat_ico_col.findData(parts[0])
+                        self.cmb_cat_ico_col.setCurrentIndex(ci if ci >= 0 else 0)
+                        if len(parts) >= 2:
+                            self.cmb_cat_ico_shape.setCurrentText(parts[1])
+                else:
+                    self.cmb_cat_ico_col.setCurrentIndex(0)
         finally:
             self._loading_filter_ui = prev
 
@@ -1963,6 +2167,14 @@ class CharacterHubWidget(QWidget):
             ov["beam_color"] = beam_v
         else:
             ov.pop("beam_color", None)
+        if hasattr(self, "cmb_cat_ico_col"):
+            ico_v = self.cmb_cat_ico_col.currentData()
+            if ico_v is None:
+                ov.pop("minimap_icon", None)
+            elif ico_v == "":
+                ov["minimap_icon"] = ""
+            else:
+                ov["minimap_icon"] = f"{ico_v} {self.cmb_cat_ico_shape.currentText()}"
         if not ov:
             self._filter_cfg.category_overrides.pop(cat_k, None)
         self._save_filter_config_now()
@@ -1997,19 +2209,33 @@ class CharacterHubWidget(QWidget):
         self.cmb_sim_rar.addItems(["Normal", "Magic", "Rare", "Unique"])
         self.cmb_sim_rar.setCurrentText("Rare")
         self.spn_sim_ilvl = QSpinBox(); self.spn_sim_ilvl.setRange(1, 100); self.spn_sim_ilvl.setValue(78)
+        self.spn_sim_area = QSpinBox(); self.spn_sim_area.setRange(1, 100); self.spn_sim_area.setValue(79)
+        self.spn_sim_droplvl = QSpinBox(); self.spn_sim_droplvl.setRange(0, 100); self.spn_sim_droplvl.setValue(65)
         self.spn_sim_sock = QSpinBox(); self.spn_sim_sock.setRange(0, 6)
         self.spn_sim_qual = QSpinBox(); self.spn_sim_qual.setRange(0, 30)
         self.spn_sim_ws = QSpinBox(); self.spn_sim_ws.setRange(0, 16)
         self.spn_sim_stack = QSpinBox(); self.spn_sim_stack.setRange(1, 50000); self.spn_sim_stack.setValue(1)
+        self.spn_sim_unid = QSpinBox(); self.spn_sim_unid.setRange(0, 5)
+        self.spn_sim_gem = QSpinBox(); self.spn_sim_gem.setRange(0, 20)
+        self.spn_sim_w = QSpinBox(); self.spn_sim_w.setRange(1, 2); self.spn_sim_w.setValue(1)
+        self.spn_sim_h = QSpinBox(); self.spn_sim_h.setRange(1, 4); self.spn_sim_h.setValue(2)
+        self.chk_sim_corr = QCheckBox("Corrupto")
 
         gl.addWidget(QLabel("BaseType:"), 0, 0); gl.addWidget(self.txt_sim_base, 0, 1, 1, 3)
         gl.addWidget(QLabel("Clase:"), 1, 0); gl.addWidget(self.cmb_sim_class, 1, 1)
         gl.addWidget(QLabel("Rareza:"), 1, 2); gl.addWidget(self.cmb_sim_rar, 1, 3)
         gl.addWidget(QLabel("iLvl:"), 2, 0); gl.addWidget(self.spn_sim_ilvl, 2, 1)
-        gl.addWidget(QLabel("Sockets:"), 2, 2); gl.addWidget(self.spn_sim_sock, 2, 3)
-        gl.addWidget(QLabel("Calidad %:"), 3, 0); gl.addWidget(self.spn_sim_qual, 3, 1)
-        gl.addWidget(QLabel("Waystone T:"), 3, 2); gl.addWidget(self.spn_sim_ws, 3, 3)
-        gl.addWidget(QLabel("Stack:"), 4, 0); gl.addWidget(self.spn_sim_stack, 4, 1)
+        gl.addWidget(QLabel("AreaLevel:"), 2, 2); gl.addWidget(self.spn_sim_area, 2, 3)
+        gl.addWidget(QLabel("DropLevel:"), 3, 0); gl.addWidget(self.spn_sim_droplvl, 3, 1)
+        gl.addWidget(QLabel("Unid Tier:"), 3, 2); gl.addWidget(self.spn_sim_unid, 3, 3)
+        gl.addWidget(QLabel("Sockets:"), 4, 0); gl.addWidget(self.spn_sim_sock, 4, 1)
+        gl.addWidget(QLabel("Calidad %:"), 4, 2); gl.addWidget(self.spn_sim_qual, 4, 3)
+        gl.addWidget(QLabel("Waystone T:"), 5, 0); gl.addWidget(self.spn_sim_ws, 5, 1)
+        gl.addWidget(QLabel("GemLevel:"), 5, 2); gl.addWidget(self.spn_sim_gem, 5, 3)
+        gl.addWidget(QLabel("Stack:"), 6, 0); gl.addWidget(self.spn_sim_stack, 6, 1)
+        gl.addWidget(self.chk_sim_corr, 6, 2, 1, 2)
+        gl.addWidget(QLabel("Ancho (W):"), 7, 0); gl.addWidget(self.spn_sim_w, 7, 1)
+        gl.addWidget(QLabel("Alto (H):"), 7, 2); gl.addWidget(self.spn_sim_h, 7, 3)
         lay.addLayout(gl)
 
         btn_run = QPushButton("🧪 Probar Drop en el Filtro")
@@ -2034,10 +2260,17 @@ class CharacterHubWidget(QWidget):
             base_type=self.txt_sim_base.text().strip(),
             rarity=self.cmb_sim_rar.currentText(),
             ilvl=self.spn_sim_ilvl.value(),
+            area_level=self.spn_sim_area.value(),
+            drop_level=self.spn_sim_droplvl.value(),
+            gem_level=self.spn_sim_gem.value(),
             waystone_tier=self.spn_sim_ws.value(),
             stack_size=self.spn_sim_stack.value(),
             sockets=self.spn_sim_sock.value(),
             quality=self.spn_sim_qual.value(),
+            unid_tier=self.spn_sim_unid.value(),
+            width=self.spn_sim_w.value(),
+            height=self.spn_sim_h.value(),
+            corrupted=self.chk_sim_corr.isChecked(),
         )
         tr, tg, tb, _ = sim["text_rgb"]
         br, bg_, bb, _ = sim["border_rgb"]
@@ -2063,10 +2296,18 @@ class CharacterHubWidget(QWidget):
         cfg = self._filter_cfg
         cfg.strictness = str(self.cmb_filter_strict.currentData() or "balanced")
         cfg.color_theme = str(self.cmb_filter_theme.currentData() or "poe2_classic")
+        if hasattr(self, "cmb_filter_weapon"):
+            cfg.weapon_focus = str(self.cmb_filter_weapon.currentData() or "auto")
+        if hasattr(self, "cmb_filter_defense"):
+            cfg.defense_focus = str(self.cmb_filter_defense.currentData() or "auto")
         cfg.min_craft_ilvl = self.spn_filter_ilvl.value()
         cfg.min_waystone_tier = self.spn_filter_ws.value()
         cfg.min_gold_stack = self.spn_filter_gold.value()
         cfg.min_unid_tier = self.spn_filter_unid.value()
+        if hasattr(self, "spn_filter_exc_qual"):
+            cfg.min_exceptional_quality = self.spn_filter_exc_qual.value()
+        if hasattr(self, "spn_filter_trans_area"):
+            cfg.leveling_transition_area = self.spn_filter_trans_area.value()
         cfg.sounds_enabled = self.chk_filter_sounds.isChecked()
         cfg.sound_volume = self.sld_filter_vol.value()
         for fname, cb in self._filter_checks.items():
@@ -2151,7 +2392,7 @@ class CharacterHubWidget(QWidget):
         self._loading_filter_ui = True
         try:
             for fname, cb in self._filter_checks.items():
-                val = (fname != "hide_normal_magic_junk")
+                val = fname not in ("hide_normal_magic_junk", "hide_low_runes_endgame")
                 cb.setChecked(val)
                 setattr(self._filter_cfg, fname, val)
         finally:
@@ -2188,6 +2429,7 @@ class CharacterHubWidget(QWidget):
         self.lbl_filter_status.setText("🗑️ Reglas extra eliminadas.")
 
     def _regenerate_filter_preview(self) -> None:
+        self._update_auto_focus_hint()
         txt = generate_poe2_loot_filter(self._last_build, config=self._filter_cfg)
         self.txt_filter_preview.setPlainText(txt)
         ok, warns, count = validate_poe2_filter_text(txt)

@@ -162,6 +162,20 @@ WEAPON_TOP_CRAFT_BASES: dict[str, list[str]] = {
     "talismans": ["Jade Talisman", "Ashbark Talisman", "Fang Talisman"],
 }
 
+WEAPON_SELECTABLE_BASES: dict[str, list[str]] = {
+    "daggers": ["Obsidian Dagger", "Cinquedea", "Midnight Dirk", "Ritual Dagger", "Plate Piercer", "Ornate Knife", "Crescent Dagger"],
+    "bows": ["Gemini Bow", "Warmonger Bow", "Obliterator Bow", "Primed Quiver", "Visceral Quiver", "Broadhead Quiver"],
+    "crossbows": ["Siege Crossbow", "Desolate Crossbow", "Dyad Crossbow", "Gemini Crossbow", "Infernal Crossbow"],
+    "maces": ["Ruination Maul", "Leaden Greathammer", "Massive Greathammer", "Marauding Mace", "Execratus Hammer", "Forge Maul"],
+    "quarterstaves": ["Barrier Quarterstaff", "Gothic Quarterstaff", "Razor Quarterstaff", "Bolting Quarterstaff", "Crescent Quarterstaff"],
+    "spears": ["Grand Spear", "Akoyan Spear", "Seaglass Spear", "Spiked Spear", "Winged Spear"],
+    "swords": ["Imperial Sword", "Falchion", "Claymore", "Greatsword", "Ancestral Sword"],
+    "wands": ["Siphoning Wand", "Attuned Wand", "Volatile Wand", "Galvanic Wand", "Tasalian Focus", "Runed Focus"],
+    "sceptres": ["Rattling Sceptre", "Omen Sceptre", "Stoic Sceptre", "Shrine Sceptre"],
+    "staves": ["Chiming Staff", "Voltaic Staff", "Gelid Staff", "Pyrophyte Staff"],
+    "talismans": ["Jade Talisman", "Ashbark Talisman", "Fang Talisman", "Voltfang Talisman"],
+}
+
 DEFENSE_FOCUS_OPTIONS: list[tuple[str, str]] = [
     ("auto", "Auto (según mi build)"),
     ("all", "Todas las defensas"),
@@ -918,6 +932,7 @@ class FilterConfig:
     hide_normal_magic_junk: bool = True
 
     # Personalización avanzada del jugador
+    selected_weapon_bases: list[str] = field(default_factory=list)
     custom_highlight_bases: list[str] = field(default_factory=list)
     custom_hide_bases: list[str] = field(default_factory=list)
     custom_rules: list[CustomFilterRule] = field(default_factory=list)
@@ -1081,6 +1096,7 @@ class FilterConfig:
             "show_endgame_flasks": bool(self.show_endgame_flasks),
             "show_salvage_items": bool(self.show_salvage_items),
             "hide_normal_magic_junk": bool(self.hide_normal_magic_junk),
+            "selected_weapon_bases": [str(x).strip() for x in self.selected_weapon_bases if str(x).strip()],
             "custom_highlight_bases": [str(x).strip() for x in self.custom_highlight_bases if str(x).strip()],
             "custom_hide_bases": [str(x).strip() for x in self.custom_hide_bases if str(x).strip()],
             "custom_rules": [r.to_dict() for r in self.custom_rules if isinstance(r, CustomFilterRule)],
@@ -1124,6 +1140,8 @@ class FilterConfig:
         ):
             if bf in data:
                 setattr(cfg, bf, bool(data[bf]))
+        if isinstance(data.get("selected_weapon_bases"), list):
+            cfg.selected_weapon_bases = [str(x).strip() for x in data["selected_weapon_bases"] if str(x).strip()]
         if isinstance(data.get("custom_highlight_bases"), list):
             cfg.custom_highlight_bases = [str(x).strip() for x in data["custom_highlight_bases"] if str(x).strip()]
         if isinstance(data.get("custom_hide_bases"), list):
@@ -1281,6 +1299,12 @@ def _emit_rule(
     lines.append("")
 
 
+def _strip_beam(style_tuple: tuple, keep_icon: bool = True) -> tuple:
+    """Devuelve la tupla de estilo sin rayo (PlayEffect) y opcionalmente sin icono de minimapa."""
+    txt_c, brd_c, bg_c, _beam_col, map_ico = style_tuple
+    return (txt_c, brd_c, bg_c, "", map_ico if keep_icon else "")
+
+
 def _defense_stat_conditions(defense_key: str) -> list[str]:
     """Condiciones nativas PoE 2 de BaseArmour / BaseEvasion / BaseEnergyShield que coinciden con la defensa."""
     if defense_key == "armour":
@@ -1290,11 +1314,11 @@ def _defense_stat_conditions(defense_key: str) -> list[str]:
     if defense_key == "es":
         return ["BaseEnergyShield > 0", "BaseArmour == 0", "BaseEvasion == 0"]
     if defense_key == "ev_es":
-        return ["BaseArmour == 0"]
+        return ["BaseArmour == 0", "BaseEnergyShield > 0"]
     if defense_key == "arm_ev":
         return ["BaseEnergyShield == 0"]
     if defense_key == "arm_es":
-        return ["BaseEvasion == 0"]
+        return ["BaseEvasion == 0", "BaseEnergyShield > 0"]
     return []
 
 
@@ -1307,11 +1331,11 @@ def _off_defense_hide_cond_groups(defense_key: str) -> list[list[str]]:
     if defense_key == "es":
         return [["BaseArmour > 0"], ["BaseEvasion > 0"]]
     if defense_key == "ev_es":
-        return [["BaseArmour > 0"]]
+        return [["BaseArmour > 0"], ["BaseEnergyShield == 0"]]
     if defense_key == "arm_ev":
         return [["BaseEnergyShield > 0"]]
     if defense_key == "arm_es":
-        return [["BaseEvasion > 0"]]
+        return [["BaseEvasion > 0"], ["BaseEnergyShield == 0"]]
     return []
 
 
@@ -1343,7 +1367,10 @@ def generate_poe2_loot_filter(
 
     eff_wep_classes = WEAPON_CLASS_MAP.get(eff_wep, list(ALL_WEAPON_OFFHAND_CLASSES))
     off_wep_classes = [c for c in ALL_WEAPON_OFFHAND_CLASSES if c not in eff_wep_classes]
-    build_wep_top_bases = WEAPON_TOP_CRAFT_BASES.get(eff_wep, [])
+    if cfg.selected_weapon_bases:
+        build_wep_top_bases = [str(x).strip() for x in cfg.selected_weapon_bases if str(x).strip()]
+    else:
+        build_wep_top_bases = WEAPON_TOP_CRAFT_BASES.get(eff_wep, [])
     build_arm_top_bases = ARMOUR_DEFENSE_BASES.get(eff_def, [])
     explicit_build_bases: list[str] = []
     if build:
@@ -1637,7 +1664,7 @@ def generate_poe2_loot_filter(
             "[1.0.1] MATERIALES 1.0.1 TIER B (CRIMSON, SANGUAR)",
             "Show",
             [f"BaseType == {_quote_list(POE2_1_0_1_BLOODVIAL_TIER_B)}"],
-            style_tuple=st_ca,
+            style_tuple=_strip_beam(st_ca, keep_icon=True),
             font_size=max(32, f_ca - 1),
         )
         _emit_rule(
@@ -1656,7 +1683,7 @@ def generate_poe2_loot_filter(
             "[1.0.1] WOMBGIFTS (TIER B)",
             "Show",
             ['Class == "Wombgifts"', f"BaseType == {_quote_list(POE2_1_0_1_WOMBGIFT_TIER_B)}"],
-            style_tuple=st_ca,
+            style_tuple=_strip_beam(st_ca, keep_icon=True),
             font_size=f_ca,
         )
         _emit_rule(
@@ -1965,7 +1992,7 @@ def generate_poe2_loot_filter(
                             f"AreaLevel >= {a_lo}",
                             f"AreaLevel < {a_hi}",
                         ],
-                        style_tuple=st_g,
+                        style_tuple=_strip_beam(st_g, keep_icon=True),
                         font_size=max(31, f_g - 2),
                     )
                 _emit_rule(
@@ -1985,7 +2012,7 @@ def generate_poe2_loot_filter(
                 "[6d] RESTO DE GEMAS Y SOPORTES",
                 "Show",
                 ['Class == "Uncut Skill Gems" "Uncut Spirit Gems" "Uncut Support Gems" "Skill Gems" "Support Gems"'],
-                style_tuple=st_g,
+                style_tuple=_strip_beam(st_g, keep_icon=True),
                 font_size=f_g,
             )
         else:
@@ -2042,11 +2069,8 @@ def generate_poe2_loot_filter(
                 "[7c] RUNAS Y SOUL CORES (CLASS AUGMENT)",
                 "Show",
                 ['Class == "Augment"'],
-                style_tuple=st_aug,
-                font_size=max(32, f_aug - 2),
-                sound_id=s_aug,
-                sound_vol=int(vol * 0.55),
-                sounds_enabled=snd_on,
+                style_tuple=_strip_beam(st_aug, keep_icon=False),
+                font_size=max(31, f_aug - 3),
             )
         else:
             _emit_rule(out, "[7] RUNAS/AUGMENTS OCULTOS POR CHECKLIST", "Hide", ['Class == "Augment"'], font_size=20, disable_sound=True)
@@ -2190,8 +2214,9 @@ def generate_poe2_loot_filter(
                 style_tuple=st_ch,
                 font_size=f_ch,
                 sound_id=s_ch,
-                sound_vol=int(vol * 0.7),
+                sound_vol=int(vol * 0.55),
                 sounds_enabled=snd_on,
+                beam_temp=True,
             )
 
     def _emit_exceptional(out: list[str]) -> None:
@@ -2330,9 +2355,9 @@ def generate_poe2_loot_filter(
         txt_bg, brd_bg, bg_bg, beam_bg, ico_bg = st_bg
         arm_def_conds = _defense_stat_conditions(eff_def)
         area_cond = [f"AreaLevel >= {cfg.leveling_transition_area}"] if cfg.dynamic_leveling_rules and eff_def != "all" else []
-        for ut_cond, lbl_t, f_add, s_use in (
-            ("UnidentifiedItemTier >= 4", "TIER 4+", 1, s_bg),
-            ("UnidentifiedItemTier == 3", "TIER 3", 0, 0),
+        for ut_cond, lbl_t, f_add, s_use, is_t4 in (
+            ("UnidentifiedItemTier >= 4", "TIER 4+", 1, s_bg, True),
+            ("UnidentifiedItemTier == 3", "TIER 3", 0, 0, False),
         ):
             _emit_rule(
                 out,
@@ -2344,12 +2369,12 @@ def generate_poe2_loot_filter(
                     "Rarity <= Rare",
                     ut_cond,
                 ] + (arm_def_conds if eff_def != "all" else []),
-                style_tuple=(txt_bg, brd_bg, bg_bg, beam_bg, ico_bg),
+                style_tuple=(txt_bg, brd_bg, bg_bg, beam_bg, ico_bg) if is_t4 else _strip_beam((txt_bg, brd_bg, bg_bg, beam_bg, ico_bg), keep_icon=True),
                 font_size=min(45, f_bg + f_add),
                 sound_id=s_use,
                 sound_vol=int(vol * 0.6),
                 sounds_enabled=snd_on,
-                beam_temp=True,
+                beam_temp=is_t4,
             )
         _emit_rule(
             out,
@@ -2383,11 +2408,8 @@ def generate_poe2_loot_filter(
                 "Rarity <= Rare",
                 f"UnidentifiedItemTier >= {cfg.min_unid_tier}",
             ],
-            style_tuple=st_rt,
+            style_tuple=_strip_beam(st_rt, keep_icon=True),
             font_size=f_rt,
-            sound_id=s_rt,
-            sound_vol=int(vol * 0.55),
-            sounds_enabled=snd_on,
         )
 
     def _emit_jewelry_flasks(out: list[str]) -> None:
@@ -2403,6 +2425,7 @@ def generate_poe2_loot_filter(
                 sound_id=s_cb,
                 sound_vol=int(vol * 0.7),
                 sounds_enabled=snd_on,
+                beam_temp=True,
             )
             _emit_rule(
                 out,
@@ -2414,6 +2437,7 @@ def generate_poe2_loot_filter(
                 sound_id=s_cb,
                 sound_vol=int(vol * 0.75),
                 sounds_enabled=snd_on,
+                beam_temp=True,
             )
             st_j, f_j, _s_j = _style_for("rare_tiered", 35, 0)
             _emit_rule(
@@ -2424,7 +2448,7 @@ def generate_poe2_loot_filter(
                     "Rarity >= Rare",
                     'Class == "Rings" "Amulets" "Belts" "Jewels"',
                 ],
-                style_tuple=st_j,
+                style_tuple=_strip_beam(st_j, keep_icon=True),
                 font_size=f_j,
             )
             _emit_rule(
@@ -2432,8 +2456,8 @@ def generate_poe2_loot_filter(
                 "[11b] JOYERÍA EN CAMPAÑA (AreaLevel < 65)",
                 "Show",
                 ["AreaLevel < 65", 'Class == "Rings" "Amulets"', "Rarity <= Rare"],
-                style_tuple=st_j,
-                font_size=max(32, f_j - 2),
+                style_tuple=_strip_beam(st_j, keep_icon=False),
+                font_size=max(31, f_j - 3),
             )
             _emit_rule(
                 out,
@@ -2443,8 +2467,8 @@ def generate_poe2_loot_filter(
                     "Rarity <= Magic",
                     'Class == "Charms"',
                 ],
-                style_tuple=st_j,
-                font_size=max(30, f_j - 2),
+                style_tuple=_strip_beam(st_j, keep_icon=False),
+                font_size=max(30, f_j - 3),
             )
 
         if cfg.show_endgame_flasks:

@@ -62,6 +62,8 @@ from .loot_filter_gen import (
     FILTER_SECTION_ORDER_DEFAULT,
     FILTER_THEMES,
     WEAPON_FOCUS_OPTIONS,
+    WEAPON_SELECTABLE_BASES,
+    WEAPON_TOP_CRAFT_BASES,
     CustomFilterRule,
     FilterConfig,
     _normalize_section_order,
@@ -146,6 +148,8 @@ class CharacterHubWidget(QWidget):
         self._filter_cfg: FilterConfig = FilterConfig.from_dict(load_filter_config())
         self._loading_filter_ui: bool = False
         self._filter_checks: dict[str, QCheckBox] = {}
+        self._wep_base_checks: dict[str, QCheckBox] = {}
+        self._wep_bases_rendered_key: str = ""
         self._selected_custom_rule_idx: int = -1
         self._pending_filter_sound_id: int = 1
         self._filter_sound_preview_timer = QTimer(self)
@@ -588,6 +592,28 @@ class CharacterHubWidget(QWidget):
         self.lbl_filter_auto_focus.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_filter_auto_focus.setStyleSheet("color:#93c5fd; font-size:10.5px;")
         fg.addWidget(self.lbl_filter_auto_focus, 2, 0, 1, 2)
+
+        self._wep_bases_wrap = QWidget()
+        wb_v = QVBoxLayout(self._wep_bases_wrap)
+        wb_v.setContentsMargins(0, 4, 0, 0)
+        wb_v.setSpacing(3)
+        wb_hdr = QHBoxLayout()
+        wb_hdr.setSpacing(6)
+        lbl_wb = QLabel("<span style='color:#d4c9b4;font-size:10.5px;'><b>Bases blancas/azules de arma:</b></span>")
+        lbl_wb.setTextFormat(Qt.TextFormat.RichText)
+        wb_hdr.addWidget(lbl_wb, 1)
+        self.btn_wep_bases_reset = QPushButton("↩️ Auto")
+        self.btn_wep_bases_reset.setStyleSheet("font-size:10px; padding:1px 6px;")
+        self.btn_wep_bases_reset.setToolTip("Restaurar las bases recomendadas por defecto")
+        self.btn_wep_bases_reset.clicked.connect(self._reset_weapon_base_selection)
+        wb_hdr.addWidget(self.btn_wep_bases_reset)
+        wb_v.addLayout(wb_hdr)
+        self._wep_bases_grid = QGridLayout()
+        self._wep_bases_grid.setContentsMargins(0, 0, 0, 0)
+        self._wep_bases_grid.setHorizontalSpacing(8)
+        self._wep_bases_grid.setVerticalSpacing(2)
+        wb_v.addLayout(self._wep_bases_grid)
+        fg.addWidget(self._wep_bases_wrap, 3, 0, 1, 2)
         ll.addWidget(grp_focus)
 
         # Umbrales y sonido
@@ -2128,6 +2154,58 @@ class CharacterHubWidget(QWidget):
         self.lbl_filter_auto_focus.setText(
             f"Auto detectó de tu build: {w_lbl} · {d_lbl}"
         )
+        self._refresh_weapon_base_chips()
+
+    def _effective_filter_weapon_key(self) -> str:
+        wf = str(self._filter_cfg.weapon_focus or "auto")
+        if wf != "auto":
+            return wf
+        wk, _w_lbl, _dk, _d_lbl = infer_build_focus_summary(self._last_build)
+        return wk
+
+    def _refresh_weapon_base_chips(self, force: bool = False) -> None:
+        if not hasattr(self, "_wep_bases_wrap"):
+            return
+        eff_wep = self._effective_filter_weapon_key()
+        options = WEAPON_SELECTABLE_BASES.get(eff_wep, [])
+        if not options:
+            self._wep_bases_wrap.setVisible(False)
+            self._wep_bases_rendered_key = eff_wep
+            return
+        self._wep_bases_wrap.setVisible(True)
+        if force or self._wep_bases_rendered_key != eff_wep:
+            _clear_layout(self._wep_bases_grid)
+            self._wep_base_checks.clear()
+            for i, bname in enumerate(options):
+                cb = QCheckBox(bname)
+                cb.setStyleSheet("font-size:10px;")
+                cb.toggled.connect(self._on_weapon_base_chip_toggled)
+                self._wep_base_checks[bname] = cb
+                self._wep_bases_grid.addWidget(cb, i // 2, i % 2)
+            self._wep_bases_rendered_key = eff_wep
+        defaults = WEAPON_TOP_CRAFT_BASES.get(eff_wep, [])
+        selected = set(self._filter_cfg.selected_weapon_bases) if self._filter_cfg.selected_weapon_bases else set(defaults)
+        prev = self._loading_filter_ui
+        self._loading_filter_ui = True
+        try:
+            for bname, cb in self._wep_base_checks.items():
+                cb.setChecked(bname in selected)
+        finally:
+            self._loading_filter_ui = prev
+
+    def _on_weapon_base_chip_toggled(self, *_args) -> None:
+        if self._loading_filter_ui:
+            return
+        picked = [b for b, cb in self._wep_base_checks.items() if cb.isChecked()]
+        self._filter_cfg.selected_weapon_bases = picked
+        self._save_filter_config_now()
+        self._regenerate_filter_preview()
+
+    def _reset_weapon_base_selection(self) -> None:
+        self._filter_cfg.selected_weapon_bases = []
+        self._refresh_weapon_base_chips(force=False)
+        self._save_filter_config_now()
+        self._regenerate_filter_preview()
 
     def _load_selected_category_style(self, *_args) -> None:
         if not hasattr(self, "cmb_cat_style"):

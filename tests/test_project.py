@@ -7221,12 +7221,12 @@ Item Level: 80
 
         # 4) Simulador de drops: AreaLevel, DropLevel, Calidad excepcional, Bloodvial y Width/Height
         sim_low_act1 = simulate_drop_in_filter(
-            txt_shadow, item_class="Body Armours", base_type="Leather Vest", rarity="Normal",
-            ilvl=10, area_level=10, drop_level=5, sockets=0, quality=0,
+            txt_shadow, item_class="Body Armours", base_type="Hermit Garb", rarity="Normal",
+            ilvl=10, area_level=10, drop_level=5, sockets=0, quality=0, base_evasion=20, base_es=20,
         )
         sim_low_end = simulate_drop_in_filter(
-            txt_shadow, item_class="Body Armours", base_type="Leather Vest", rarity="Normal",
-            ilvl=75, area_level=79, drop_level=5, sockets=0, quality=0,
+            txt_shadow, item_class="Body Armours", base_type="Hermit Garb", rarity="Normal",
+            ilvl=75, area_level=79, drop_level=5, sockets=0, quality=0, base_evasion=20, base_es=20,
         )
         self.assertEqual(sim_low_end["action"], "Hide")
         self.assertIn("RETIRAR BASES OBSOLETAS", sim_low_end["rule_comment"])
@@ -7445,6 +7445,85 @@ Item Level: 80
         )
         self.assertEqual(sim_rare_plain["action"], "Show")
         self.assertEqual(sim_rare_plain["beam"], "")
+
+    def test_v255_weapon_base_selector_and_no_beam_spam(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.loot_filter_gen import (
+            FilterConfig,
+            generate_poe2_loot_filter,
+            simulate_drop_in_filter,
+            validate_poe2_filter_text,
+        )
+        from poe2_companion.models import BuildGuide, BuildStage
+        from poe2_companion.session_tracker import SessionTracker
+        from poe2_companion.ui_character_hub import CharacterHubWidget
+
+        shadow = BuildGuide(
+            title="Shadow Infiltrator Daggers",
+            class_name="Shadow",
+            ascendancy="Infiltrator",
+            stages=[BuildStage(name="Endgame")],
+        )
+
+        # 1) Selector de bases de arma: round-trip y respeto exacto en [9]
+        cfg = FilterConfig(
+            weapon_focus="daggers",
+            defense_focus="ev_es",
+            selected_weapon_bases=["Obsidian Dagger", "Cinquedea"],
+        )
+        cfg.apply_preset("endgame")
+        rt = FilterConfig.from_dict(cfg.to_dict())
+        self.assertEqual(rt.selected_weapon_bases, ["Obsidian Dagger", "Cinquedea"])
+        txt = generate_poe2_loot_filter(shadow, config=rt)
+        ok, warns, _cnt = validate_poe2_filter_text(txt)
+        self.assertTrue(ok, warns)
+
+        sim_obs = simulate_drop_in_filter(
+            txt, item_class="Daggers", base_type="Obsidian Dagger", rarity="Normal",
+            ilvl=82, area_level=82, drop_level=70,
+        )
+        sim_dirk = simulate_drop_in_filter(
+            txt, item_class="Daggers", base_type="Midnight Dirk", rarity="Normal",
+            ilvl=82, area_level=82, drop_level=70,
+        )
+        self.assertEqual(sim_obs["action"], "Show")
+        self.assertEqual(sim_dirk["action"], "Hide")
+
+        # 2) EV+ES excluye botas/cascos de Evasión pura (Dragonscale Boots)
+        sim_ds = simulate_drop_in_filter(
+            txt, item_class="Boots", base_type="Dragonscale Boots", rarity="Magic",
+            ilvl=78, area_level=79, drop_level=65, base_evasion=244, base_es=0, base_armour=0,
+        )
+        self.assertEqual(sim_ds["action"], "Hide")
+        self.assertEqual(sim_ds["beam"], "")
+
+        # 3) Sin spam de rayos permanentes en Charms, Anillos raros, Runas básicas, Gemas bajas y T3 genérico
+        for label, kw in (
+            ("charm", dict(item_class="Charms", base_type="Golden Charm", rarity="Normal", ilvl=75, area_level=79)),
+            ("rare_ring", dict(item_class="Rings", base_type="Gold Ring", rarity="Rare", ilvl=75, area_level=79)),
+            ("basic_rune", dict(item_class="Augment", base_type="Iron Rune", rarity="Normal", ilvl=75, area_level=60)),
+            ("low_gem", dict(item_class="Uncut Skill Gems", base_type="Uncut Skill Gem", rarity="Normal", gem_level=10, area_level=36)),
+            ("t3_offbuild", dict(item_class="Bows", base_type="Gemini Bow", rarity="Rare", ilvl=75, area_level=79, unid_tier=3)),
+        ):
+            s = simulate_drop_in_filter(txt, **kw)
+            self.assertEqual(s["beam"], "", f"Unexpected beam on {label}: {s}")
+
+        # 4) UI offscreen: chips de arma y sin overflow horizontal
+        app = QApplication.instance()
+        assert app is not None
+        hub = CharacterHubWidget(session_tracker=SessionTracker())
+        hub.resize(1050, 680)
+        hub.refresh_view(None, shadow, None)
+        hub.show()
+        hub.sub_tabs.setCurrentIndex(2)
+        app.processEvents()
+        self.assertIn("Obsidian Dagger", hub._wep_base_checks)
+        self.assertIn("Cinquedea", hub._wep_base_checks)
+        hub._wep_base_checks["Cinquedea"].setChecked(False)
+        self.assertNotIn("Cinquedea", hub._filter_cfg.selected_weapon_bases)
+        self.assertLessEqual(hub.sub_tabs.widget(2).minimumSizeHint().width(), 850)
+        self.assertLessEqual(hub.filter_left_tabs.widget(0).widget().minimumSizeHint().width(), 540)
+        hub.deleteLater()
 
 
 if __name__ == "__main__":

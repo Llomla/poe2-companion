@@ -704,15 +704,15 @@ class CharacterHubWidget(QWidget):
                 ("fade_low_value_uniques", "Atenuar únicos comunes (salva Vaal/T0)"),
                 ("show_1_0_1_content", "Contenido 1.0.1 (Bloodvials, Alloys)"),
                 ("scale_by_stack_size", "Escalar alertas por StackSize"),
-                ("progressive_uncut_gems", "Uncut Gems progresivas (bajas discretas)"),
-                ("hide_low_runes_endgame", "Ocultar runas básicas en T15+ (sino discretas)"),
+                ("progressive_uncut_gems", "Uncut Gems (bajas discretas)"),
+                ("hide_low_runes_endgame", "Ocultar runas básicas T15+"),
             ],
         )
         _add_checklist_group(
             "🪙 Currency && Crafteo",
             [
                 ("show_tier_s_currency", "Tier S (Divine, Mirror, Perfect)"),
-                ("show_tier_a_currency", "Tier A (Exalted, Chaos, Baubles, Prism)"),
+                ("show_tier_a_currency", "Tier A (Ex, Chaos, Baubles)"),
                 ("show_low_currency", "Currency básica (Transm., Aug.)"),
                 ("show_omens", "Presagios (Omens)"),
                 ("show_augments", "Runas && Soul Cores (Augment)"),
@@ -736,7 +736,7 @@ class CharacterHubWidget(QWidget):
                 ("show_chance_bases", "Bases blancas Chance Orb"),
                 ("show_build_craft_bases", "Bases de crafteo de mi Build"),
                 ("show_tiered_rares", "Raros Tier alto (Unid Tier)"),
-                ("show_jewelry_jewels", "Joyería rara, Jewels (todas) && Charms"),
+                ("show_jewelry_jewels", "Joyería rara, Jewels && Charms"),
                 ("show_endgame_flasks", "Frascos Ultimate && con Calidad"),
                 ("show_salvage_items", "Desguace (Sockets / Calidad)"),
                 ("hide_normal_magic_junk", "Ocultar basura blanca/azul"),

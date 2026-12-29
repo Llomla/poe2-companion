@@ -7525,6 +7525,142 @@ Item Level: 80
         self.assertLessEqual(hub.filter_left_tabs.widget(0).widget().minimumSizeHint().width(), 540)
         hub.deleteLater()
 
+    def test_v261_filter_never_ignores_flask_upgrades_gems_jewels_or_runes(self) -> None:
+        from poe2_companion.loot_filter_gen import (
+            FilterConfig,
+            generate_poe2_loot_filter,
+            simulate_drop_in_filter,
+            validate_poe2_filter_text,
+        )
+        from poe2_companion.models import BuildGuide, BuildStage
+
+        shadow = BuildGuide(
+            title="Shadow Infiltrator Daggers",
+            class_name="Shadow",
+            ascendancy="Infiltrator",
+            stages=[BuildStage(name="Endgame")],
+        )
+
+        for preset in ("dynamic", "campaign", "balanced", "endgame", "uber"):
+            cfg_p = FilterConfig()
+            cfg_p.apply_preset(preset)
+            txt_p = generate_poe2_loot_filter(shadow, config=cfg_p)
+            ok_p, warns_p, _cnt_p = validate_poe2_filter_text(txt_p)
+            self.assertTrue(ok_p, f"preset={preset} warns={warns_p}")
+
+        cfg_end = FilterConfig()
+        cfg_end.apply_preset("endgame")
+        self.assertFalse(cfg_end.show_low_currency)
+        self.assertFalse(cfg_end.hide_low_runes_endgame)
+        txt_end = generate_poe2_loot_filter(shadow, config=cfg_end)
+
+        # 1) Mejoras de frascos, gemas y casters siempre visibles y destacadas
+        for bt in ("Glassblower's Bauble", "Gemcutter's Prism", "Arcanist's Etcher"):
+            sim = simulate_drop_in_filter(
+                txt_end, item_class="Stackable Currency", base_type=bt, rarity="Normal", area_level=79,
+            )
+            self.assertEqual(sim["action"], "Show", bt)
+            self.assertGreaterEqual(sim["font_size"], 35, bt)
+
+        # 2) Mejoras de equipo, orbes Greater, Chance Shard y Lesser Jeweller's Orb discretas
+        for bt in (
+            "Blacksmith's Whetstone",
+            "Armourer's Scrap",
+            "Greater Orb of Transmutation",
+            "Greater Orb of Augmentation",
+            "Chance Shard",
+            "Lesser Jeweller's Orb",
+        ):
+            sim = simulate_drop_in_filter(
+                txt_end, item_class="Stackable Currency", base_type=bt, rarity="Normal", area_level=79,
+            )
+            self.assertEqual(sim["action"], "Show", bt)
+            self.assertLessEqual(sim["font_size"], 31, bt)
+            self.assertEqual(sim["beam"], "", bt)
+            self.assertEqual(sim["sound"], "", bt)
+
+        # 3) Gemas Uncut bajas (Skill / Spirit / Support) nunca ocultas en endgame, solo discretas
+        for cls_name, bt, glv in (
+            ("Uncut Skill Gems", "Uncut Skill Gem", 14),
+            ("Uncut Spirit Gems", "Uncut Spirit Gem", 14),
+            ("Uncut Support Gems", "Uncut Support Gem", 2),
+        ):
+            sim = simulate_drop_in_filter(
+                txt_end, item_class=cls_name, base_type=bt, rarity="Normal", gem_level=glv, area_level=79,
+            )
+            self.assertEqual(sim["action"], "Show", bt)
+            self.assertLessEqual(sim["font_size"], 30, bt)
+            self.assertEqual(sim["beam"], "", bt)
+            self.assertEqual(sim["sound"], "", bt)
+
+        # 4) Joyas mágicas/normales discretas y Time-Lost destacada con rayo Temp
+        sim_ruby = simulate_drop_in_filter(
+            txt_end, item_class="Jewels", base_type="Ruby", rarity="Magic", ilvl=50, area_level=79,
+        )
+        self.assertEqual(sim_ruby["action"], "Show")
+        self.assertLessEqual(sim_ruby["font_size"], 30)
+        self.assertEqual(sim_ruby["beam"], "")
+        self.assertEqual(sim_ruby["sound"], "")
+
+        sim_tl = simulate_drop_in_filter(
+            txt_end, item_class="Jewels", base_type="Time-Lost Diamond", rarity="Magic", ilvl=80, area_level=79,
+        )
+        self.assertEqual(sim_tl["action"], "Show")
+        self.assertIn("Temp", sim_tl["beam"])
+
+        # 5) Runas básicas / Lesser discretas en endgame
+        for bt in ("Iron Rune", "Lesser Iron Rune"):
+            sim = simulate_drop_in_filter(
+                txt_end, item_class="Augment", base_type=bt, rarity="Normal", ilvl=75, area_level=79,
+            )
+            self.assertEqual(sim["action"], "Show", bt)
+            self.assertLessEqual(sim["font_size"], 28, bt)
+            self.assertEqual(sim["beam"], "", bt)
+            self.assertEqual(sim["sound"], "", bt)
+
+        # 6) Frascos con calidad visibles y discretos
+        sim_flask = simulate_drop_in_filter(
+            txt_end, item_class="Life Flasks", base_type="Gargantuan Life Flask", rarity="Normal",
+            quality=5, ilvl=75, area_level=79,
+        )
+        self.assertEqual(sim_flask["action"], "Show")
+        self.assertLessEqual(sim_flask["font_size"], 29)
+        self.assertEqual(sim_flask["beam"], "")
+        self.assertEqual(sim_flask["sound"], "")
+
+        # 7) Perfil uber: mantiene Bauble/Prism/Magic Jewel, oculta gema obsoleta Lv14 y Lesser Rune
+        cfg_uber = FilterConfig()
+        cfg_uber.apply_preset("uber")
+        txt_uber = generate_poe2_loot_filter(shadow, config=cfg_uber)
+        for bt in ("Glassblower's Bauble", "Gemcutter's Prism"):
+            self.assertEqual(
+                simulate_drop_in_filter(
+                    txt_uber, item_class="Stackable Currency", base_type=bt, rarity="Normal", area_level=79,
+                )["action"],
+                "Show",
+                bt,
+            )
+        self.assertEqual(
+            simulate_drop_in_filter(
+                txt_uber, item_class="Jewels", base_type="Ruby", rarity="Magic", ilvl=50, area_level=79,
+            )["action"],
+            "Show",
+        )
+        self.assertEqual(
+            simulate_drop_in_filter(
+                txt_uber, item_class="Uncut Skill Gems", base_type="Uncut Skill Gem", rarity="Normal",
+                gem_level=14, area_level=79,
+            )["action"],
+            "Hide",
+        )
+        self.assertEqual(
+            simulate_drop_in_filter(
+                txt_uber, item_class="Augment", base_type="Lesser Iron Rune", rarity="Normal",
+                ilvl=75, area_level=79,
+            )["action"],
+            "Hide",
+        )
+
     def test_v260_weapon_set_passive_tree_support(self) -> None:
         from PySide6.QtWidgets import QApplication
         from poe2_companion.icon_manager import IconManager

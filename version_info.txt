@@ -1,8 +1,8 @@
 ﻿# UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(2, 6, 0, 0),
-    prodvers=(2, 6, 0, 0),
+    filevers=(2, 6, 1, 0),
+    prodvers=(2, 6, 1, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,11 +17,11 @@ VSVersionInfo(
         '040904B0',
         [StringStruct('CompanyName', 'PoE 2 Companion Community'),
         StringStruct('FileDescription', 'Path of Exile 2 Build Companion, Passive Tree & Market Pricer'),
-        StringStruct('FileVersion', '2.6.0'),
+        StringStruct('FileVersion', '2.6.1'),
         StringStruct('InternalName', 'PoE2Companion'),
         StringStruct('OriginalFilename', 'PoE2Companion.exe'),
         StringStruct('ProductName', 'PoE 2 Companion'),
-        StringStruct('ProductVersion', '2.6.0')])
+        StringStruct('ProductVersion', '2.6.1')])
       ]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ]

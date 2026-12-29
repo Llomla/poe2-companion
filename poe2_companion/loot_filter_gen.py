@@ -904,7 +904,7 @@ class FilterConfig:
     show_1_0_1_content: bool = True
     scale_by_stack_size: bool = True
     progressive_uncut_gems: bool = True
-    hide_low_runes_endgame: bool = True
+    hide_low_runes_endgame: bool = False
 
     # Checklist: Currency & Crafteo
     show_tier_s_currency: bool = True
@@ -964,7 +964,7 @@ class FilterConfig:
             self.show_1_0_1_content = True
             self.scale_by_stack_size = True
             self.progressive_uncut_gems = True
-            self.hide_low_runes_endgame = True
+            self.hide_low_runes_endgame = False
         elif pid == "campaign":
             self.min_craft_ilvl = 1
             self.min_waystone_tier = 1
@@ -1030,7 +1030,7 @@ class FilterConfig:
             self.show_1_0_1_content = True
             self.scale_by_stack_size = True
             self.progressive_uncut_gems = True
-            self.hide_low_runes_endgame = True
+            self.hide_low_runes_endgame = False
         else:  # uber
             self.min_craft_ilvl = 81
             self.min_waystone_tier = 15
@@ -1592,6 +1592,48 @@ def generate_poe2_loot_filter(
                 sound_vol=int(vol * 0.75),
                 sounds_enabled=snd_on,
             )
+            if cfg.dynamic_leveling_rules and cfg.strictness != "campaign":
+                _emit_rule(
+                    out,
+                    "[2e_lesser] LESSER JEWELLER'S ORB EN MAPAS (DISCRETO, SIN SONIDO)",
+                    "Show",
+                    [
+                        "AreaLevel >= 65",
+                        'Class == "Stackable Currency"',
+                        'BaseType == "Lesser Jeweller\'s Orb"',
+                    ],
+                    style_tuple=((210, 195, 155, 220), (145, 125, 85, 180), (20, 16, 12, 200), "", ""),
+                    font_size=30,
+                    disable_sound=True,
+                )
+            _emit_rule(
+                out,
+                "[2f] MEJORAS DE FRASCOS, GEMAS Y CASTERS (CALIDAD)",
+                "Show",
+                [
+                    'Class == "Stackable Currency"',
+                    'BaseType == "Glassblower\'s Bauble" "Gemcutter\'s Prism" "Arcanist\'s Etcher"',
+                ],
+                style_tuple=st_ca,
+                font_size=36,
+                sound_id=2,
+                sound_vol=int(vol * 0.7),
+                sounds_enabled=snd_on,
+                beam_temp=True,
+            )
+            if cfg.strictness != "uber" or cfg.show_low_currency:
+                _emit_rule(
+                    out,
+                    "[2g] MEJORAS DE EQUIPO Y ORBES GREATER (DISCRETOS)",
+                    "Show",
+                    [
+                        'Class == "Stackable Currency"',
+                        'BaseType == "Blacksmith\'s Whetstone" "Armourer\'s Scrap" "Greater Orb of Transmutation" "Greater Orb of Augmentation" "Chance Shard"',
+                    ],
+                    style_tuple=((225, 205, 155, 230), (150, 130, 85, 185), (24, 20, 14, 205), "", ""),
+                    font_size=30,
+                    disable_sound=True,
+                )
             _emit_rule(
                 out,
                 "[2] CURRENCY ALTA / CRAFTEO (TIER A)",
@@ -1995,6 +2037,7 @@ def generate_poe2_loot_filter(
                         style_tuple=_strip_beam(st_g, keep_icon=True),
                         font_size=max(31, f_g - 2),
                     )
+            if cfg.strictness == "uber":
                 _emit_rule(
                     out,
                     "[6c] OCULTAR UNCUT GEMS OBSOLETAS EN MAPAS ALTOS",
@@ -2005,6 +2048,65 @@ def generate_poe2_loot_filter(
                         "AreaLevel >= 78",
                     ],
                     font_size=20,
+                    disable_sound=True,
+                )
+            elif cfg.progressive_uncut_gems:
+                _emit_rule(
+                    out,
+                    "[6c] UNCUT SPIRIT GEMS DE NIVEL BAJO (DISCRETAS, SIN SONIDO)",
+                    "Show",
+                    [
+                        'BaseType "Uncut Spirit Gem"',
+                        "GemLevel <= 17",
+                    ],
+                    style_tuple=((120, 215, 210, 225), (55, 140, 140, 185), (12, 26, 28, 195), "", ""),
+                    font_size=29,
+                    disable_sound=True,
+                )
+                _emit_rule(
+                    out,
+                    "[6c] UNCUT SKILL GEMS DE NIVEL BAJO (DISCRETAS, SIN SONIDO)",
+                    "Show",
+                    [
+                        'BaseType "Uncut Skill Gem"',
+                        "GemLevel <= 17",
+                    ],
+                    style_tuple=((105, 190, 185, 205), (45, 110, 110, 155), (10, 22, 24, 180), "", ""),
+                    font_size=26,
+                    disable_sound=True,
+                )
+            if cfg.strictness != "uber":
+                _emit_rule(
+                    out,
+                    "[6c] UNCUT SUPPORT GEMS (Nv. >= 4)",
+                    "Show",
+                    [
+                        'BaseType "Uncut Support Gem"',
+                        "GemLevel >= 4",
+                    ],
+                    style_tuple=_strip_beam(st_g, keep_icon=True),
+                    font_size=max(32, f_g - 2),
+                )
+                _emit_rule(
+                    out,
+                    "[6c] UNCUT SUPPORT GEMS (Campaña)",
+                    "Show",
+                    [
+                        'BaseType "Uncut Support Gem"',
+                        "AreaLevel < 65",
+                    ],
+                    style_tuple=_strip_beam(st_g, keep_icon=True),
+                    font_size=max(32, f_g - 2),
+                )
+                _emit_rule(
+                    out,
+                    "[6c] UNCUT SUPPORT GEMS DE NIVEL BAJO (DISCRETAS, SIN SONIDO)",
+                    "Show",
+                    [
+                        'BaseType "Uncut Support Gem"',
+                    ],
+                    style_tuple=((105, 190, 185, 205), (45, 110, 110, 155), (10, 22, 24, 180), "", ""),
+                    font_size=27,
                     disable_sound=True,
                 )
             _emit_rule(
@@ -2055,7 +2157,7 @@ def generate_poe2_loot_filter(
                 sounds_enabled=snd_on,
             )
             if cfg.hide_low_runes_endgame:
-                cond_area = ["AreaLevel >= 79"] if cfg.strictness in ("dynamic", "balanced") else []
+                cond_area = [] if cfg.strictness == "uber" else ["AreaLevel >= 79"]
                 _emit_rule(
                     out,
                     "[7b] OCULTAR RUNAS BÁSICAS EN ENDGAME (T15+)",
@@ -2064,6 +2166,15 @@ def generate_poe2_loot_filter(
                     font_size=20,
                     disable_sound=True,
                 )
+            _emit_rule(
+                out,
+                "[7b] RUNAS BÁSICAS / LESSER (DISCRETAS, SIN SONIDO)",
+                "Show",
+                ['Class == "Augment"', 'BaseType "Lesser " "Rune"'],
+                style_tuple=((185, 175, 145, 215), (110, 105, 80, 165), (20, 18, 14, 185), "", ""),
+                font_size=27,
+                disable_sound=True,
+            )
             _emit_rule(
                 out,
                 "[7c] RUNAS Y SOUL CORES (CLASS AUGMENT)",
@@ -2442,6 +2553,35 @@ def generate_poe2_loot_filter(
             st_j, f_j, _s_j = _style_for("rare_tiered", 35, 0)
             _emit_rule(
                 out,
+                "[11j] JOYAS TIME-LOST (ENDGAME)",
+                "Show",
+                ['Class == "Jewels"', 'BaseType "Time-Lost"'],
+                style_tuple=st_cb,
+                font_size=36,
+                sound_id=2,
+                sound_vol=int(vol * 0.7),
+                sounds_enabled=snd_on,
+                beam_temp=True,
+            )
+            _emit_rule(
+                out,
+                "[11j] JOYAS RARAS (RUBY / EMERALD / SAPPHIRE / DIAMOND)",
+                "Show",
+                ['Class == "Jewels"', "Rarity == Rare"],
+                style_tuple=_strip_beam(st_j, keep_icon=True),
+                font_size=f_j,
+            )
+            _emit_rule(
+                out,
+                "[11j] JOYAS MÁGICAS / NORMALES (DISCRETAS, NUNCA OCULTAS)",
+                "Show",
+                ['Class == "Jewels"', "Rarity <= Magic"],
+                style_tuple=((150, 215, 245, 235), (80, 150, 195, 190), (14, 26, 38, 205), "", ""),
+                font_size=29,
+                disable_sound=True,
+            )
+            _emit_rule(
+                out,
                 "[11] ANILLOS, AMULETOS, CINTURONES Y JEWELS",
                 "Show",
                 [
@@ -2479,6 +2619,16 @@ def generate_poe2_loot_filter(
                 ['Class == "Mana Flasks"', 'BaseType == "Gargantuan Mana Flask"', "Rarity == Normal", "Corrupted False"],
                 font_size=33,
             )
+            if cfg.strictness != "uber":
+                _emit_rule(
+                    out,
+                    "[12a] FRASCOS CON CALIDAD (PARA DESGUACE DE BAUBLES)",
+                    "Show",
+                    ['Class == "Life Flasks" "Mana Flasks"', "Quality >= 1", "Rarity <= Magic"],
+                    style_tuple=((195, 215, 225, 220), (110, 145, 160, 175), (14, 22, 26, 190), "", ""),
+                    font_size=28,
+                    disable_sound=True,
+                )
             _emit_rule(
                 out,
                 "[12b] FRASCOS ULTIMATE (VIDA Y MANÁ)",

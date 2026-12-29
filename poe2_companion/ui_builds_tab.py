@@ -1325,6 +1325,10 @@ class BuildsTabMixin:
                     continue
                 if not new_stage.passives and old_stage.passives:
                     new_stage.passives = list(old_stage.passives)
+                if not new_stage.weapon_set1_nodes and old_stage.weapon_set1_nodes:
+                    new_stage.weapon_set1_nodes = list(old_stage.weapon_set1_nodes)
+                if not new_stage.weapon_set2_nodes and old_stage.weapon_set2_nodes:
+                    new_stage.weapon_set2_nodes = list(old_stage.weapon_set2_nodes)
                 # conserva notas manuales si la nueva viene vacía
                 if not new_stage.gameplay_notes and old_stage.gameplay_notes:
                     new_stage.gameplay_notes = old_stage.gameplay_notes

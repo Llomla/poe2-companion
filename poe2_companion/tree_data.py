@@ -732,6 +732,13 @@ class PassiveTreeGraph:
 
             # 1. ¿Contiene IDs numéricos explícitos (solo después de ':' para no capturar '[Act 4]' / '[Level 40]')?
             clean_low = clean.lower()
+            if (
+                "nodos arma 1 ids" in clean_low
+                or "nodos arma 2 ids" in clean_low
+                or "weapon set 1 ids" in clean_low
+                or "weapon set 2 ids" in clean_low
+            ):
+                continue
             is_id_line = (
                 "nodos árbol ids" in clean_low
                 or "node_ids" in clean_low
@@ -912,3 +919,116 @@ class PassiveTreeGraph:
             remaining_set.discard(best_target)
 
         return ordered_steps
+
+    def extract_weapon_set_nodes_from_stage(
+        self,
+        passives_lines: list[str],
+        stage_set1: Optional[list[int]] = None,
+        stage_set2: Optional[list[int]] = None,
+    ) -> tuple[list[int], list[int]]:
+        """Extrae nodos válidos del árbol principal para Conjunto de Arma 1 (Rojo) y Arma 2 (Verde)."""
+        self.ensure_loaded()
+        set1: list[int] = []
+        set2: list[int] = []
+        seen1: set[int] = set()
+        seen2: set[int] = set()
+
+        def _accept(nid: int) -> bool:
+            nd = self.nodes.get(nid)
+            return nd is not None and not nd.classes_start and not nd.ascendancy_name
+
+        for raw in (stage_set1 or []):
+            try:
+                nid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if _accept(nid) and nid not in seen1:
+                seen1.add(nid)
+                set1.append(nid)
+
+        for raw in (stage_set2 or []):
+            try:
+                nid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if _accept(nid) and nid not in seen1 and nid not in seen2:
+                seen2.add(nid)
+                set2.append(nid)
+
+        for line in (passives_lines or []):
+            clean = str(line or "").strip()
+            low = clean.lower()
+            is_s1 = "nodos arma 1 ids" in low or "weapon set 1 ids" in low
+            is_s2 = "nodos arma 2 ids" in low or "weapon set 2 ids" in low
+            if not (is_s1 or is_s2):
+                continue
+            id_part = clean.split(":", 1)[1] if ":" in clean else clean
+            for tok in re.findall(r"\b(\d{1,6})\b", id_part):
+                nid = int(tok)
+                if not _accept(nid):
+                    continue
+                if is_s1:
+                    if nid not in seen1:
+                        seen1.add(nid)
+                        set1.append(nid)
+                elif is_s2:
+                    if nid not in seen1 and nid not in seen2:
+                        seen2.add(nid)
+                        set2.append(nid)
+
+        return set1, set2
+
+    def compute_weapon_set_path(
+        self,
+        base_anchor_ids: set[int],
+        set_target_ids: list[int],
+        forbidden_other_set_ids: set[int],
+        class_name: str = "",
+        ascendancy: str = "",
+    ) -> list[int]:
+        """Calcula la rama más corta para un conjunto de arma (1 o 2) evitando cruzar el conjunto opuesto."""
+        self.ensure_loaded()
+        start_id = self.get_class_start_id(class_name, ascendancy)
+        blocked_starts = {
+            nid for nid, nd in self.nodes.items() if nd.classes_start and nid != start_id
+        }
+        blocked = blocked_starts | set(forbidden_other_set_ids or set())
+        frontier: set[int] = {
+            nid for nid in base_anchor_ids
+            if nid in self.nodes and not self.nodes[nid].ascendancy_name and nid not in blocked
+        }
+        if start_id is not None and start_id in self.nodes and start_id not in blocked:
+            frontier.add(start_id)
+
+        remaining_set = {
+            tid for tid in (set_target_ids or [])
+            if tid in self.nodes
+            and not self.nodes[tid].ascendancy_name
+            and tid not in blocked
+            and tid not in frontier
+        }
+        if not frontier or not remaining_set:
+            return []
+
+        all_allowed = set(self.nodes.keys()) - blocked
+        ordered: list[int] = []
+        ordered_set: set[int] = set()
+        while remaining_set:
+            allowed_strict = (frontier | remaining_set) - blocked
+            best_path = _bfs_nearest_target(
+                self.graph, frontier, remaining_set, allowed_nodes=allowed_strict
+            )
+            if best_path is None:
+                best_path = _bfs_nearest_target(
+                    self.graph, frontier, remaining_set, allowed_nodes=all_allowed
+                )
+            if best_path is None:
+                break
+            target_hit = best_path[-1]
+            for step_nid in best_path[1:]:
+                if step_nid not in frontier and step_nid not in ordered_set:
+                    ordered.append(step_nid)
+                    ordered_set.add(step_nid)
+                frontier.add(step_nid)
+            remaining_set.discard(target_hit)
+        return ordered

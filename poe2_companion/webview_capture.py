@@ -310,14 +310,28 @@ INJECT_TOOLBAR_JS = r"""
                 if (/^set\d+Tree$/i.test(k) && pt[k]) buckets.push([k, pt[k]]);
             }
             const ids = [];
+            const baseIds = new Set();
+            const set1Ids = [];
+            const set2Ids = [];
             const names = [];
             for (const entry of buckets) {
+                const keyName = String(entry[0] || '').toLowerCase();
                 const tree = entry[1];
                 const slugs = tree.selectedSlugs;
                 if (Array.isArray(slugs)) {
                     for (const s of slugs) {
                         const m = /^node-(\d{1,6})$/i.exec(String(s || '').trim());
-                        if (m) ids.push(m[1]);
+                        if (m) {
+                            const idStr = m[1];
+                            ids.push(idStr);
+                            if (keyName === 'maintree' || keyName === 'ascendancytree') {
+                                baseIds.add(idStr);
+                            } else if (keyName === 'set1tree') {
+                                set1Ids.push(idStr);
+                            } else if (keyName === 'set2tree') {
+                                set2Ids.push(idStr);
+                            }
+                        }
                     }
                 }
                 const prio = tree.priorityList;
@@ -330,6 +344,15 @@ INJECT_TOOLBAR_JS = r"""
             const uniqIds = [...new Set(ids)].slice(0, 220);
             if (uniqIds.length) {
                 embeddedPassives.push('Nodos Árbol IDs' + (tag ? ' [' + tag + ']' : '') + ': ' + uniqIds.join(', '));
+            }
+            const uniqSet1 = [...new Set(set1Ids)].filter(x => !baseIds.has(x)).slice(0, 120);
+            if (uniqSet1.length) {
+                embeddedPassives.push('Nodos Arma 1 IDs' + (tag ? ' [' + tag + ']' : '') + ': ' + uniqSet1.join(', '));
+            }
+            const set1Seen = new Set(uniqSet1);
+            const uniqSet2 = [...new Set(set2Ids)].filter(x => !baseIds.has(x) && !set1Seen.has(x)).slice(0, 120);
+            if (uniqSet2.length) {
+                embeddedPassives.push('Nodos Arma 2 IDs' + (tag ? ' [' + tag + ']' : '') + ': ' + uniqSet2.join(', '));
             }
             const uniqNames = [...new Set(names)].slice(0, 40);
             if (uniqNames.length) {

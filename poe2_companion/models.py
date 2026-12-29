@@ -45,8 +45,25 @@ class BuildStage:
     unique_items: list[str] = field(default_factory=list)
     gameplay_notes: str = ""
     recommended_gear: dict[str, dict[str, Any]] = field(default_factory=dict)
+    weapon_set1_nodes: list[int] = field(default_factory=list)
+    weapon_set2_nodes: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
+        def _clean_ids(raw_list: list[int]) -> list[int]:
+            seen: set[int] = set()
+            out: list[int] = []
+            for x in raw_list or []:
+                try:
+                    n = int(x)
+                except (TypeError, ValueError):
+                    continue
+                if n > 0 and n not in seen:
+                    seen.add(n)
+                    out.append(n)
+                    if len(out) >= 200:
+                        break
+            return out
+
         return {
             "id": self.id,
             "name": self.name,
@@ -61,10 +78,30 @@ class BuildStage:
             "recommended_gear": {
                 str(k): dict(v) for k, v in (self.recommended_gear or {}).items() if isinstance(v, dict)
             },
+            "weapon_set1_nodes": _clean_ids(self.weapon_set1_nodes),
+            "weapon_set2_nodes": _clean_ids(self.weapon_set2_nodes),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BuildStage:
+        def _parse_ids(key: str) -> list[int]:
+            raw = data.get(key)
+            if not isinstance(raw, list):
+                return []
+            seen: set[int] = set()
+            out: list[int] = []
+            for x in raw:
+                try:
+                    n = int(str(x).strip())
+                except (TypeError, ValueError):
+                    continue
+                if n > 0 and n not in seen:
+                    seen.add(n)
+                    out.append(n)
+                    if len(out) >= 200:
+                        break
+            return out
+
         return cls(
             id=str(data.get("id") or new_id()),
             name=str(data.get("name", "Etapa")).strip() or "Etapa",
@@ -81,6 +118,8 @@ class BuildStage:
                 for k, v in (data.get("recommended_gear") or {}).items()
                 if isinstance(v, dict)
             } if isinstance(data.get("recommended_gear"), dict) else {},
+            weapon_set1_nodes=_parse_ids("weapon_set1_nodes"),
+            weapon_set2_nodes=_parse_ids("weapon_set2_nodes"),
         )
 
 

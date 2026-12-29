@@ -2743,7 +2743,7 @@ Item Level: 68
                 sp = parse_special_or_misc_clipboard_item(s)
                 self.assertIsNotNone(sp, s)
                 assert sp is not None
-                client.search_special_item_market(sp, league="Standard")
+                client.search_special_item_market(sp, league="Standard", allow_instant_cache=False)
 
         self.assertEqual(len(calls), 5)
         self.assertEqual(calls[0]["payload"]["query"]["filters"]["misc_filters"]["filters"]["area_level"]["min"], 75)  # type: ignore[index]
@@ -7524,6 +7524,165 @@ Item Level: 80
         self.assertLessEqual(hub.sub_tabs.widget(2).minimumSizeHint().width(), 850)
         self.assertLessEqual(hub.filter_left_tabs.widget(0).widget().minimumSizeHint().width(), 540)
         hub.deleteLater()
+
+    def test_v260_weapon_set_passive_tree_support(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.icon_manager import IconManager
+        from poe2_companion.mobalytics_importer import (
+            _collect_passive_tree,
+            build_from_webview_capture,
+            export_pob2_code,
+            parse_pob2_code,
+        )
+        from poe2_companion.models import BuildGuide, BuildStage, CharacterState
+        from poe2_companion.tree_data import PassiveNode, PassiveTreeGraph
+        from poe2_companion.ui_tree_viewer import PassiveTreeViewerWidget
+
+        # 1) BuildStage round-trip
+        st = BuildStage(
+            name="Endgame",
+            weapon_set1_nodes=[10, 11, 10],
+            weapon_set2_nodes=[20, 21],
+        )
+        rt_st = BuildStage.from_dict(st.to_dict())
+        self.assertEqual(rt_st.weapon_set1_nodes, [10, 11])
+        self.assertEqual(rt_st.weapon_set2_nodes, [20, 21])
+
+        # 2) Mobalytics _collect_passive_tree: legacy 2-arg + separated 3-arg
+        pt = {
+            "mainTree": {"selectedSlugs": ["node-100", "node-101"]},
+            "ascendancyTree": {"selectedSlugs": ["node-200"]},
+            "set1Tree": {"selectedSlugs": ["node-100", "node-301", "node-302"]},
+            "set2Tree": {"selectedSlugs": ["node-101", "node-301", "node-401"]},
+        }
+        legacy_out: list[str] = []
+        _collect_passive_tree(pt, legacy_out)
+        self.assertEqual(len(legacy_out), 1)
+        self.assertIn("301", legacy_out[0])
+        self.assertIn("401", legacy_out[0])
+
+        ws_out: dict[str, list[str]] = {}
+        _collect_passive_tree(pt, [], weapon_sets_out=ws_out)
+        self.assertEqual(ws_out["set1"], ["301", "302"])
+        self.assertEqual(ws_out["set2"], ["401"])
+
+        # 3) build_from_webview_capture preserves Nodos Arma 1/2 IDs
+        payload = {
+            "title": "Dual Set Shadow",
+            "class_name": "Shadow",
+            "ascendancy": "Infiltrator",
+            "captured_stages": [
+                {
+                    "variant_name": "Endgame",
+                    "passives": [
+                        "Nodos Árbol IDs: 100, 101, 301, 401",
+                        "Nodos Arma 1 IDs: 301",
+                        "Nodos Arma 2 IDs: 401",
+                    ],
+                }
+            ],
+        }
+        cap_guide = build_from_webview_capture(payload)
+        self.assertEqual(cap_guide.stages[0].weapon_set1_nodes, [301])
+        self.assertEqual(cap_guide.stages[0].weapon_set2_nodes, [401])
+
+        # 4) PoB2 XML <WeaponSet1> / <WeaponSet2> export -> import round-trip
+        pob_src = BuildGuide(
+            title="PoB WS Test",
+            class_name="Shadow",
+            ascendancy="Infiltrator",
+            stages=[
+                BuildStage(
+                    name="Mapping",
+                    passives=["Nodos Árbol IDs: 100, 101"],
+                    weapon_set1_nodes=[301, 302],
+                    weapon_set2_nodes=[401],
+                )
+            ],
+        )
+        pob_code = export_pob2_code(pob_src)
+        pob_rt = parse_pob2_code(pob_code)
+        self.assertEqual(pob_rt.stages[0].weapon_set1_nodes, [301, 302])
+        self.assertEqual(pob_rt.stages[0].weapon_set2_nodes, [401])
+
+        # 5) Grafo sintético: rutas de Arma 1 y Arma 2 nunca cruzan el conjunto opuesto
+        tg = PassiveTreeGraph()
+        tg.loaded = True
+        tg.orbit_radii = [0, 82, 162]
+        def _add_node(nid: int, name: str, x: float, y: float, nbrs: list[int], start: list[str] | None = None, notable: bool = False) -> None:
+            tg.nodes[nid] = PassiveNode(
+                node_id=nid, string_id=f"n_{nid}", name=name, x=x, y=y,
+                is_notable=notable, classes_start=list(start or []), neighbors=list(nbrs),
+            )
+            tg.graph.add_node(nid)
+            for nb in nbrs:
+                tg.graph.add_edge(nid, nb)
+                tg.connector_by_pair[(min(nid, nb), max(nid, nb))] = (min(nid, nb), max(nid, nb), 0)
+            if start:
+                for c in start:
+                    tg.class_start_nodes[c.lower()] = nid
+
+        _add_node(1, "Start", 0, 0, [2], start=["Shadow"])
+        _add_node(2, "Base Node", 100, 0, [1, 3, 4])
+        _add_node(3, "Red Branch", 200, -80, [2, 5], notable=True)
+        _add_node(4, "Green Branch", 200, 80, [2, 6], notable=True)
+        _add_node(5, "Red Tip", 300, -80, [3], notable=True)
+        _add_node(6, "Green Tip", 300, 80, [4], notable=True)
+
+        s1_ids, s2_ids = tg.extract_weapon_set_nodes_from_stage([], [3, 5], [4, 6])
+        self.assertEqual(s1_ids, [3, 5])
+        self.assertEqual(s2_ids, [4, 6])
+        p_ws1 = tg.compute_weapon_set_path({1, 2}, s1_ids, set(s2_ids), "Shadow", "Infiltrator")
+        p_ws2 = tg.compute_weapon_set_path({1, 2}, s2_ids, set(s1_ids), "Shadow", "Infiltrator")
+        self.assertEqual(set(p_ws1), {3, 5})
+        self.assertEqual(set(p_ws2), {4, 6})
+        self.assertFalse(set(p_ws1) & set(p_ws2))
+
+        # 6) Offscreen PassiveTreeViewerWidget: estados Rojo/Verde, selector Conjunto y ciclo manual
+        app = QApplication.instance() or QApplication([])
+        viewer = PassiveTreeViewerWidget(tg, IconManager(tg), on_toggle_stage_passive=lambda _n: None)
+        ch = CharacterState(name="Shomla", level=80, manual_allocated_passive_ids=[1, 2])
+        bg = BuildGuide(
+            title="WS Build",
+            class_name="Shadow",
+            ascendancy="Infiltrator",
+            stages=[
+                BuildStage(
+                    name="Endgame",
+                    passives=["Nodos Árbol IDs: 2, 3, 4, 5, 6"],
+                    weapon_set1_nodes=[3, 5],
+                    weapon_set2_nodes=[4, 6],
+                )
+            ],
+        )
+        viewer.refresh_tree_state(ch, bg, bg.stages[0])
+        self.assertEqual(viewer._node_items[3].visual_state, "ws1")
+        self.assertEqual(viewer._node_items[4].visual_state, "ws2")
+        self.assertEqual(viewer._node_items[2].visual_state, "target_done_teal")
+        self.assertIn("Arma 1: 2/24", viewer.lbl_summary.text())
+        self.assertIn("Arma 2: 2/24", viewer.lbl_summary.text())
+
+        # Cambiar vista a solo Arma 1 (oculta Verde)
+        viewer.cmb_weapon_set_view.setCurrentIndex(viewer.cmb_weapon_set_view.findData("set1"))
+        self.assertEqual(viewer._node_items[3].visual_state, "ws1")
+        self.assertNotIn(viewer._node_items[4].visual_state, ("ws2", "ws2_alloc"))
+
+        # Cambiar vista a solo Base
+        viewer.cmb_weapon_set_view.setCurrentIndex(viewer.cmb_weapon_set_view.findData("base"))
+        self.assertNotIn(viewer._node_items[3].visual_state, ("ws1", "ws1_alloc"))
+        self.assertNotIn(viewer._node_items[4].visual_state, ("ws2", "ws2_alloc"))
+
+        # Ciclo manual 0 -> 1 -> 2 -> 0 en nodo 2
+        viewer.cmb_weapon_set_view.setCurrentIndex(viewer.cmb_weapon_set_view.findData("all"))
+        viewer._selected_node_id = 2
+        viewer._cycle_selected_weapon_set()
+        self.assertIn(2, bg.stages[0].weapon_set1_nodes)
+        viewer._cycle_selected_weapon_set()
+        self.assertIn(2, bg.stages[0].weapon_set2_nodes)
+        self.assertNotIn(2, bg.stages[0].weapon_set1_nodes)
+        viewer._cycle_selected_weapon_set()
+        self.assertNotIn(2, bg.stages[0].weapon_set2_nodes)
+        viewer.deleteLater()
 
 
 if __name__ == "__main__":

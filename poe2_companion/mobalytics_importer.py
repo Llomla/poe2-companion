@@ -658,22 +658,57 @@ def parse_pob2_code(code: str, source_url: str = "") -> BuildGuide:
             if groups:
                 skill_sets.append(("General", groups))
 
-    # Extraer árboles pasivos (<Tree> -> <Spec>)
-    tree_specs: list[tuple[str, list[str]]] = []
+    # Extraer árboles pasivos (<Tree> -> <Spec>) + <WeaponSet1>/<WeaponSet2> (PoB2)
+    tree_specs: list[tuple[str, list[str], list[int], list[int]]] = []
     tree_root = root.find("Tree")
     if tree_root is not None:
         for idx, spec in enumerate(tree_root.findall("Spec")):
             title = spec.attrib.get("title") or f"Árbol {idx + 1}"
             nodes_attr = spec.attrib.get("nodes", "")
             node_ids = [n.strip() for n in nodes_attr.split(",") if n.strip() and n.strip().lstrip("-").isdigit()]
+
+            def _parse_ws_attr(raw_s: str) -> list[int]:
+                out_w: list[int] = []
+                seen_w: set[int] = set()
+                for tok in re.findall(r"\b\d{1,6}\b", raw_s or ""):
+                    iv = int(tok)
+                    if iv > 0 and iv not in seen_w:
+                        seen_w.add(iv)
+                        out_w.append(iv)
+                return out_w
+
+            ws1_ids: list[int] = _parse_ws_attr(spec.attrib.get("weaponSet1", ""))
+            ws2_ids: list[int] = _parse_ws_attr(spec.attrib.get("weaponSet2", ""))
+            for child in spec:
+                tag_low = str(child.tag or "").lower()
+                if tag_low == "weaponset1":
+                    for iv in _parse_ws_attr(child.attrib.get("nodes", "")):
+                        if iv not in ws1_ids:
+                            ws1_ids.append(iv)
+                elif tag_low == "weaponset2":
+                    for iv in _parse_ws_attr(child.attrib.get("nodes", "")):
+                        if iv not in ws2_ids and iv not in ws1_ids:
+                            ws2_ids.append(iv)
+            # Asegurar que node_ids incluya todos los de arma 1 y arma 2
+            seen_n = set(node_ids)
+            for iv in ws1_ids + ws2_ids:
+                s_iv = str(iv)
+                if s_iv not in seen_n:
+                    seen_n.add(s_iv)
+                    node_ids.append(s_iv)
+
             summary: list[str] = []
             if node_ids:
                 # Línea resoluble por tree_data.extract_target_nodes_from_stage()
                 summary.append("Nodos Árbol IDs: " + ", ".join(node_ids[:600]))
+            if ws1_ids:
+                summary.append("Nodos Arma 1 IDs: " + ", ".join(str(x) for x in ws1_ids[:120]))
+            if ws2_ids:
+                summary.append("Nodos Arma 2 IDs: " + ", ".join(str(x) for x in ws2_ids[:120]))
             summary.append(f"Árbol '{title}': {len(node_ids)} nodos pasivos planificados en PoB 2.")
             if node_ids:
                 summary.append(f"Primeros nodos ID: {', '.join(node_ids[:12])}")
-            tree_specs.append((title, summary))
+            tree_specs.append((title, summary, ws1_ids, ws2_ids))
 
     # Construir etapas combinando Tree Specs y SkillSets
     stages: list[BuildStage] = []
@@ -686,6 +721,8 @@ def parse_pob2_code(code: str, source_url: str = "") -> BuildGuide:
         )
         lo, hi, zones = infer_level_range_from_label(label, i, num_specs)
         passives = tree_specs[i][1] if i < len(tree_specs) else (tree_specs[-1][1] if tree_specs else [])
+        ws1 = list(tree_specs[i][2]) if i < len(tree_specs) else (list(tree_specs[-1][2]) if tree_specs else [])
+        ws2 = list(tree_specs[i][3]) if i < len(tree_specs) else (list(tree_specs[-1][3]) if tree_specs else [])
         skills = skill_sets[i][1] if i < len(skill_sets) else (skill_sets[-1][1] if skill_sets else [])
         stages.append(
             BuildStage(
@@ -698,6 +735,8 @@ def parse_pob2_code(code: str, source_url: str = "") -> BuildGuide:
                 unique_items=list(uniques),
                 gameplay_notes=global_notes[:2200] if i == 0 else "",
                 recommended_gear=dict(recommended_gear) if recommended_gear else {},
+                weapon_set1_nodes=ws1,
+                weapon_set2_nodes=ws2,
             )
         )
 
@@ -772,9 +811,18 @@ def export_pob2_code(build: BuildGuide, notes: str = "") -> str:
     tree_root = ET.SubElement(root, "Tree", {"activeSpec": "1"})
     for idx, stage in enumerate(build.stages or [BuildStage()]):
         node_ids: list[str] = []
+        ws1_ids, ws2_ids = _extract_weapon_set_ids_from_lines(stage.passives)
+        for iv in getattr(stage, "weapon_set1_nodes", []) or []:
+            if int(iv) > 0 and int(iv) not in ws1_ids:
+                ws1_ids.append(int(iv))
+        for iv in getattr(stage, "weapon_set2_nodes", []) or []:
+            if int(iv) > 0 and int(iv) not in ws2_ids and int(iv) not in ws1_ids:
+                ws2_ids.append(int(iv))
         for line in stage.passives:
             if "Nodos Árbol IDs" in str(line):
                 node_ids.extend(re.findall(r"\b\d{1,6}\b", str(line)))
+        for iv in ws1_ids + ws2_ids:
+            node_ids.append(str(iv))
         # dedupe preserving order
         seen: set[str] = set()
         deduped: list[str] = []
@@ -782,7 +830,7 @@ def export_pob2_code(build: BuildGuide, notes: str = "") -> str:
             if nid not in seen:
                 seen.add(nid)
                 deduped.append(nid)
-        ET.SubElement(
+        spec_el = ET.SubElement(
             tree_root,
             "Spec",
             {
@@ -792,6 +840,10 @@ def export_pob2_code(build: BuildGuide, notes: str = "") -> str:
                 "ascendClassId": "0",
             },
         )
+        if ws1_ids:
+            ET.SubElement(spec_el, "WeaponSet1", {"nodes": ",".join(str(x) for x in ws1_ids)})
+        if ws2_ids:
+            ET.SubElement(spec_el, "WeaponSet2", {"nodes": ",".join(str(x) for x in ws2_ids)})
 
     items_root = ET.SubElement(root, "Items")
     seen_items: set[str] = set()
@@ -940,9 +992,29 @@ def build_from_webview_capture(
                 )
 
         raw_passives_in = list(st.get("passives", []) or [])
-        id_lines = [p for p in raw_passives_in if "nodos árbol ids" in str(p).lower()]
-        other_passives = [p for p in raw_passives_in if "nodos árbol ids" not in str(p).lower()]
+        id_lines = [
+            p for p in raw_passives_in
+            if any(tok in str(p).lower() for tok in ("nodos árbol ids", "nodos arma 1 ids", "nodos arma 2 ids", "weapon set 1 ids", "weapon set 2 ids"))
+        ]
+        other_passives = [p for p in raw_passives_in if p not in id_lines]
         passives = _dedupe_clean_lines(id_lines + other_passives, max_items=max(25, len(id_lines) + 20))
+        ws1_parsed, ws2_parsed = _extract_weapon_set_ids_from_lines(raw_passives_in)
+        ws1_stage: list[int] = list(ws1_parsed)
+        ws2_stage: list[int] = list(ws2_parsed)
+        for x in (st.get("weapon_set1_nodes") or []):
+            try:
+                iv = int(x)
+                if iv > 0 and iv not in ws1_stage:
+                    ws1_stage.append(iv)
+            except (TypeError, ValueError):
+                pass
+        for x in (st.get("weapon_set2_nodes") or []):
+            try:
+                iv = int(x)
+                if iv > 0 and iv not in ws2_stage and iv not in ws1_stage:
+                    ws2_stage.append(iv)
+            except (TypeError, ValueError):
+                pass
         gear_notes = _dedupe_clean_lines(st.get("gear_notes", []), max_items=20)
         notes_text = str(st.get("gameplay_notes", "")).strip()
         tree_summary = _dedupe_clean_lines(st.get("tree_summary", []), max_items=6)
@@ -1002,6 +1074,8 @@ def build_from_webview_capture(
                         unique_items=detect_uniques_in_text(c_text, known_uniques) or list(uniques),
                         gameplay_notes=c_text[:2000],
                         recommended_gear=dict(rec_gear),
+                        weapon_set1_nodes=list(ws1_stage),
+                        weapon_set2_nodes=list(ws2_stage),
                     )
                 )
         else:
@@ -1017,6 +1091,8 @@ def build_from_webview_capture(
                     unique_items=uniques,
                     gameplay_notes=notes_text[:2500],
                     recommended_gear=dict(rec_gear),
+                    weapon_set1_nodes=list(ws1_stage),
+                    weapon_set2_nodes=list(ws2_stage),
                 )
             )
 
@@ -1140,10 +1216,11 @@ def parse_clipboard_build(
         next_json_notes: list[str] = []
         next_skills: list[SkillGroup] = []
         next_passives: list[str] = []
+        ws_collected: dict[str, list[str]] = {"set1": [], "set2": []}
         if m_next:
             try:
                 nd = json.loads(m_next.group(1))
-                _walk_mobalytics_json(nd, next_skills, next_passives, next_json_notes)
+                _walk_mobalytics_json(nd, next_skills, next_passives, next_json_notes, weapon_sets_out=ws_collected)
             except Exception:
                 pass
 
@@ -1157,12 +1234,23 @@ def parse_clipboard_build(
         if next_skills and not any(st.skills for st in guide.stages):
             for st in guide.stages:
                 st.skills = list(next_skills[:10])
-        all_next_passives = _dedupe_clean_lines(
-            next_passives + _extract_preloaded_state_passives(content), 25
-        )
+        pre_passives = _extract_preloaded_state_passives(content, weapon_sets_out=ws_collected)
+        ws1_html = [int(x) for x in ws_collected.get("set1", []) if str(x).isdigit()]
+        ws2_html = [int(x) for x in ws_collected.get("set2", []) if str(x).isdigit() and int(x) not in ws1_html]
+        all_next_passives = _dedupe_clean_lines(next_passives + pre_passives, 25)
+        if ws1_html:
+            all_next_passives.append("Nodos Arma 1 IDs: " + ", ".join(str(x) for x in ws1_html[:120]))
+        if ws2_html:
+            all_next_passives.append("Nodos Arma 2 IDs: " + ", ".join(str(x) for x in ws2_html[:120]))
         if all_next_passives and not any(st.passives for st in guide.stages):
             for st in guide.stages:
                 st.passives = list(all_next_passives)
+        if ws1_html or ws2_html:
+            for st in guide.stages:
+                if not st.weapon_set1_nodes and ws1_html:
+                    st.weapon_set1_nodes = list(ws1_html[:120])
+                if not st.weapon_set2_nodes and ws2_html:
+                    st.weapon_set2_nodes = list(ws2_html[:120])
         real_asc = infer_ascendancy_from_passive_lines(all_next_passives)
         if real_asc:
             guide.ascendancy = real_asc
@@ -1178,7 +1266,42 @@ def parse_clipboard_build(
     )
 
 
-def _collect_passive_tree(pt: dict[str, Any], passives_out: list[str]) -> None:
+def _extract_weapon_set_ids_from_lines(lines: list[str]) -> tuple[list[int], list[int]]:
+    """Extrae listas (set1_ids, set2_ids) desde líneas 'Nodos Arma 1/2 IDs:' o 'Weapon Set 1/2 IDs:'."""
+    s1: list[int] = []
+    s2: list[int] = []
+    seen1: set[int] = set()
+    seen2: set[int] = set()
+    for raw in lines or []:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        is_s1 = "nodos arma 1 ids" in low or "weapon set 1 ids" in low
+        is_s2 = "nodos arma 2 ids" in low or "weapon set 2 ids" in low
+        if not (is_s1 or is_s2):
+            continue
+        part = s.split(":", 1)[1] if ":" in s else s
+        for tok in re.findall(r"\b(\d{1,6})\b", part):
+            iv = int(tok)
+            if iv <= 0:
+                continue
+            if is_s1:
+                if iv not in seen1:
+                    seen1.add(iv)
+                    s1.append(iv)
+            elif is_s2:
+                if iv not in seen1 and iv not in seen2:
+                    seen2.add(iv)
+                    s2.append(iv)
+    return s1, s2
+
+
+def _collect_passive_tree(
+    pt: dict[str, Any],
+    passives_out: list[str],
+    weapon_sets_out: Optional[dict[str, list[str]]] = None,
+) -> None:
     """Convierte el passiveTree de Mobalytics en líneas resolubles por tree_data.
 
     Mobalytics guarda cada variante como ``passiveTree`` con ``selectedSlugs``
@@ -1186,24 +1309,35 @@ def _collect_passive_tree(pt: dict[str, Any], passives_out: list[str]) -> None:
     Los IDs son los mismos del árbol oficial 1.0 de PoB2, así que se pueden
     mapear directamente sin inventar ningún nodo.
     """
-    buckets: list[dict[str, Any]] = []
+    buckets: list[tuple[str, dict[str, Any]]] = []
     for key in ("mainTree", "ascendancyTree"):
         tree = pt.get(key)
         if isinstance(tree, dict):
-            buckets.append(tree)
+            buckets.append((key.lower(), tree))
     for key, tree in pt.items():
         if re.fullmatch(r"set\d+Tree", str(key), re.IGNORECASE) and isinstance(tree, dict):
-            buckets.append(tree)
+            buckets.append((str(key).lower(), tree))
 
     ids: list[str] = []
+    base_ids: set[str] = set()
+    set1_ids: list[str] = []
+    set2_ids: list[str] = []
     names: list[str] = []
-    for tree in buckets:
+    for b_key, tree in buckets:
         slugs = tree.get("selectedSlugs")
         if isinstance(slugs, list):
             for slug in slugs:
                 m = re.fullmatch(r"node-(\d{1,6})", str(slug or "").strip(), re.IGNORECASE)
-                if m and m.group(1) not in ids:
-                    ids.append(m.group(1))
+                if m:
+                    id_str = m.group(1)
+                    if id_str not in ids:
+                        ids.append(id_str)
+                    if b_key in ("maintree", "ascendancytree"):
+                        base_ids.add(id_str)
+                    elif b_key == "set1tree":
+                        set1_ids.append(id_str)
+                    elif b_key == "set2tree":
+                        set2_ids.append(id_str)
         prio = tree.get("priorityList")
         if isinstance(prio, list):
             for entry in prio:
@@ -1215,9 +1349,21 @@ def _collect_passive_tree(pt: dict[str, Any], passives_out: list[str]) -> None:
         passives_out.append("Nodos Árbol IDs: " + ", ".join(ids[:220]))
     if names:
         passives_out.append("Notables Mobalytics: " + ", ".join(names[:40]))
+    if weapon_sets_out is not None:
+        s1_dest = weapon_sets_out.setdefault("set1", [])
+        s2_dest = weapon_sets_out.setdefault("set2", [])
+        for x in set1_ids:
+            if x not in base_ids and x not in s1_dest:
+                s1_dest.append(x)
+        for x in set2_ids:
+            if x not in base_ids and x not in s1_dest and x not in s2_dest:
+                s2_dest.append(x)
 
 
-def _extract_preloaded_state_passives(content: str) -> list[str]:
+def _extract_preloaded_state_passives(
+    content: str,
+    weapon_sets_out: Optional[dict[str, list[str]]] = None,
+) -> list[str]:
     """Extrae los árboles de window.__PRELOADED_STATE__ (estado Apollo de Mobalytics)."""
     m = re.search(
         r"window\.__PRELOADED_STATE__\s*=\s*(\{.*?\})\s*;\s*</script>",
@@ -1231,7 +1377,7 @@ def _extract_preloaded_state_passives(content: str) -> list[str]:
     except Exception:
         return []
     passives: list[str] = []
-    _walk_mobalytics_json(state, [], passives, [])
+    _walk_mobalytics_json(state, [], passives, [], weapon_sets_out=weapon_sets_out)
     return passives
 
 
@@ -1240,13 +1386,14 @@ def _walk_mobalytics_json(
     skills_out: list[SkillGroup],
     passives_out: list[str],
     notes_out: list[str],
+    weapon_sets_out: Optional[dict[str, list[str]]] = None,
 ) -> None:
     if isinstance(node, dict):
         # Mobalytics expone el árbol completo como passiveTree con selectedSlugs
         # ("node-50084"). Añadimos los IDs reales y los nombres del priorityList.
         pt = node.get("passiveTree")
         if isinstance(pt, dict):
-            _collect_passive_tree(pt, passives_out)
+            _collect_passive_tree(pt, passives_out, weapon_sets_out=weapon_sets_out)
 
         # Detectar posibles objetos de habilidad con gemas de soporte
         name = node.get("name") or node.get("title") or node.get("skillName")
@@ -1270,10 +1417,10 @@ def _walk_mobalytics_json(
                 passives_out.append(pname)
 
         for v in node.values():
-            _walk_mobalytics_json(v, skills_out, passives_out, notes_out)
+            _walk_mobalytics_json(v, skills_out, passives_out, notes_out, weapon_sets_out=weapon_sets_out)
     elif isinstance(node, list):
         for item in node:
-            _walk_mobalytics_json(item, skills_out, passives_out, notes_out)
+            _walk_mobalytics_json(item, skills_out, passives_out, notes_out, weapon_sets_out=weapon_sets_out)
 
 
 def _parse_structured_text_lines(

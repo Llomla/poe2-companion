@@ -1131,6 +1131,7 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             on_manual_toggle_node=self._toggle_manual_tree_node,
             on_rescan_log=self._rescan_passives_from_log,
             on_toggle_trace_mode=self._on_tree_trace_mode_toggled,
+            on_set_node_weapon_set=self._set_stage_node_weapon_set,
         )
         self.tabs.addTab(self.tree_viewer, "🌳 Árbol Pasivo 1:1")
         self.tabs.addTab(self._create_market_tab(), "💰 Tasador && Mercado (F9)")
@@ -1651,6 +1652,32 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             )
 
         threading.Thread(target=_worker, daemon=True, name="poe2_rescan_log").start()
+
+    def _set_stage_node_weapon_set(self, node_id: int, weapon_set: int) -> None:
+        """Etiqueta un nodo del árbol principal como Base (0), Arma 1 Rojo (1) o Arma 2 Verde (2)."""
+        build = self._get_active_build()
+        if not build:
+            return
+        char = self._get_active_char()
+        stage = build.get_recommended_stage(char.level, char.current_zone, char.current_act)
+        if not stage:
+            return
+        nid = int(node_id)
+        s1 = [int(x) for x in (stage.weapon_set1_nodes or []) if int(x) != nid]
+        s2 = [int(x) for x in (stage.weapon_set2_nodes or []) if int(x) != nid]
+        if weapon_set == 1:
+            s1.append(nid)
+            msg = f"🔴 Nodo {nid} asignado a Conjunto de Arma 1 (Rojo)."
+        elif weapon_set == 2:
+            s2.append(nid)
+            msg = f"🟢 Nodo {nid} asignado a Conjunto de Arma 2 (Verde)."
+        else:
+            msg = f"⚪ Nodo {nid} devuelto al árbol Base."
+        stage.weapon_set1_nodes = s1[:200]
+        stage.weapon_set2_nodes = s2[:200]
+        save_builds(self.builds)
+        self._refresh_all_views()
+        self.statusBar().showMessage(msg, 4500)
 
     def _toggle_stage_passive_from_tree(self, notable_name: str) -> None:
         build = self._get_active_build()

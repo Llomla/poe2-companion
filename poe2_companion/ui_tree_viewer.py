@@ -92,8 +92,8 @@ def _node_frame_sprite_name(node: PassiveNode, visual_state: str) -> str:
     if node.is_ascendancy_start:
         return "AscendancyMiddle"
 
-    is_active = visual_state in ("alloc", "target_done")
-    can_alloc = visual_state in ("step", "target", "search")
+    is_active = visual_state in ("alloc", "alloc_teal", "target_done", "target_done_teal", "ws1_alloc", "ws2_alloc")
+    can_alloc = visual_state in ("step", "target", "search", "ws1", "ws2")
 
     ov_alloc, ov_path, ov_unalloc = node.custom_overlay
     if ov_unalloc:
@@ -432,6 +432,21 @@ class _RichPassiveNodeItem(QGraphicsItem):
             painter.setBrush(QBrush(QColor(34, 197, 94, 72)))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawEllipse(QRectF(-halo_r, -halo_r, halo_r * 2.0, halo_r * 2.0))
+        elif st in ("alloc_teal", "target_done_teal"):
+            halo_r = fh + 2.2
+            painter.setBrush(QBrush(QColor(45, 212, 191, 82)))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QRectF(-halo_r, -halo_r, halo_r * 2.0, halo_r * 2.0))
+        elif st in ("ws1", "ws1_alloc"):
+            halo_r = fh + 3.4
+            painter.setBrush(QBrush(QColor(239, 68, 68, 135 if st == "ws1_alloc" else 102)))
+            painter.setPen(QPen(QColor("#f87171"), 2.0))
+            painter.drawEllipse(QRectF(-halo_r, -halo_r, halo_r * 2.0, halo_r * 2.0))
+        elif st in ("ws2", "ws2_alloc"):
+            halo_r = fh + 3.4
+            painter.setBrush(QBrush(QColor(34, 197, 94, 135 if st == "ws2_alloc" else 102)))
+            painter.setPen(QPen(QColor("#4ade80"), 2.0))
+            painter.drawEllipse(QRectF(-halo_r, -halo_r, halo_r * 2.0, halo_r * 2.0))
         elif st == "target":
             halo_r = fh + 3.4
             painter.setBrush(QBrush(QColor(245, 158, 11, 88)))
@@ -487,6 +502,7 @@ class PassiveTreeViewerWidget(QWidget):
         on_manual_toggle_node: Optional[Callable[[int, bool], None]] = None,
         on_rescan_log: Optional[Callable[[], None]] = None,
         on_toggle_trace_mode: Optional[Callable[[bool], None]] = None,
+        on_set_node_weapon_set: Optional[Callable[[int, int], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -497,6 +513,7 @@ class PassiveTreeViewerWidget(QWidget):
         self.on_manual_toggle_node = on_manual_toggle_node
         self.on_rescan_log = on_rescan_log
         self.on_toggle_trace_mode = on_toggle_trace_mode
+        self.on_set_node_weapon_set = on_set_node_weapon_set
 
         self._base_built: bool = False
         self._show_ascendancies: bool = False
@@ -523,8 +540,13 @@ class PassiveTreeViewerWidget(QWidget):
         self._alloc_edge_item: Optional[QGraphicsPathItem] = None
         self._path_glow_item: Optional[QGraphicsPathItem] = None
         self._path_edge_item: Optional[QGraphicsPathItem] = None
+        self._ws1_glow_item: Optional[QGraphicsPathItem] = None
+        self._ws1_edge_item: Optional[QGraphicsPathItem] = None
+        self._ws2_glow_item: Optional[QGraphicsPathItem] = None
+        self._ws2_edge_item: Optional[QGraphicsPathItem] = None
         self._step_badges: list[QGraphicsItem] = []
 
+        self._weapon_set_view: str = "all"  # all | set1 | set2 | base
         self._last_char: Optional[CharacterState] = None
         self._last_build: Optional[BuildGuide] = None
         self._last_stage: Optional[BuildStage] = None
@@ -534,6 +556,10 @@ class PassiveTreeViewerWidget(QWidget):
         self._last_asc_path: list[int] = []
         self._last_targets: set[int] = set()
         self._last_asc_targets: list[int] = []
+        self._last_ws1_targets: set[int] = set()
+        self._last_ws2_targets: set[int] = set()
+        self._last_ws1_path: list[int] = []
+        self._last_ws2_path: list[int] = []
         self._last_cls_name: str = ""
         self._last_asc_name: str = ""
         self._search_matches: set[int] = set()
@@ -616,6 +642,13 @@ class PassiveTreeViewerWidget(QWidget):
         self.btn_mark_alloc.clicked.connect(self._toggle_manual_alloc_selected)
         b_lay.addWidget(self.btn_mark_alloc)
 
+        self.btn_cycle_weapon_set = QPushButton("⚔️ Set 1/2")
+        self.btn_cycle_weapon_set.setToolTip(
+            "Clic en un nodo del mapa y luego aquí para alternar su conjunto: Base -> 🔴 Arma 1 (Rojo) -> 🟢 Arma 2 (Verde)"
+        )
+        self.btn_cycle_weapon_set.clicked.connect(self._cycle_selected_weapon_set)
+        b_lay.addWidget(self.btn_cycle_weapon_set)
+
         self.btn_toggle_numbers = QPushButton("Números")
         self.btn_toggle_numbers.setCheckable(True)
         self.btn_toggle_numbers.setChecked(True)
@@ -671,6 +704,18 @@ class PassiveTreeViewerWidget(QWidget):
         self.cmb_step_chunk.addItem("Próximos 25", 25)
         self.cmb_step_chunk.currentIndexChanged.connect(self._on_step_chunk_changed)
         ps_lay.addWidget(self.cmb_step_chunk)
+
+        ps_lay.addWidget(QLabel("<span style='color:#bfb5a4;font-size:11px;'>Conjunto:</span>"))
+        self.cmb_weapon_set_view = QComboBox()
+        self.cmb_weapon_set_view.setToolTip(
+            "Filtra los Puntos de Conjunto de Arma: Arma 1 en Rojo, Arma 2 en Verde o Solo Base compartida."
+        )
+        self.cmb_weapon_set_view.addItem("Todos (1+2)", "all")
+        self.cmb_weapon_set_view.addItem("🔴 Base + Arma 1", "set1")
+        self.cmb_weapon_set_view.addItem("🟢 Base + Arma 2", "set2")
+        self.cmb_weapon_set_view.addItem("⚪ Solo Base", "base")
+        self.cmb_weapon_set_view.currentIndexChanged.connect(self._on_weapon_set_view_changed)
+        ps_lay.addWidget(self.cmb_weapon_set_view)
 
         root.addWidget(phase_strip)
 
@@ -1159,6 +1204,35 @@ class PassiveTreeViewerWidget(QWidget):
         self._path_edge_item.setZValue(6)
         self.scene.addItem(self._path_edge_item)
 
+        # Capas para Conjuntos de Arma 1 (Rojo) y Arma 2 (Verde)
+        self._ws1_glow_item = QGraphicsPathItem()
+        self._ws1_glow_item.setPen(
+            QPen(QColor(239, 68, 68, 115), 16.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        )
+        self._ws1_glow_item.setZValue(7)
+        self.scene.addItem(self._ws1_glow_item)
+
+        self._ws1_edge_item = QGraphicsPathItem()
+        self._ws1_edge_item.setPen(
+            QPen(QColor("#ef4444"), 6.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        )
+        self._ws1_edge_item.setZValue(8)
+        self.scene.addItem(self._ws1_edge_item)
+
+        self._ws2_glow_item = QGraphicsPathItem()
+        self._ws2_glow_item.setPen(
+            QPen(QColor(34, 197, 94, 115), 16.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        )
+        self._ws2_glow_item.setZValue(7)
+        self.scene.addItem(self._ws2_glow_item)
+
+        self._ws2_edge_item = QGraphicsPathItem()
+        self._ws2_edge_item.setPen(
+            QPen(QColor("#22c55e"), 6.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        )
+        self._ws2_edge_item.setZValue(8)
+        self.scene.addItem(self._ws2_edge_item)
+
         # 3. Nodos interactivos 1:1 (ocultando ClassStart "TEMP" y sockets/anoints proxy desconectados como voices_jewel_slot)
         for nid, nd in self.tree_graph.nodes.items():
             if nd.classes_start:
@@ -1443,47 +1517,87 @@ class PassiveTreeViewerWidget(QWidget):
             return acc, f"Acumulado por nivel ({len(chosen)} etapa(s))"
 
         passives_lines: list[str] = []
+        stage_ws1_raw: list[int] = []
+        stage_ws2_raw: list[int] = []
         phase_label = "Sin etapa"
         phase_detail = ""
         if stages:
             if mode == "full":
                 for st in stages:
                     passives_lines.extend(_stage_passives(st))
+                    stage_ws1_raw.extend(list(getattr(st, "weapon_set1_nodes", []) or []))
+                    stage_ws2_raw.extend(list(getattr(st, "weapon_set2_nodes", []) or []))
                 phase_label = "Build completa"
                 phase_detail = f"Todas las etapas ({len(stages)})"
             elif mode == "current":
                 st_cur = stage or stages[cur_idx]
                 passives_lines = _stage_passives(st_cur)
+                stage_ws1_raw = list(getattr(st_cur, "weapon_set1_nodes", []) or [])
+                stage_ws2_raw = list(getattr(st_cur, "weapon_set2_nodes", []) or [])
                 phase_label = f"Etapa actual: {st_cur.name}"
                 phase_detail = "Solo esta parte"
             elif mode == "stage_only":
                 st_sel = stages[sel_idx]
                 passives_lines = _stage_passives(st_sel)
+                stage_ws1_raw = list(getattr(st_sel, "weapon_set1_nodes", []) or [])
+                stage_ws2_raw = list(getattr(st_sel, "weapon_set2_nodes", []) or [])
                 phase_label = f"Etapa: {st_sel.name}"
                 phase_detail = "Solo esta parte"
             elif mode == "up_to_stage":
                 st_sel = stages[sel_idx]
                 passives_lines, phase_detail = _collect_up_to_stage_by_level(st_sel)
+                stage_ws1_raw = list(getattr(st_sel, "weapon_set1_nodes", []) or [])
+                stage_ws2_raw = list(getattr(st_sel, "weapon_set2_nodes", []) or [])
                 phase_label = f"Hasta: {st_sel.name}"
             else:  # up_to_current
                 st_cur = stage or stages[cur_idx]
                 passives_lines, phase_detail = _collect_up_to_stage_by_level(st_cur)
+                stage_ws1_raw = list(getattr(st_cur, "weapon_set1_nodes", []) or [])
+                stage_ws2_raw = list(getattr(st_cur, "weapon_set2_nodes", []) or [])
                 phase_label = f"Hasta etapa actual: {st_cur.name}"
         else:
             passives_lines = list(stage.passives) if stage else []
             if stage:
+                stage_ws1_raw = list(getattr(stage, "weapon_set1_nodes", []) or [])
+                stage_ws2_raw = list(getattr(stage, "weapon_set2_nodes", []) or [])
                 phase_label = f"Etapa: {stage.name}"
 
-        self._last_passives_missing = not any(str(ln).strip() for ln in passives_lines)
+        self._last_passives_missing = not any(str(ln).strip() for ln in passives_lines) and not stage_ws1_raw and not stage_ws2_raw
+
+        ws1_ids, ws2_ids = self.tree_graph.extract_weapon_set_nodes_from_stage(
+            passives_lines,
+            stage_set1=stage_ws1_raw,
+            stage_set2=stage_ws2_raw,
+        )
+        ws1_set = set(ws1_ids)
+        ws2_set = set(ws2_ids)
+        ws_all_set = ws1_set | ws2_set
 
         main_targets, asc_targets = self.tree_graph.extract_target_nodes_from_stage(
             passives_lines,
             anchor_ids=allocated,
             ascendancy=self._active_center_asc_low or self._last_asc_name,
         )
+        base_main_targets = [tid for tid in main_targets if tid not in ws_all_set]
+
         full_next_path = self.tree_graph.compute_next_steps_path(
-            allocated_ids=allocated,
-            target_ids=main_targets,
+            allocated_ids=allocated - ws_all_set,
+            target_ids=base_main_targets,
+            class_name=self._last_cls_name,
+            ascendancy=self._last_asc_name,
+        )
+        base_anchor = (allocated | set(full_next_path)) - ws_all_set
+        ws1_path = self.tree_graph.compute_weapon_set_path(
+            base_anchor_ids=base_anchor,
+            set_target_ids=ws1_ids,
+            forbidden_other_set_ids=ws2_set,
+            class_name=self._last_cls_name,
+            ascendancy=self._last_asc_name,
+        )
+        ws2_path = self.tree_graph.compute_weapon_set_path(
+            base_anchor_ids=base_anchor,
+            set_target_ids=ws2_ids,
+            forbidden_other_set_ids=ws1_set,
             class_name=self._last_cls_name,
             ascendancy=self._last_asc_name,
         )
@@ -1498,8 +1612,12 @@ class PassiveTreeViewerWidget(QWidget):
         next_path = full_next_path[:chunk_lim] if (chunk_lim > 0 and len(full_next_path) > chunk_lim) else full_next_path
         self._last_path = next_path
         self._last_asc_path = asc_next_path
-        self._last_targets = set(main_targets) | set(asc_targets)
+        self._last_targets = set(base_main_targets) | set(asc_targets)
         self._last_asc_targets = asc_targets
+        self._last_ws1_targets = ws1_set
+        self._last_ws2_targets = ws2_set
+        self._last_ws1_path = ws1_path
+        self._last_ws2_path = ws2_path
         self._last_phase_label = phase_label
         self._update_next_step_card()
 
@@ -1641,23 +1759,48 @@ class PassiveTreeViewerWidget(QWidget):
         for gid, _is_asc_wm, wm_item in self._watermark_items:
             wm_item.setOpacity(0.42 if gid in active_groups else 0.16)
 
+        ws_view = self._weapon_set_view
+        show_ws1 = ws_view in ("all", "set1")
+        show_ws2 = ws_view in ("all", "set2")
+        ws1_nodes = (self._last_ws1_targets | set(self._last_ws1_path)) if show_ws1 else set()
+        ws2_nodes = (self._last_ws2_targets | set(self._last_ws2_path)) if show_ws2 else set()
+        has_any_ws = bool(ws1_nodes or ws2_nodes)
+
+        # Ajustar color de la base asignada: Turquesa si hay Conjuntos de Arma visibles (para no confundir con Verde Arma 2)
+        if self._alloc_glow_item:
+            self._alloc_glow_item.setPen(
+                QPen(QColor(45, 212, 191, 95) if has_any_ws else QColor(34, 197, 94, 95), 15.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            )
+        if self._alloc_edge_item:
+            self._alloc_edge_item.setPen(
+                QPen(QColor("#2dd4bf") if has_any_ws else QColor("#4ade80"), 6.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            )
+
         badge_font = QFont("Segoe UI", 11, QFont.Weight.Black)
 
         for nid, item in self._node_items.items():
             nd = item.node
             is_alloc = nid in self._last_allocated
             is_target = nid in self._last_targets
+            is_ws1 = nid in ws1_nodes
+            is_ws2 = nid in ws2_nodes
             step_num = path_index_map.get(nid)
             is_search = nid in self._search_matches
 
             if is_search:
                 new_state = "search"
                 new_z = 26
+            elif is_ws1:
+                new_state = "ws1_alloc" if is_alloc else "ws1"
+                new_z = 25
+            elif is_ws2:
+                new_state = "ws2_alloc" if is_alloc else "ws2"
+                new_z = 25
             elif is_alloc and is_target:
-                new_state = "target_done"
+                new_state = "target_done_teal" if has_any_ws else "target_done"
                 new_z = 23
             elif is_alloc:
-                new_state = "alloc"
+                new_state = "alloc_teal" if has_any_ws else "alloc"
                 new_z = 19
             elif is_target:
                 new_state = "target"
@@ -1678,7 +1821,11 @@ class PassiveTreeViewerWidget(QWidget):
                 item.setZValue(new_z)
 
             status_txt = "No asignado"
-            if is_alloc:
+            if is_ws1:
+                status_txt = "🔴 CONJUNTO ARMA 1 (ROJO)" + (" · YA ASIGNADO" if is_alloc else " · PLANIFICADO")
+            elif is_ws2:
+                status_txt = "🟢 CONJUNTO ARMA 2 (VERDE)" + (" · YA ASIGNADO" if is_alloc else " · PLANIFICADO")
+            elif is_alloc:
                 status_txt = "✅ YA ASIGNADO (Detectado en Client.txt)"
             elif step_num is not None:
                 status_txt = f"🧭 PASO #{step_num} RECOMENDADO"
@@ -1691,7 +1838,26 @@ class PassiveTreeViewerWidget(QWidget):
                 item._tooltip_status = status_txt
                 item._tooltip_dirty = True
 
-            if self._show_step_numbers and step_num is not None and step_num <= 18:
+            if self._show_step_numbers and (is_ws1 or is_ws2):
+                cx = item.pos().x() + item.frame_half * 0.72
+                cy = item.pos().y() - item.frame_half * 0.82
+                r_pill = 9.5
+                pill = QGraphicsEllipseItem(cx - r_pill, cy - r_pill, r_pill * 2, r_pill * 2)
+                pill.setBrush(QBrush(QColor("#b91c1c" if is_ws1 else "#15803d")))
+                pill.setPen(QPen(QColor("#fecaca" if is_ws1 else "#bbf7d0"), 1.6))
+                pill.setZValue(31)
+                self.scene.addItem(pill)
+                self._step_badges.append(pill)
+
+                lbl = QGraphicsSimpleTextItem("1" if is_ws1 else "2")
+                lbl.setFont(badge_font)
+                lbl.setBrush(QBrush(QColor("#ffffff")))
+                br = lbl.boundingRect()
+                lbl.setPos(cx - br.width() * 0.5, cy - br.height() * 0.5)
+                lbl.setZValue(32)
+                self.scene.addItem(lbl)
+                self._step_badges.append(lbl)
+            elif self._show_step_numbers and step_num is not None and step_num <= 18:
                 cx = item.pos().x() + item.frame_half * 0.72
                 cy = item.pos().y() - item.frame_half * 0.82
                 r_pill = 10.5
@@ -1782,6 +1948,34 @@ class PassiveTreeViewerWidget(QWidget):
         if self._path_edge_item:
             self._path_edge_item.setPath(gold_path)
 
+        # 2b. Aristas rojas (Arma 1) y verdes (Arma 2) conectadas al ancla base compartida
+        base_anchor_edges = (self._last_allocated | set(self._last_path) | set(self._full_stage_path)) - (self._last_ws1_targets | self._last_ws2_targets)
+        ws1_edge_path = QPainterPath()
+        for nid in ws1_nodes:
+            nd = self.tree_graph.nodes.get(nid)
+            if not nd or nd.classes_start:
+                continue
+            for nb in nd.neighbors:
+                if (nb in ws1_nodes and nid < nb) or (nb in base_anchor_edges and not self.tree_graph.nodes[nb].ascendancy_name):
+                    self._append_pair_connector(ws1_edge_path, nid, nb)
+        if self._ws1_glow_item:
+            self._ws1_glow_item.setPath(ws1_edge_path)
+        if self._ws1_edge_item:
+            self._ws1_edge_item.setPath(ws1_edge_path)
+
+        ws2_edge_path = QPainterPath()
+        for nid in ws2_nodes:
+            nd = self.tree_graph.nodes.get(nid)
+            if not nd or nd.classes_start:
+                continue
+            for nb in nd.neighbors:
+                if (nb in ws2_nodes and nid < nb) or (nb in base_anchor_edges and not self.tree_graph.nodes[nb].ascendancy_name):
+                    self._append_pair_connector(ws2_edge_path, nid, nb)
+        if self._ws2_glow_item:
+            self._ws2_glow_item.setPath(ws2_edge_path)
+        if self._ws2_edge_item:
+            self._ws2_edge_item.setPath(ws2_edge_path)
+
         # 3. Panel lateral paso a paso con iconos oficiales
         visible_alloc_cnt = sum(
             1
@@ -1793,12 +1987,51 @@ class PassiveTreeViewerWidget(QWidget):
         mode_tag = getattr(self, "_last_phase_label", "") or (
             "Build Completa" if self._show_full_build_tree else "Etapa Actual"
         )
+        ws1_cnt = len(self._last_ws1_targets)
+        ws2_cnt = len(self._last_ws2_targets)
+        ws_summary_line = (
+            f"<br><span style='color:#f87171;'>🔴 Arma 1: {ws1_cnt}/24</span> · "
+            f"<span style='color:#4ade80;'>🟢 Arma 2: {ws2_cnt}/24</span>"
+            if (ws1_cnt or ws2_cnt)
+            else ""
+        )
         self.lst_steps.clear()
         self.lbl_summary.setText(
             f"<b>🧭 Camino Punto por Punto ({mode_tag})</b><br>"
-            f"<span style='color:#4ade80;'>Asignados: {visible_alloc_cnt}</span> • "
+            f"<span style='color:{'#2dd4bf' if has_any_ws else '#4ade80'};'>Asignados: {visible_alloc_cnt}</span> • "
             f"<span style='color:#fde047;'>Siguientes pasos: {len(self._last_path)}</span>"
+            + ws_summary_line
         )
+
+        if show_ws1 and self._last_ws1_targets:
+            hdr_ws1 = QListWidgetItem(f"🔴 CONJUNTO ARMA 1 (ROJO — {ws1_cnt}/24):")
+            hdr_ws1.setForeground(QColor("#f87171"))
+            self.lst_steps.addItem(hdr_ws1)
+            for wid in sorted(self._last_ws1_targets):
+                nd = self.tree_graph.nodes.get(wid)
+                if not nd:
+                    continue
+                star = " ⭐" if (nd.is_notable or nd.is_keystone) else ""
+                pm = self.icon_mgr.get_passive_node_pixmap(nd.name, size=24)
+                it = QListWidgetItem(QIcon(pm), f"{'✅ ' if wid in self._last_allocated else '🔴 '}{nd.name or f'Nodo {wid}'}{star}")
+                it.setData(Qt.ItemDataRole.UserRole, wid)
+                it.setForeground(QColor("#fca5a5"))
+                self.lst_steps.addItem(it)
+
+        if show_ws2 and self._last_ws2_targets:
+            hdr_ws2 = QListWidgetItem(f"🟢 CONJUNTO ARMA 2 (VERDE — {ws2_cnt}/24):")
+            hdr_ws2.setForeground(QColor("#4ade80"))
+            self.lst_steps.addItem(hdr_ws2)
+            for wid in sorted(self._last_ws2_targets):
+                nd = self.tree_graph.nodes.get(wid)
+                if not nd:
+                    continue
+                star = " ⭐" if (nd.is_notable or nd.is_keystone) else ""
+                pm = self.icon_mgr.get_passive_node_pixmap(nd.name, size=24)
+                it = QListWidgetItem(QIcon(pm), f"{'✅ ' if wid in self._last_allocated else '🟢 '}{nd.name or f'Nodo {wid}'}{star}")
+                it.setData(Qt.ItemDataRole.UserRole, wid)
+                it.setForeground(QColor("#86efac"))
+                self.lst_steps.addItem(it)
 
         if asc_targets or self._last_asc_path:
             hdr_it = QListWidgetItem("👑 RUTA DE ASCENDENCIA (CENTRO):")
@@ -1901,6 +2134,38 @@ class PassiveTreeViewerWidget(QWidget):
         self._selected_node_id = node.node_id
         name = node.name or f"Nodo {node.node_id}"
         self.lbl_summary.setToolTip(f"Nodo seleccionado: {name} (ID {node.node_id})")
+
+    def _on_weapon_set_view_changed(self, _idx: int = 0) -> None:
+        if not hasattr(self, "cmb_weapon_set_view"):
+            return
+        self._weapon_set_view = str(self.cmb_weapon_set_view.currentData() or "all")
+        self._redraw_highlights(self._last_asc_targets)
+
+    def _cycle_selected_weapon_set(self) -> None:
+        nid = self._selected_node_id
+        if nid is None or nid not in self.tree_graph.nodes:
+            self.lbl_summary.setToolTip("Haz clic en un nodo del mapa y luego pulsa '⚔️ Set 1/2'.")
+            return
+        nd = self.tree_graph.nodes[nid]
+        if nd.ascendancy_name or nd.classes_start:
+            self.lbl_summary.setToolTip("Los puntos de Conjunto de Arma solo aplican al árbol principal.")
+            return
+        cur_set = 1 if nid in self._last_ws1_targets else (2 if nid in self._last_ws2_targets else 0)
+        next_set = (cur_set + 1) % 3  # 0 -> 1 -> 2 -> 0
+        if self.on_set_node_weapon_set is not None:
+            self.on_set_node_weapon_set(nid, next_set)
+            return
+        if self._last_stage is not None:
+            s1 = [int(x) for x in (self._last_stage.weapon_set1_nodes or []) if int(x) != nid]
+            s2 = [int(x) for x in (self._last_stage.weapon_set2_nodes or []) if int(x) != nid]
+            if next_set == 1:
+                s1.append(nid)
+            elif next_set == 2:
+                s2.append(nid)
+            self._last_stage.weapon_set1_nodes = s1
+            self._last_stage.weapon_set2_nodes = s2
+        if self._last_char is not None:
+            self.refresh_tree_state(self._last_char, self._last_build, self._last_stage)
 
     def _toggle_manual_alloc_selected(self) -> None:
         nid = self._selected_node_id

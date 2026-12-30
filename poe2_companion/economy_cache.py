@@ -288,6 +288,8 @@ class Poe2EconomyCache:
         merged_rates: dict[str, float] = {}
         merged_quotes: dict[str, InstantPriceQuote] = {}
         merged_uniques: dict[str, InstantPriceQuote] = {}
+        from .app_security import read_bounded_http_response
+
         for cat in POE_NINJA_EXCHANGE_CATEGORIES:
             url = (
                 "https://poe.ninja/poe2/api/economy/exchange/current/overview"
@@ -296,12 +298,12 @@ class Poe2EconomyCache:
             try:
                 req = urllib.request.Request(
                     url,
-                    headers={"User-Agent": "PoE2Companion/1.0", "Accept": "application/json"},
+                    headers={"User-Agent": "PoE2Companion/1.0", "Accept": "application/json", "Accept-Encoding": "gzip"},
                 )
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     if resp.status != 200:
                         continue
-                    data = json.loads(resp.read().decode("utf-8"))
+                    data = json.loads(read_bounded_http_response(resp, max_bytes=15 * 1024 * 1024).decode("utf-8"))
                 if not isinstance(data, dict):
                     continue
                 rates, qs = parse_poe_ninja_exchange_payload(data, cat)
@@ -322,12 +324,12 @@ class Poe2EconomyCache:
             try:
                 req = urllib.request.Request(
                     url,
-                    headers={"User-Agent": "PoE2Companion/1.0", "Accept": "application/json"},
+                    headers={"User-Agent": "PoE2Companion/1.0", "Accept": "application/json", "Accept-Encoding": "gzip"},
                 )
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     if resp.status != 200:
                         continue
-                    data = json.loads(resp.read().decode("utf-8"))
+                    data = json.loads(read_bounded_http_response(resp, max_bytes=15 * 1024 * 1024).decode("utf-8"))
                 if not isinstance(data, dict):
                     continue
                 urates, uqs = parse_poe_ninja_unique_overview_payload(data, ucat, fallback_div_ex=fallback_div)

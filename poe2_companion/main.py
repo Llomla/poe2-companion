@@ -6,10 +6,12 @@ from pathlib import Path
 
 
 def _install_crash_logger() -> None:
+    from .app_security import sanitize_sensitive_text
     from .storage import DATA_DIR, ensure_data_dir
 
     def _handle_exception(exc_type, exc_value, exc_tb) -> None:
-        tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        tb_text = sanitize_sensitive_text("".join(traceback.format_exception(exc_type, exc_value, exc_tb)))
+        safe_exc = sanitize_sensitive_text(str(exc_value))
         try:
             ensure_data_dir()
             (DATA_DIR / "crash_error.log").write_text(tb_text, encoding="utf-8")
@@ -22,7 +24,7 @@ def _install_crash_logger() -> None:
                 QMessageBox.critical(
                     None,
                     "PoE 2 Companion — Error inesperado",
-                    f"Ocurrió un error al iniciar o ejecutar la aplicación:\n\n{exc_value}\n\n"
+                    f"Ocurrió un error al iniciar o ejecutar la aplicación:\n\n{safe_exc}\n\n"
                     f"Detalles guardados en: {DATA_DIR / 'crash_error.log'}",
                 )
         except Exception:
@@ -56,6 +58,7 @@ def main() -> int:
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
+    from .app_security import SingleInstanceGuard
     from .theme import APP_STYLESHEET
     from .ui_main import MainWindow
 
@@ -65,6 +68,10 @@ def main() -> int:
     app.setQuitOnLastWindowClosed(False)
     _install_crash_logger()
 
+    instance_guard = SingleInstanceGuard()
+    if not instance_guard.try_acquire():
+        return 0
+
     ico_candidate = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "app_icon.ico"
     if not ico_candidate.is_file():
         ico_candidate = Path(__file__).resolve().parent / "app_icon.ico"
@@ -73,8 +80,13 @@ def main() -> int:
     app.setStyleSheet(APP_STYLESHEET)
 
     win = MainWindow()
+    instance_guard.set_activate_callback(win.bring_to_front_from_second_instance)
+    app.aboutToQuit.connect(instance_guard.release)
     win.show_initial_window()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        instance_guard.release()
 
 
 if __name__ == "__main__":

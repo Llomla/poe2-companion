@@ -253,12 +253,13 @@ class PassiveTooltipOcrWatcher(QObject):
     def _on_tick(self) -> None:
         if not self.enabled or self._shutting_down or self._busy or self._available is False:
             return
-        if self._should_pause is not None and self._should_pause():
+        if (self._should_pause is not None and self._should_pause()) or (not is_poe2_foreground()):
             self._still_ticks = 0
+            if self._timer.interval() != 1200:
+                self._timer.setInterval(1200)
             return
-        if not is_poe2_foreground():
-            self._still_ticks = 0
-            return
+        if self._timer.interval() != 350:
+            self._timer.setInterval(350)
 
         pos = QCursor.pos()
         mx, my = int(pos.x()), int(pos.y())

@@ -687,6 +687,7 @@ class Poe2TradeClient:
         h = {
             "User-Agent": USER_AGENT,
             "Accept": "application/json",
+            "Accept-Encoding": "gzip",
             "Content-Type": "application/json",
         }
         if self.poesessid:
@@ -708,8 +709,10 @@ class Poe2TradeClient:
         method = "POST" if payload is not None else "GET"
         req = urllib.request.Request(url, data=data, headers=self._headers(), method=method)
         try:
+            from .app_security import read_bounded_http_response
+
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8")
+                raw = read_bounded_http_response(resp, max_bytes=15 * 1024 * 1024).decode("utf-8")
                 parsed = json.loads(raw)
                 if not isinstance(parsed, dict):
                     raise RuntimeError("Respuesta inesperada de PoE 2 Trade API (JSON no es objeto).")

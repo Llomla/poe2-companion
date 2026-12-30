@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import webbrowser
+from .app_security import open_safe_url
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -876,8 +877,8 @@ class BuildsTabMixin:
 
     def _open_editing_build_url(self) -> None:
         url = self.ed_build_url.text().strip()
-        if url.startswith("http"):
-            webbrowser.open(url)
+        if url:
+            open_safe_url(url)
 
 
     def _capture_from_editing_build_url(self) -> None:
@@ -1046,7 +1047,7 @@ class BuildsTabMixin:
             box.addButton(QMessageBox.StandardButton.Close)
             box.exec()
             if box.clickedButton() == open_btn and webview_check.fix_url:
-                webbrowser.open(webview_check.fix_url)
+                open_safe_url(webview_check.fix_url)
             return
 
         url = self.txt_mobalytics_url.text().strip() or "https://mobalytics.gg/poe-2/builds"

@@ -5247,7 +5247,8 @@ class IdealAppFeaturesTests(unittest.TestCase):
         self.assertEqual(g.stages[0].recommended_gear["boots"]["base_type"], "Bound Sandals")
 
         fake_resp = MagicMock()
-        fake_resp.read.return_value = pob_code.encode("utf-8")
+        fake_resp.read.side_effect = [pob_code.encode("utf-8"), b""]
+        fake_resp.headers = {}
         fake_resp.__enter__.return_value = fake_resp
         with patch("urllib.request.urlopen", return_value=fake_resp) as mock_open:
             g2 = import_pob2_from_input("https://pobb.in/TestBuild99")
@@ -7524,6 +7525,157 @@ Item Level: 80
         self.assertLessEqual(hub.sub_tabs.widget(2).minimumSizeHint().width(), 850)
         self.assertLessEqual(hub.filter_left_tabs.widget(0).widget().minimumSizeHint().width(), 540)
         hub.deleteLater()
+
+    def test_v270_single_instance_security_and_optimizations(self) -> None:
+        import base64
+        import gzip
+        import io
+        import os
+        import tempfile
+        import time
+        import zipfile
+        import zlib
+        from pathlib import Path
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+
+        from poe2_companion.app_security import (
+            ALLOWED_CAPTURE_HOSTS,
+            SingleInstanceGuard,
+            is_safe_http_url,
+            open_safe_url,
+            read_bounded_http_response,
+            rotate_and_prune_logs,
+            safe_zlib_decompress,
+            sanitize_sensitive_text,
+        )
+        from poe2_companion.loot_filter_gen import decode_portable_build_code
+        from poe2_companion.update_checker import (
+            UpdateCheckResult,
+            _safe_extract_zip,
+            download_and_prepare_update,
+        )
+        from poe2_companion.webview_capture import run_capture_window
+
+        app = QApplication.instance() or QApplication([])
+
+        # 1) SingleInstanceGuard: adquiere lock, rechaza segunda copia, notifica SHOW por IPC y libera limpio
+        test_key = f"PoE2Companion_Test_{os.getpid()}_{int(time.time() * 1000)}"
+        activated: list[bool] = []
+        g1 = SingleInstanceGuard(app_key=test_key)
+        g2 = SingleInstanceGuard(app_key=test_key)
+        try:
+            self.assertTrue(g1.try_acquire(on_activate=lambda: activated.append(True)))
+            self.assertFalse(g2.try_acquire())
+            deadline = time.monotonic() + 1.5
+            while not activated and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            self.assertTrue(activated, "IPC SHOW callback did not fire")
+        finally:
+            g2.release()
+            g1.release()
+        app.processEvents()
+        g3 = SingleInstanceGuard(app_key=test_key)
+        try:
+            self.assertTrue(g3.try_acquire())
+        finally:
+            g3.release()
+
+        # 2) Validación de URLs seguras
+        self.assertTrue(is_safe_http_url("https://www.pathofexile.com/trade2/search/poe2/Standard"))
+        self.assertTrue(is_safe_http_url("https://mobalytics.gg/poe-2/builds/test", https_only=True, allowed_hosts=ALLOWED_CAPTURE_HOSTS))
+        self.assertFalse(is_safe_http_url("http://mobalytics.gg/poe-2/builds/test", https_only=True, allowed_hosts=ALLOWED_CAPTURE_HOSTS))
+        self.assertFalse(is_safe_http_url("https://evil.example.com/phish", https_only=True, allowed_hosts=ALLOWED_CAPTURE_HOSTS))
+        self.assertFalse(is_safe_http_url("file:///C:/Windows/System32/cmd.exe"))
+        self.assertFalse(is_safe_http_url("javascript:alert(1)"))
+        self.assertFalse(is_safe_http_url("C:\\Windows\\notepad.exe"))
+        with patch("webbrowser.open") as m_wb:
+            self.assertFalse(open_safe_url("file:///C:/Windows/System32/cmd.exe"))
+            m_wb.assert_not_called()
+            self.assertTrue(open_safe_url("https://github.com/Llomla/poe2-companion"))
+            m_wb.assert_called_once()
+
+        # 3) Sanitización de POESESSID en logs/tracebacks/JSON
+        raw_log = 'Cookie: POESESSID=abcdef1234567890; {"poesessid": "secret999", "ok": true}'
+        redacted = sanitize_sensitive_text(raw_log)
+        self.assertNotIn("abcdef1234567890", redacted)
+        self.assertNotIn("secret999", redacted)
+        self.assertIn("[REDACTED]", redacted)
+
+        # 4) safe_zlib_decompress y POE2B1 con tope de memoria
+        bomb = zlib.compress(b"A" * 50000)
+        with self.assertRaises(ValueError):
+            safe_zlib_decompress(bomb, max_bytes=1024)
+        huge_b64 = base64.urlsafe_b64encode(zlib.compress(b"{" + b" " * (6 * 1024 * 1024) + b"}")).decode("ascii").rstrip("=")
+        with self.assertRaises(ValueError):
+            decode_portable_build_code("POE2B1:" + huge_b64)
+
+        # 5) Auto-updater: solo HTTPS, SHA-256 obligatorio para GitHub y límite anti-ZIP-bomb
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                download_and_prepare_update(
+                    UpdateCheckResult(ok=True, current_version="2.7.0", latest_version="2.8.0", has_update=True,
+                                      download_url="http://github.com/Llomla/poe2-companion/releases/download/v2.8.0/x.zip"),
+                    install_dir=Path(td) / "i1", temp_root=Path(td) / "s1",
+                )
+            with self.assertRaises(RuntimeError):
+                download_and_prepare_update(
+                    UpdateCheckResult(ok=True, current_version="2.7.0", latest_version="2.8.0", has_update=True,
+                                      download_url="https://github.com/Llomla/poe2-companion/releases/download/v2.8.0/x.zip",
+                                      checksum_url=""),
+                    install_dir=Path(td) / "i2", temp_root=Path(td) / "s2",
+                )
+            # Límite de entradas en _safe_extract_zip
+            z_buf = io.BytesIO()
+            with zipfile.ZipFile(z_buf, "w") as zf:
+                for i in range(5):
+                    zf.writestr(f"f{i}.txt", b"ok")
+            zp = Path(td) / "many.zip"
+            zp.write_bytes(z_buf.getvalue())
+            with patch("poe2_companion.update_checker.MAX_UPDATE_ZIP_ENTRIES", 3):
+                with self.assertRaises(RuntimeError):
+                    _safe_extract_zip(zp, Path(td) / "ext")
+
+        # 6) read_bounded_http_response: decodifica gzip y corta respuestas gigantes
+        class _FakeGzipResp:
+            def __init__(self, data: bytes, enc: str = ""):
+                self._buf = io.BytesIO(data)
+                self.headers = {"Content-Encoding": enc} if enc else {}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+        gz_data = gzip.compress(b'{"hello":"world"}')
+        self.assertEqual(read_bounded_http_response(_FakeGzipResp(gz_data, "gzip")), b'{"hello":"world"}')
+        with self.assertRaises(ValueError):
+            read_bounded_http_response(_FakeGzipResp(b"X" * 2048), max_bytes=1024)
+
+        # 7) rotate_and_prune_logs recorta update.log y purga logs viejos de captura
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "update.log").write_text("\n".join(f"line {i}" for i in range(700)) + "\n", encoding="utf-8")
+            logs_d = d / "logs"
+            logs_d.mkdir()
+            old_log = logs_d / "mobalytics_import_old.log"
+            new_log = logs_d / "mobalytics_import_new.log"
+            old_log.write_text("old", encoding="utf-8")
+            new_log.write_text("new", encoding="utf-8")
+            old_ts = time.time() - (20 * 86400)
+            os.utime(old_log, (old_ts, old_ts))
+            count = rotate_and_prune_logs(d, max_update_lines=500, max_capture_age_days=14)
+            self.assertEqual(count, 2)
+            self.assertEqual(len((d / "update.log").read_text(encoding="utf-8").splitlines()), 500)
+            self.assertFalse(old_log.exists())
+            self.assertTrue(new_log.exists())
+
+        # 8) webview_capture rechaza dominio fuera de allowlist sin abrir ventana
+        with tempfile.TemporaryDirectory() as td:
+            out_fp = Path(td) / "out.json"
+            log_fp = Path(td) / "cap.log"
+            rc = run_capture_window("https://evil.example.com/bad", str(out_fp), str(log_fp))
+            self.assertEqual(rc, 1)
+            self.assertIn("URL no permitida", out_fp.read_text(encoding="utf-8"))
 
     def test_v262_securable_instant_buyout_default_and_live_exchange_rates(self) -> None:
         from unittest.mock import patch

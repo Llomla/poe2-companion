@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import webbrowser
+from .app_security import open_safe_url
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -591,7 +592,7 @@ class SettingsTabMixin:
         self.btn_open_update_download = QPushButton("🌐 Ver en GitHub")
         self.btn_open_update_download.hide()
         self.btn_open_update_download.clicked.connect(
-            lambda: webbrowser.open(self._last_update_download_url) if getattr(self, "_last_update_download_url", "") else None
+            lambda: open_safe_url(self._last_update_download_url) if getattr(self, "_last_update_download_url", "") else None
         )
         upd_st_row.addWidget(self.btn_open_update_download)
         upd_lay.addRow("Estado:", upd_st_row)
@@ -1034,7 +1035,7 @@ class SettingsTabMixin:
         elif clicked == rereg_btn:
             self._reregister_hotkeys()
         elif webview_btn is not None and clicked == webview_btn:
-            webbrowser.open(WEBVIEW2_DOWNLOAD_URL)
+            open_safe_url(WEBVIEW2_DOWNLOAD_URL)
 
 
     def _on_auto_close_toggled(self, checked: bool) -> None:
@@ -1342,7 +1343,7 @@ class SettingsTabMixin:
         if not getattr(sys, "frozen", False):
             url = res.release_url or res.download_url
             if url:
-                webbrowser.open(url)
+                open_safe_url(url)
             QMessageBox.information(
                 self,
                 "Actualización en modo código fuente",

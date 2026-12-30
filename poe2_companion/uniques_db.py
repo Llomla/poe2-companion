@@ -132,11 +132,11 @@ BUILTIN_POE2_1_0_UNIQUES: dict[str, dict[str, Any]] = {
 
 
 def _fetch_text(url: str, timeout: int = 22) -> str:
+    from .app_security import read_bounded_http_response
+
     req = urllib.request.Request(url, headers=HEADERS_GZIP)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-        if resp.headers.get("Content-Encoding") == "gzip":
-            raw = gzip.decompress(raw)
+        raw = read_bounded_http_response(resp, max_bytes=15 * 1024 * 1024)
         return raw.decode("utf-8", errors="ignore")
 
 

@@ -136,6 +136,7 @@ from .runtime_checks import (
     format_runtime_checks_report,
     run_runtime_checks,
 )
+from .app_security import open_safe_url
 from .trade_api import (
     DEFAULT_EXALTED_RATES,
     DEFAULT_TRADE_STATUS_OPTION,
@@ -2102,7 +2103,7 @@ class MarketTabMixin:
 
     def _open_last_trade_url(self) -> None:
         if self.last_trade_result and self.last_trade_result.trade_url:
-            webbrowser.open(self.last_trade_result.trade_url)
+            open_safe_url(self.last_trade_result.trade_url)
 
 
     def _run_global_build_search(self) -> None:

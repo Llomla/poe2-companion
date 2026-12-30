@@ -881,6 +881,8 @@ def import_personal_backup_zip(src_zip_path: Path | str, data_dir: Optional[Path
             name = info.filename.replace("\\", "/")
             if ".." in name or name.startswith("/") or name not in allowed:
                 continue
+            if int(info.file_size or 0) > 10 * 1024 * 1024:
+                continue
             payload = zf.read(info.filename)
             if name == "settings.json":
                 try:

@@ -3260,7 +3260,9 @@ def decode_portable_build_code(raw_text: str) -> BuildGuide:
         pad = (-len(b64)) % 4
         if pad:
             b64 += "=" * pad
-        data_bytes = zlib.decompress(base64.urlsafe_b64decode(b64.encode("ascii")))
+        from .app_security import safe_zlib_decompress
+
+        data_bytes = safe_zlib_decompress(base64.urlsafe_b64decode(b64.encode("ascii")), max_bytes=5 * 1024 * 1024)
         obj = json.loads(data_bytes.decode("utf-8"))
         if isinstance(obj, dict):
             obj["assigned_character"] = ""

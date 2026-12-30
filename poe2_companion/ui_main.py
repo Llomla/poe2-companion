@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import webbrowser
+from .app_security import open_safe_url, rotate_and_prune_logs
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -365,7 +366,7 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         self._icon_refresh_timer.setInterval(260)
         self._icon_refresh_timer.timeout.connect(self._refresh_all_views)
         self.icon_mgr.assets_updated.connect(self._schedule_icon_refresh)
-        self.icon_mgr.start_background_asset_sync()
+        QTimer.singleShot(150, lambda: self.icon_mgr.start_background_asset_sync() if not self._shutting_down else None)
 
         self._save_settings_timer = QTimer(self)
         self._save_settings_timer.setSingleShot(True)
@@ -396,6 +397,8 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         self._equip_scan_mode: bool = False
         self._equip_scan_session_slots: set[str] = set()
         self._equip_scan_idle_ticks: int = 0
+        self._equip_scan_idle_since: float = 0.0
+        self._inventory_scan_idle_since: float = 0.0
         self._inventory_scan_warned_no_inv: bool = False
         self._saved_pre_capture_clip: str = ""
         self._hover_poll_attempts: int = 0
@@ -417,7 +420,7 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             on_ignore_item=self._on_ignore_item_from_popup,
             on_copy_search=self._copy_upgrade_market_query,
             on_search_market=self._search_upgrade_market_from_popup,
-            on_open_trade=lambda url: webbrowser.open(url),
+            on_open_trade=open_safe_url,
             on_recheck_custom_mods=self._recheck_rare_item_with_custom_mods,
             on_position_changed=lambda x, y: self._save_popup_pos("upgrade_popup_pos", x, y),
         )
@@ -427,7 +430,7 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             on_position_changed=lambda x, y: self._save_popup_pos("waystone_popup_pos", x, y),
         )
         self.price_toast_popup = PriceCheckToastPopup(
-            on_open_trade=lambda url: webbrowser.open(url),
+            on_open_trade=open_safe_url,
             on_add_to_session=self._record_f9_loot_drop,
             on_position_changed=lambda x, y: self._save_popup_pos("price_toast_pos", x, y),
         )
@@ -575,9 +578,10 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         self.sc_palette.activated.connect(self.open_command_palette)
         self._update_status_bar_hotkeys()
         self._update_hotkey_conflict_badge()
-        self._start_catalog_load(force_refresh=False)
+        QTimer.singleShot(180, lambda: self._start_catalog_load(force_refresh=False) if not self._shutting_down else None)
         QTimer.singleShot(4500, lambda: self._maybe_auto_check_updates(silent=True))
         QTimer.singleShot(7000, self._check_large_client_txt_on_startup)
+        QTimer.singleShot(9000, self._run_background_log_maintenance)
 
     # --------------------------------------------------------------------------
     # HISTORIAL Y EVENTOS DE CLIENT.TXT
@@ -1937,19 +1941,27 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             self.hotkey_filter.set_price_hotkey_enabled(relevant_focus)
             self._apply_overlay_blur_auto_hide(relevant_focus)
 
+        scan_active = bool(self._equip_scan_mode or self.settings.get("inventory_scan_mode", False))
+        want_interval = 450 if (relevant_focus or scan_active) else 1500
+        if self.log_timer.interval() != want_interval:
+            self.log_timer.setInterval(want_interval)
+
+        now_mono = time.monotonic()
         # Seguridad UX: no dejar el modo escaneo de equipo ni lote inventario activos por accidente.
         if self._equip_scan_mode and not relevant_focus:
-            self._equip_scan_idle_ticks += 1
-            if self._equip_scan_idle_ticks >= 650:  # ~5 minutos
+            if not self._equip_scan_idle_since:
+                self._equip_scan_idle_since = now_mono
+            elif (now_mono - self._equip_scan_idle_since) >= 300.0:  # 5 minutos
                 self._on_equip_scan_mode_toggled(False)
                 self.statusBar().showMessage("🛡️ Escaneo de Mi Equipo desactivado automáticamente (sin actividad).", 7000)
-                self._equip_scan_idle_ticks = 0
+                self._equip_scan_idle_since = 0.0
         else:
-            self._equip_scan_idle_ticks = 0
+            self._equip_scan_idle_since = 0.0
 
         if bool(self.settings.get("inventory_scan_mode", False)) and not relevant_focus:
-            self._inventory_scan_idle_ticks = getattr(self, "_inventory_scan_idle_ticks", 0) + 1
-            if self._inventory_scan_idle_ticks >= 133:  # ~1 minuto (tick 450 ms)
+            if not self._inventory_scan_idle_since:
+                self._inventory_scan_idle_since = now_mono
+            elif (now_mono - self._inventory_scan_idle_since) >= 60.0:  # 1 minuto
                 self.settings["inventory_scan_mode"] = False
                 save_settings(self.settings)
                 if hasattr(self, "chk_inventory_scan_mode"):
@@ -1958,9 +1970,9 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
                     self.chk_inventory_scan_mode.blockSignals(False)
                 self._sync_inventory_scan_overlay_state()
                 self.statusBar().showMessage("📦 Modo lote inventario desactivado automáticamente (PoE2/ventana no activa).", 7000)
-                self._inventory_scan_idle_ticks = 0
+                self._inventory_scan_idle_since = 0.0
         else:
-            self._inventory_scan_idle_ticks = 0
+            self._inventory_scan_idle_since = 0.0
 
         need_proc_poll = bool(
             self.settings.get("auto_close_with_poe2", False)
@@ -3349,6 +3361,25 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
             if hasattr(self, "tabs"):
                 self._flush_dirty_tab(self.tabs.currentIndex())
         self._sync_header_toggle_buttons()
+
+    def _run_background_log_maintenance(self) -> None:
+        if self._shutting_down:
+            return
+        threading.Thread(
+            target=lambda: rotate_and_prune_logs(DATA_DIR),
+            daemon=True,
+            name="poe2_log_rotate",
+        ).start()
+
+    def bring_to_front_from_second_instance(self) -> None:
+        """Restaura y enfoca la ventana existente cuando se intenta abrir una segunda copia."""
+        if self._shutting_down:
+            return
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self._apply_app_overlay_presentation(show_now=True)
+        self.raise_()
+        self.activateWindow()
+        self.statusBar().showMessage("PoE 2 Companion ya estaba abierto — ventana restaurada.", 4000)
 
     def show_initial_window(self) -> None:
         if self.settings.get("start_minimized_to_overlay", False):

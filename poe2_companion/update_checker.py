@@ -26,8 +26,12 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import __version__
+from .app_security import is_safe_http_url
 
 DEFAULT_UPDATE_REPO = "Llomla/poe2-companion"
+MAX_UPDATE_ZIP_BYTES = 400 * 1024 * 1024
+MAX_UPDATE_ZIP_ENTRIES = 2000
+MAX_UPDATE_UNCOMPRESSED_BYTES = 600 * 1024 * 1024
 
 
 @dataclass
@@ -333,10 +337,16 @@ def _safe_extract_zip(
     dest_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "r") as zf:
         infos = zf.infolist()
+        if len(infos) > MAX_UPDATE_ZIP_ENTRIES:
+            raise RuntimeError(f"El paquete de actualización tiene demasiados archivos ({len(infos)}).")
+        total_uncompressed = 0
         for info in infos:
             member_path = (dest_dir / info.filename).resolve()
             if dest_resolved != member_path and dest_resolved not in member_path.parents:
                 raise RuntimeError(f"Ruta insegura detectada en el ZIP de actualización: {info.filename}")
+            total_uncompressed += max(0, int(info.file_size or 0))
+            if total_uncompressed > MAX_UPDATE_UNCOMPRESSED_BYTES:
+                raise RuntimeError("El paquete de actualización excede el tamaño descomprimido máximo permitido.")
 
         total = max(1, len(infos))
         last_pct = -1
@@ -376,8 +386,25 @@ def download_and_prepare_update(
             progress_cb(pct, msg)
 
     dl_url = (res.download_url or "").strip()
-    if not dl_url.lower().startswith(("https://", "http://")):
-        raise ValueError("URL de descarga de actualización inválida.")
+    if not is_safe_http_url(dl_url, https_only=True):
+        raise ValueError("URL de descarga de actualización inválida (solo se permite HTTPS).")
+
+    chk_url = (res.checksum_url or "").strip()
+    if chk_url and not is_safe_http_url(chk_url, https_only=True):
+        raise ValueError("URL de checksum de actualización inválida (solo se permite HTTPS).")
+
+    dl_host = (urllib.parse.urlparse(dl_url).hostname or "").lower()
+    is_github_dl = (
+        dl_host == "github.com"
+        or dl_host.endswith(".github.com")
+        or dl_host.endswith(".githubusercontent.com")
+    )
+    if is_github_dl and not chk_url:
+        _log("ERROR: falta SHA256SUMS.txt obligatorio para actualización desde GitHub; abortando.")
+        raise RuntimeError(
+            "Falta SHA256SUMS.txt obligatorio para verificar la actualización desde GitHub. "
+            "Se canceló la descarga por seguridad."
+        )
 
     safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", res.latest_version or "latest")
     if temp_root is not None:
@@ -405,6 +432,9 @@ def download_and_prepare_update(
                 out_f.write(chunk)
                 sha.update(chunk)
                 done += len(chunk)
+                if done > MAX_UPDATE_ZIP_BYTES:
+                    _log("ERROR: el archivo descargado excede el tamaño máximo permitido; abortando.")
+                    raise RuntimeError("El paquete de actualización excede el límite de tamaño permitido.")
                 if total > 0:
                     pct = min(70, 5 + int((done * 65) / total))
                     if pct != last_dl_pct:

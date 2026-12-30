@@ -51,14 +51,37 @@ def _split_title_and_subtitle(raw: str) -> tuple[str, str]:
     return (raw or "").strip(), ""
 
 
+_POE2_LAST_PID: int = 0
+
+
 def _is_poe2_process_running() -> bool:
-    """Comprueba de forma ligera con psutil si el ejecutable de Path of Exile 2 está corriendo."""
+    """Comprueba de forma ligera si Path of Exile 2 está corriendo (Win32 O(1) + caché de PID)."""
+    global _POE2_LAST_PID
+    import sys
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            if ctypes.windll.user32.FindWindowW("POEWindowClass", None):
+                return True
+        except Exception:
+            pass
     try:
         import psutil
 
-        for proc in psutil.process_iter(["name"]):
+        if _POE2_LAST_PID > 0:
+            try:
+                p = psutil.Process(_POE2_LAST_PID)
+                if p.is_running() and "pathofexile" in (p.name() or "").lower():
+                    return True
+            except Exception:
+                _POE2_LAST_PID = 0
+
+        for proc in psutil.process_iter(["pid", "name"]):
             pname = (proc.info.get("name") or "").lower()
             if "pathofexile" in pname:
+                _POE2_LAST_PID = int(proc.info.get("pid") or 0)
                 return True
     except Exception:
         pass

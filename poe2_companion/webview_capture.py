@@ -1001,8 +1001,11 @@ class _CaptureApi:
         self._window = window
 
     def log(self, message: str) -> None:
-        self.events.append(message)
-        _append_log(self.log_path, message)
+        from .app_security import sanitize_sensitive_text
+
+        safe_msg = sanitize_sensitive_text(message)
+        self.events.append(safe_msg)
+        _append_log(self.log_path, safe_msg)
 
     def report_state(self, state: str) -> None:
         state = str(state or "unknown")
@@ -1060,12 +1063,17 @@ class _CaptureApi:
         self._write_output()
 
     def fail(self, reason: str) -> None:
+        from .app_security import sanitize_sensitive_text
+
+        safe_reason = sanitize_sensitive_text(str(reason))
         self.status = "error"
-        self.reason = str(reason)
-        self.log(f"ERROR: {reason}")
+        self.reason = safe_reason
+        self.log(f"ERROR: {safe_reason}")
         self._write_output()
 
     def _write_output(self) -> None:
+        from .app_security import sanitize_sensitive_text
+
         payload = {
             "status": self.status,
             "reason": self.reason,
@@ -1077,7 +1085,7 @@ class _CaptureApi:
             "quality": self.quality,
             "diagnostics": {
                 "log_file": str(self.log_path),
-                "events": list(self.events[-40:]),
+                "events": [sanitize_sensitive_text(e) for e in self.events[-40:]],
                 "stage_count": len(self.stages),
                 "finished": self._finished,
             },
@@ -1107,9 +1115,17 @@ def run_capture_window(target_url: str, output_file: str, log_file: Optional[str
             api.fail(reason)
             return 1
 
+        from .app_security import ALLOWED_CAPTURE_HOSTS, is_safe_http_url
+
         url = target_url.strip() or "https://mobalytics.gg/poe-2/builds"
         if not url.startswith("http://") and not url.startswith("https://"):
             url = "https://" + url
+        if not is_safe_http_url(url, https_only=True, allowed_hosts=ALLOWED_CAPTURE_HOSTS):
+            api.fail(
+                "URL no permitida para captura web. Solo se aceptan enlaces HTTPS de: "
+                + ", ".join(ALLOWED_CAPTURE_HOSTS)
+            )
+            return 1
         api.log(f"abriendo URL: {url}")
 
         window = webview.create_window(

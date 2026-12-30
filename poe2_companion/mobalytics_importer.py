@@ -439,11 +439,14 @@ def fetch_maxroll_or_poeninja_build(url: str, timeout: float = 12.0) -> BuildGui
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
             ),
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Encoding": "gzip",
         },
     )
     try:
+        from .app_security import read_bounded_http_response
+
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="ignore")
+            body = read_bounded_http_response(resp, max_bytes=15 * 1024 * 1024).decode("utf-8", errors="ignore")
     except Exception as exc:
         raise ValueError(
             f"No se pudo descargar la página ({exc}).\n"
@@ -492,10 +495,12 @@ def fetch_pobbin_code(url: str, timeout: float = 10.0) -> str:
 
     req = urllib.request.Request(
         raw_url,
-        headers={"User-Agent": "PoE2Companion/1.0", "Accept": "text/plain, text/html, */*"},
+        headers={"User-Agent": "PoE2Companion/1.0", "Accept": "text/plain, text/html, */*", "Accept-Encoding": "gzip"},
     )
+    from .app_security import read_bounded_http_response
+
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = resp.read().decode("utf-8", errors="ignore").strip()
+        body = read_bounded_http_response(resp, max_bytes=10 * 1024 * 1024).decode("utf-8", errors="ignore").strip()
 
     if body.startswith("<PathOfBuilding") or looks_like_pob_code(body):
         return body

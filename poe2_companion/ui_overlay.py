@@ -472,7 +472,9 @@ class UpgradeAlertPopup(QWidget):
         mp_extra.addWidget(self.cmb_mod_corrupted, 1)
 
         self.cmb_mod_online = QComboBox()
-        self.cmb_mod_online.addItem("Online", "online")
+        self.cmb_mod_online.addItem("Instantánea", "securable")
+        self.cmb_mod_online.addItem("Inst.+Online", "available")
+        self.cmb_mod_online.addItem("Solo Online", "online")
         self.cmb_mod_online.addItem("Todos", "any")
         self.cmb_mod_online.setStyleSheet("font-size:10px;")
         mp_extra.addWidget(self.cmb_mod_online)
@@ -533,7 +535,7 @@ class UpgradeAlertPopup(QWidget):
         ratio = float(self.cmb_mod_ratio.currentData() or 0.85)
         min_ilvl = int(self.spn_mod_ilvl.value()) if hasattr(self, "spn_mod_ilvl") else 0
         corr_opt = str(self.cmb_mod_corrupted.currentData() or "any") if hasattr(self, "cmb_mod_corrupted") else "any"
-        online_opt = str(self.cmb_mod_online.currentData() or "online") if hasattr(self, "cmb_mod_online") else "online"
+        online_opt = str(self.cmb_mod_online.currentData() or "securable") if hasattr(self, "cmb_mod_online") else "securable"
         try:
             self.on_recheck_custom_mods(self._current_item, selected, ratio, min_ilvl, corr_opt, online_opt)
         except TypeError:

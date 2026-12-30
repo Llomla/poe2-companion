@@ -7525,6 +7525,95 @@ Item Level: 80
         self.assertLessEqual(hub.filter_left_tabs.widget(0).widget().minimumSizeHint().width(), 540)
         hub.deleteLater()
 
+    def test_v262_securable_instant_buyout_default_and_live_exchange_rates(self) -> None:
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from poe2_companion.economy_cache import InstantPriceQuote, Poe2EconomyCache
+        from poe2_companion.item_evaluator import parse_detailed_clipboard_item
+        from poe2_companion.trade_api import (
+            DEFAULT_TRADE_STATUS_OPTION,
+            Poe2TradeClient,
+            SpecialMarketItem,
+            TradeListing,
+            TradeSearchResult,
+            _analyze_prices_with_fixer_detection,
+        )
+        from poe2_companion.ui_overlay import UpgradeAlertPopup
+
+        self.assertEqual(DEFAULT_TRADE_STATUS_OPTION, "securable")
+
+        client = Poe2TradeClient()
+        client.stat_ids = {"total_life": "pseudo.pseudo_total_life", "spirit": "explicit.stat_spirit"}
+        calls: list[dict[str, object]] = []
+
+        def fake_fetch(**kwargs):
+            calls.append(kwargs)
+            return TradeSearchResult(
+                item_query="ok", league="Conquerors of Wraeclast", query_id="q",
+                total_found=5, trade_url="https://example.com",
+                min_price_label="40 Exalted", median_price_label="~40 Exalted",
+            )
+
+        sp = SpecialMarketItem(
+            kind="area_level_key", name="", base_type="Djinn Barya", area_level=75,
+        )
+        rare = parse_detailed_clipboard_item(
+            "Item Class: Amulets\nRarity: Rare\nTest Amulet\nSolar Amulet\n--------\n+25 to Spirit\n+60 to maximum Life\n"
+        )
+        assert rare is not None
+        with patch.object(client, "_run_search_and_fetch", side_effect=fake_fetch):
+            client.search_unique_market("Greentusk", league="Conquerors of Wraeclast", allow_instant_cache=False)
+            client.search_special_item_market(sp, league="Conquerors of Wraeclast", allow_instant_cache=False)
+            client.search_by_attributes("spirit>=20", league="Conquerors of Wraeclast")
+            client.search_rare_item_market(rare, league="Conquerors of Wraeclast")
+
+        self.assertEqual(len(calls), 4)
+        for c in calls:
+            self.assertEqual(c["online_option"], "securable")
+            self.assertEqual(c["payload"]["query"]["status"]["option"], "securable")  # type: ignore[index]
+
+        # Tasas en vivo desde economy_cache (sin golpear /exchange/poe2)
+        eco = Poe2EconomyCache()
+        with patch.object(eco, "_save_disk"):
+            eco.store_quotes(
+                "TestLeague",
+                {"divine": 349.6, "exalted": 1.0, "chaos": 24.413},
+                {
+                    "orb of annulment": InstantPriceQuote(
+                        name="Orb of Annulment", category="Currency", exalted_value=40.0, divine_value=0.11,
+                    )
+                },
+            )
+        client.economy_cache = eco
+        with patch.object(client, "_request_json", side_effect=AssertionError("should not call Trade2 exchange")):
+            rates = client.get_exchange_rates("TestLeague")
+        self.assertAlmostEqual(rates["divine"], 349.6, places=2)
+        self.assertAlmostEqual(rates["chaos"], 24.41, places=2)
+        self.assertAlmostEqual(rates["annul"], 40.0, places=2)
+
+        # Con tasas reales (1 Chaos ≈ 24.41 Ex), 1 Chaos NO es price-fix contra 40 Exalted; un snipe de 3 Exalted SÍ lo es
+        listings = [
+            TradeListing("Greentusk", "Sanctuary Sword", 3, "exalted", "~b/o", 80, False, False, "a", "hace 5s", equiv_exalted=3.0),
+            TradeListing("Greentusk", "Sanctuary Sword", 1, "chaos", "~b/o", 80, False, False, "b", "hace 8s", equiv_exalted=24.41),
+            TradeListing("Greentusk", "Sanctuary Sword", 39, "exalted", "~b/o", 80, False, False, "c", "hace 12s", equiv_exalted=39.0),
+            TradeListing("Greentusk", "Sanctuary Sword", 40, "exalted", "~b/o", 80, False, False, "d", "hace 18s", equiv_exalted=40.0),
+            TradeListing("Greentusk", "Sanctuary Sword", 40, "exalted", "~b/o", 80, False, False, "e", "hace 25s", equiv_exalted=40.0),
+            TradeListing("Greentusk", "Sanctuary Sword", 45, "exalted", "~b/o", 80, False, False, "f", "hace 30s", equiv_exalted=45.0),
+        ]
+        _min_l, med_l, warn_l = _analyze_prices_with_fixer_detection(listings, rates)
+        self.assertTrue(listings[0].is_price_fix_suspect)
+        self.assertFalse(listings[1].is_price_fix_suspect)
+        self.assertEqual(med_l, "~40 Exalted")
+        self.assertIn("Price-Fix", warn_l)
+
+        # Popup UI: cmb_mod_online por defecto en "securable" y contiene las 4 opciones
+        _app = QApplication.instance() or QApplication([])
+        pop = UpgradeAlertPopup(on_confirm_equip=lambda *_: None, on_ignore_item=lambda *_: None)
+        self.assertEqual(pop.cmb_mod_online.currentData(), "securable")
+        opts = [pop.cmb_mod_online.itemData(i) for i in range(pop.cmb_mod_online.count())]
+        self.assertEqual(opts, ["securable", "available", "online", "any"])
+        pop.deleteLater()
+
     def test_v261_filter_never_ignores_flask_upgrades_gems_jewels_or_runes(self) -> None:
         from poe2_companion.loot_filter_gen import (
             FilterConfig,

@@ -40,7 +40,15 @@ CURRENCY_NAMES: dict[str, str] = {
     "gold": "Gold",
 }
 
-# Equivalencias base de respaldo en Exalted Orbs (se actualizan en vivo desde /api/trade2/exchange)
+DEFAULT_TRADE_STATUS_OPTION = "securable"
+TRADE_STATUS_OPTIONS: list[tuple[str, str]] = [
+    ("Compra Instantánea", "securable"),
+    ("Instantánea + Online", "available"),
+    ("Solo susurro (Online)", "online"),
+    ("Todos", "any"),
+]
+
+# Equivalencias base de respaldo en Exalted Orbs (se actualizan en vivo desde poe.ninja / /api/trade2/exchange)
 DEFAULT_EXALTED_RATES: dict[str, float] = {
     "exalted": 1.0,
     "divine": 120.0,
@@ -855,17 +863,57 @@ class Poe2TradeClient:
     # TASAS DE CAMBIO EN VIVO (DIVINE / CHAOS -> EXALTED)
     # --------------------------------------------------------------------------
     def get_exchange_rates(self, league: str) -> dict[str, float]:
-        """Obtiene el valor en Exalted Orbs de Divine y Chaos en la liga actual (caché de 30 min)."""
+        """Obtiene el valor en Exalted Orbs de Divine, Chaos y otras divisas (poe.ninja en vivo + fallback Trade2)."""
         now = time.time()
         cached = self._rates_cache.get(league)
         if cached and (now - cached[0] < 1800):
             return cached[1]
 
         rates = dict(DEFAULT_EXALTED_RATES)
+        live_keys: set[str] = set()
+
+        # 1. Priorizar tasas reales de poe.ninja (economy_cache) — reflejan precios de Compra Instantánea
+        eco_rates = self.economy_cache.get_exchange_rates(league)
+        if not eco_rates or not self.economy_cache.is_fresh(league):
+            try:
+                self.economy_cache.refresh_league(league, timeout=4.0)
+            except Exception:
+                pass
+            eco_rates = self.economy_cache.get_exchange_rates(league)
+
+        if isinstance(eco_rates, dict):
+            for k in ("divine", "chaos"):
+                try:
+                    v = float(eco_rates.get(k) or 0.0)
+                except (TypeError, ValueError):
+                    v = 0.0
+                if v > 0:
+                    rates[k] = round(v, 2)
+                    live_keys.add(k)
+
+        for r_key, item_name in (
+            ("annul", "Orb of Annulment"),
+            ("vaal", "Vaal Orb"),
+            ("alchemy", "Orb of Alchemy"),
+            ("alch", "Orb of Alchemy"),
+            ("regal", "Regal Orb"),
+            ("chance", "Orb of Chance"),
+            ("mirror", "Mirror of Kalandra"),
+        ):
+            try:
+                q = self.economy_cache.lookup_instant_price(item_name, league, allow_fetch=False)
+                if q is not None and float(q.exalted_value or 0.0) > 0:
+                    rates[r_key] = round(float(q.exalted_value), 2)
+            except Exception:
+                pass
+
+        # 2. Solo consultar Trade2 /exchange para Divine o Chaos si economy_cache no los trajo
         quoted_league = urllib.parse.quote(league.strip())
         ex_url = f"{self.BASE_API}/exchange/poe2/{quoted_league}"
 
         for target_curr in ("divine", "chaos"):
+            if target_curr in live_keys:
+                continue
             try:
                 payload = {
                     "query": {
@@ -926,7 +974,7 @@ class Poe2TradeClient:
         self,
         item_name: str,
         league: str = "Conquerors of Wraeclast",
-        online_option: str = "online",
+        online_option: str = DEFAULT_TRADE_STATUS_OPTION,
         corrupted_filter: str = "any",
         base_type_only: str = "",
         max_fetch: int = 10,
@@ -1018,7 +1066,7 @@ class Poe2TradeClient:
         self,
         special: SpecialMarketItem,
         league: str = "Conquerors of Wraeclast",
-        online_option: str = "online",
+        online_option: str = DEFAULT_TRADE_STATUS_OPTION,
         corrupted_filter: str = "any",
         max_fetch: int = 10,
         allow_instant_cache: bool = True,
@@ -1287,7 +1335,7 @@ class Poe2TradeClient:
         self,
         query_text: str,
         league: str = "Conquerors of Wraeclast",
-        online_option: str = "online",
+        online_option: str = DEFAULT_TRADE_STATUS_OPTION,
         rarity_option: str = "any",
         max_fetch: int = 12,
         slot_family: str = "",
@@ -1365,7 +1413,7 @@ class Poe2TradeClient:
         self,
         item: DetailedItem,
         league: str = "Conquerors of Wraeclast",
-        online_option: str = "online",
+        online_option: str = DEFAULT_TRADE_STATUS_OPTION,
         preferred_attributes: Optional[list[str]] = None,
         slot_family: str = "",
         selected_stat_keys: Optional[list[str]] = None,

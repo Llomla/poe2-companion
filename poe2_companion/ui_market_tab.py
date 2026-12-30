@@ -138,6 +138,8 @@ from .runtime_checks import (
 )
 from .trade_api import (
     DEFAULT_EXALTED_RATES,
+    DEFAULT_TRADE_STATUS_OPTION,
+    TRADE_STATUS_OPTIONS,
     Poe2TradeClient,
     SpecialMarketItem,
     TradeSearchResult,
@@ -467,8 +469,12 @@ class MarketTabMixin:
 
         row2.addWidget(QLabel("<span style='color:#bfb5a4;font-size:12px;'>Vendedor:</span>"))
         self.cmb_online = QComboBox()
-        self.cmb_online.addItem("Online ahora", "online")
-        self.cmb_online.addItem("Todos", "any")
+        for _lbl, _val in TRADE_STATUS_OPTIONS:
+            self.cmb_online.addItem(_lbl, _val)
+        _saved_online = str(self.settings.get("trade_online_option", DEFAULT_TRADE_STATUS_OPTION) or DEFAULT_TRADE_STATUS_OPTION)
+        _idx_on = self.cmb_online.findData(_saved_online)
+        self.cmb_online.setCurrentIndex(_idx_on if _idx_on >= 0 else 0)
+        self.cmb_online.currentIndexChanged.connect(self._on_online_option_changed)
         row2.addWidget(self.cmb_online)
 
         row2.addWidget(QLabel("<span style='color:#bfb5a4;font-size:12px;'>Corrupción:</span>"))
@@ -824,6 +830,19 @@ class MarketTabMixin:
             self.snackbar.show_message(msg, "info")
 
 
+    def _on_online_option_changed(self, _idx: int = -1) -> None:
+        val = str(self.cmb_online.currentData() or DEFAULT_TRADE_STATUS_OPTION).strip()
+        self.settings["trade_online_option"] = val
+        save_settings(self.settings)
+        pop = getattr(self, "upgrade_popup", None)
+        cmb_pop = getattr(pop, "cmb_mod_online", None) if pop is not None else None
+        if cmb_pop is not None:
+            pi = cmb_pop.findData(val)
+            if pi >= 0:
+                cmb_pop.blockSignals(True)
+                cmb_pop.setCurrentIndex(pi)
+                cmb_pop.blockSignals(False)
+
     def _start_catalog_load(self, force_refresh: bool = False) -> None:
         self.lbl_catalog_status.setText("⏳ Cargando catálogo oficial...")
         bridge = CatalogLoaderBridge(self)
@@ -1130,7 +1149,7 @@ class MarketTabMixin:
                 self.statusBar().showMessage("Guarda primero alguna búsqueda en la Watchlist para revisarla.", 4000)
             return
         league = self.settings.get("selected_league", "Conquerors of Wraeclast")
-        online_opt = str(self.cmb_online.currentData() or "online") if hasattr(self, "cmb_online") else "online"
+        online_opt = str(self.cmb_online.currentData() or DEFAULT_TRADE_STATUS_OPTION) if hasattr(self, "cmb_online") else DEFAULT_TRADE_STATUS_OPTION
         self._watchlist_checking = True
         self._rebuild_watchlist_pills()
         self.statusBar().showMessage(f"🔄 Revisando {len(wl)} búsqueda(s) de la Watchlist en segundo plano...", 6000)
@@ -1725,7 +1744,7 @@ class MarketTabMixin:
         online_override: str = "",
     ) -> None:
         league = self.cmb_league.currentText() or "Conquerors of Wraeclast"
-        online_opt = (online_override or str(self.cmb_online.currentData() or "online")).strip()
+        online_opt = (online_override or str(self.cmb_online.currentData() or DEFAULT_TRADE_STATUS_OPTION)).strip()
         corrupted_opt = (corrupted_override or str(self.cmb_corrupted.currentData() or "any")).strip()
 
         if not from_hotkey and hasattr(self, "market_sub_tabs"):

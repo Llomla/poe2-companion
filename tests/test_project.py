@@ -7526,6 +7526,82 @@ Item Level: 80
         self.assertLessEqual(hub.filter_left_tabs.widget(0).widget().minimumSizeHint().width(), 540)
         hub.deleteLater()
 
+    def test_v271_build_update_matches_canonical_url_target_id_and_title(self) -> None:
+        from poe2_companion.models import BuildGuide, BuildStage
+        from poe2_companion.ui_builds_tab import BuildsTabMixin
+
+        self.assertEqual(
+            BuildsTabMixin._canonical_build_url(
+                "https://www.mobalytics.gg/poe-2/builds/screamhearts-shadow-daggers-build-guide?weaponSet=set2&ws-ngf5=activeVariantId%2C4#top"
+            ),
+            "mobalytics.gg/poe-2/builds/screamhearts-shadow-daggers-build-guide",
+        )
+        self.assertEqual(
+            BuildsTabMixin._canonical_build_url(
+                "https://mobalytics.gg/poe-2/builds/screamhearts-shadow-daggers-build-guide/?weaponSet=set2&ws-ngf5=activeVariantId%2C6"
+            ),
+            "mobalytics.gg/poe-2/builds/screamhearts-shadow-daggers-build-guide",
+        )
+        self.assertEqual(
+            BuildsTabMixin._canonical_build_url("https://mobalytics.gg/poe-2/builds"),
+            "",
+        )
+
+        class _FakeBuildsHost(BuildsTabMixin):
+            def __init__(self, builds):
+                self.builds = builds
+
+        orig = BuildGuide(
+            id="9f60389fd8",
+            title="[1.0] WHIRLING VIPER - Daggers ONLY",
+            source_url="https://mobalytics.gg/poe-2/builds/screamhearts-shadow-daggers-build-guide?weaponSet=set2&activeVariantId=4",
+            assigned_character="Shomla",
+            stages=[BuildStage(name="Maps")],
+        )
+        other = BuildGuide(
+            id="61cd803a2c",
+            title="PoE 2\xa0\nWyvern Druid",
+            source_url="https://mobalytics.gg/poe-2/builds/wyvern-druid-leveling",
+            stages=[BuildStage(name="Act 1")],
+        )
+        host = _FakeBuildsHost([orig, other])
+
+        # 1) Misma build Mobalytics con distinto query param (activeVariantId=6)
+        re_cap = BuildGuide(
+            id="new1",
+            title="Renamed Title",
+            source_url="https://mobalytics.gg/poe-2/builds/screamhearts-shadow-daggers-build-guide?weaponSet=set2&activeVariantId=6",
+            stages=[BuildStage(name="Budget Overkill")],
+        )
+        self.assertIs(host._find_existing_build_match(re_cap), orig)
+
+        # 2) target_build_id explícito gana incluso si URL y título cambiaron
+        renamed = BuildGuide(
+            id="new2",
+            title="Completely Different",
+            source_url="https://mobalytics.gg/poe-2/builds/new-slug",
+            stages=[BuildStage(name="Endgame")],
+        )
+        self.assertIs(host._find_existing_build_match(renamed, target_build_id="9f60389fd8"), orig)
+
+        # 3) Respaldo por título normalizado sin URL (ej. PoB2 / portapapeles)
+        pob_re = BuildGuide(
+            id="new3",
+            title="  PoE 2   Wyvern Druid  ",
+            source_url="",
+            stages=[BuildStage(name="Act 2")],
+        )
+        self.assertIs(host._find_existing_build_match(pob_re), other)
+
+        # 4) Build genuinamente distinta no colisiona
+        diff = BuildGuide(
+            id="new4",
+            title="Lightning Deadeye",
+            source_url="https://mobalytics.gg/poe-2/builds/lightning-deadeye",
+            stages=[BuildStage(name="Act 1")],
+        )
+        self.assertIsNone(host._find_existing_build_match(diff))
+
     def test_v270_single_instance_security_and_optimizations(self) -> None:
         import base64
         import gzip

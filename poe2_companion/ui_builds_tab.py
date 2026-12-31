@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import webbrowser
 from .app_security import open_safe_url
 from datetime import datetime
@@ -219,7 +220,7 @@ class BuildsTabMixin:
 
         self.btn_open_mobalytics = QPushButton("⚡ Importar desde Mobalytics (1 Clic)")
         self.btn_open_mobalytics.setObjectName("PrimaryBtn")
-        self.btn_open_mobalytics.clicked.connect(self._launch_mobalytics_webview_capture)
+        self.btn_open_mobalytics.clicked.connect(lambda _checked=False: self._launch_mobalytics_webview_capture())
         i_lay.addWidget(self.btn_open_mobalytics)
 
         btn_import_pob = QPushButton("📦 pobb.in / Maxroll / Ninja")
@@ -885,7 +886,8 @@ class BuildsTabMixin:
         url = self.ed_build_url.text().strip()
         if url:
             self.txt_mobalytics_url.setText(url)
-        self._launch_mobalytics_webview_capture()
+        target_id = self._editing_build.id if self._editing_build is not None else None
+        self._launch_mobalytics_webview_capture(target_build_id=target_id)
 
 
     def _export_editing_build_pob(self) -> None:
@@ -1024,7 +1026,8 @@ class BuildsTabMixin:
         return text
 
 
-    def _launch_mobalytics_webview_capture(self) -> None:
+    def _launch_mobalytics_webview_capture(self, target_build_id: Optional[str] = None) -> None:
+        eff_target_id = target_build_id.strip() if isinstance(target_build_id, str) and target_build_id.strip() else None
         typed = (self.txt_mobalytics_url.text() or "").strip()
         if typed and (looks_like_external_build_url(typed) or looks_like_pob_code(typed) or typed.startswith("<PathOfBuilding")):
             self._import_pobbin_or_code_async(typed)
@@ -1060,6 +1063,7 @@ class BuildsTabMixin:
         fd, temp_path = tempfile.mkstemp(prefix="poe2_moba_", suffix=".json")
         os.close(fd)
         self._capture_temp_file = temp_path
+        self._capture_target_build_id = eff_target_id
         self._capture_log(f"lanzando captura: {url}")
 
         proc = QProcess(self)
@@ -1110,6 +1114,7 @@ class BuildsTabMixin:
 
     def _on_mobalytics_capture_error(self, error: QProcess.ProcessError) -> None:
         self._capture_log(f"error de QProcess al iniciar captura: {error}")
+        self._capture_target_build_id = None
         self._reset_capture_button()
         temp_path = self._capture_temp_file
         self._capture_temp_file = None
@@ -1132,6 +1137,8 @@ class BuildsTabMixin:
             f"subproceso finalizado: exit={exit_code}, status={status_value}, nombre={status_name}"
         )
         self._reset_capture_button()
+        target_id = getattr(self, "_capture_target_build_id", None)
+        self._capture_target_build_id = None
 
         temp_path = self._capture_temp_file
         self._capture_temp_file = None
@@ -1221,7 +1228,7 @@ class BuildsTabMixin:
             summary = self._describe_capture(payload, bool(known_set))
             self._capture_log(f"importando captura: {summary}")
             guide = build_from_webview_capture(payload, known_uniques=known_set)
-            self._register_imported_build(guide, summary=summary)
+            self._register_imported_build(guide, summary=summary, target_build_id=target_id)
         except Exception as exc:
             self._archive_failed_capture(raw_txt, "error_importacion")
             QMessageBox.warning(self, "Error al importar captura", f"No se pudo procesar la captura:\n{exc}\n\nLog: {log_ref}")
@@ -1368,21 +1375,65 @@ class BuildsTabMixin:
         existing.source_fingerprint = BuildsTabMixin._build_fingerprint(existing)
 
 
-    def _register_imported_build(self, guide: BuildGuide, summary: str = "") -> None:
-        norm_url = guide.source_url.rstrip("/").lower()
-        existing_match: Optional[BuildGuide] = None
+    @staticmethod
+    def _canonical_build_url(url: str) -> str:
+        raw = str(url or "").strip()
+        if not raw:
+            return ""
+        try:
+            parsed = urllib.parse.urlparse(raw if "://" in raw else f"https://{raw}")
+        except Exception:
+            return ""
+        host = (parsed.hostname or "").strip().lower().removeprefix("www.")
+        path = (parsed.path or "").strip().rstrip("/").lower()
+        if not host or path in ("", "/builds", "/poe-2/builds", "/poe2/builds"):
+            return ""
+        return f"{host}{path}"
+
+
+    @staticmethod
+    def _canonical_build_title(title: str) -> str:
+        norm = re.sub(r"\s+", " ", str(title or "").replace("\xa0", " ")).strip().lower()
+        if norm in ("", "build importada de mobalytics", "build importada", "nueva build"):
+            return ""
+        return norm
+
+
+    def _find_existing_build_match(
+        self, guide: BuildGuide, target_build_id: str = ""
+    ) -> Optional[BuildGuide]:
+        tid = (target_build_id or "").strip()
+        if tid:
+            for b in self.builds:
+                if b.id == tid:
+                    return b
+        norm_url = self._canonical_build_url(guide.source_url)
         if norm_url:
             for b in self.builds:
-                if b.source_url.rstrip("/").lower() == norm_url:
-                    existing_match = b
-                    break
+                if self._canonical_build_url(b.source_url) == norm_url:
+                    return b
+        norm_title = self._canonical_build_title(guide.title)
+        if norm_title:
+            for b in self.builds:
+                if self._canonical_build_title(b.title) == norm_title:
+                    return b
+        return None
+
+
+    def _register_imported_build(
+        self,
+        guide: BuildGuide,
+        summary: str = "",
+        target_build_id: Optional[str] = None,
+    ) -> None:
+        existing_match = self._find_existing_build_match(guide, target_build_id=target_build_id or "")
 
         if existing_match is not None:
             changes = self._diff_build_guides(existing_match, guide)
             msg = QMessageBox(self)
             msg.setWindowTitle("Build existente detectada")
             msg.setText(
-                f"Ya existe una build con la misma URL:\n\n{existing_match.title}\n\n"
+                f"Ya existe esta build guardada:\n\n{existing_match.title}\n\n"
                 f"Datos capturados ahora: {summary or f'{len(guide.stages)} etapa(s)'}\n\n"
                 "Cambios detectados:\n- " + "\n- ".join(changes[:12]) + "\n\n"
                 "¿Cómo quieres continuar?\n\n"

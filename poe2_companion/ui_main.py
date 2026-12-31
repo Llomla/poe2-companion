@@ -384,6 +384,7 @@ class MainWindow(QMainWindow, DashboardTabMixin, MarketTabMixin, BuildsTabMixin,
         self._active_bridges: list[QObject] = []
         self._capture_proc: Optional[QProcess] = None
         self._capture_temp_file: Optional[str] = None
+        self._capture_target_build_id: Optional[str] = None
         self._capture_log_path: Optional[Path] = None
         self._capture_timeout_timer: Optional[QTimer] = None
         self._capture_kill_timer: Optional[QTimer] = None
